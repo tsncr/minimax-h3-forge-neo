@@ -87,3 +87,6 @@ class Generation:
     head_overlap: bool = False
     frames: torch.Tensor | None = None    # [T, 3, H, W] float in [0, 1], after decoding
     waveform: torch.Tensor | None = None  # [2, samples] float in [-1, 1], after decoding
+    # Raw unpacked latents captured before decode when clean-latent continuation is active (engine.capture_latents)
+    video_latent: torch.Tensor | None = None
+    audio_latent: torch.Tensor | None = None

@@ -6,7 +6,7 @@ import time
 
 import gradio as gr
 
-from . import blank_reference, frame_line
+from . import blank_reference, extend, frame_line
 from .contracts import (
     BETTER_SOUND_INFOTEXT,
     DEFAULT_FRAMES,
@@ -185,6 +185,43 @@ class Panel(MediaFields):
             # any H3 checkpoint (ui_media.py)
             self.guide_fields()
             self.control_fields()
+            # clean-latent overlapping continuation (extend.py), video only
+            with gr.Accordion("Continuation (experimental)", open=False, visible=False,
+                              elem_id=f"{self.tab}_h3_continuation") as self.continuation_accordion:
+                start_hidden(self.continuation_accordion)
+                gr.Markdown("Extend clips using raw latents (no VAE drift). Chain **Windows** in one click, "
+                            "or save a `.h3cont.safetensors` latent to continue one clip at a time.")
+                with gr.Row():
+                    self.cont_save = gr.Checkbox(value=False, label="Save continuation latent",
+                                                 info="Auto-on while chaining or resuming.",
+                                                 elem_id=f"{self.tab}_h3_cont_save")
+                    self.cont_stitch = gr.Checkbox(value=True, label="Stitch onto previous MP4",
+                                                   info="Exports a combined full video when resuming.",
+                                                   visible=False,
+                                                   elem_id=f"{self.tab}_h3_cont_stitch")
+                    start_hidden(self.cont_stitch)
+                self.cont_from = gr.File(file_types=[".safetensors"],
+                                         label="Continue from latent (.h3cont.safetensors)",
+                                         elem_id=f"{self.tab}_h3_cont_from")
+                self.cont_status = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_status")
+                with gr.Row():
+                    self.cont_windows = gr.Slider(minimum=1, maximum=extend.MAX_WINDOWS, step=1, value=1,
+                                                  label="Windows", elem_id=f"{self.tab}_h3_cont_windows")
+                    self.cont_overlap = gr.Dropdown(choices=list(extend.OVERLAP_LABELS),
+                                                    value=extend.DEFAULT_OVERLAP_LABEL,
+                                                    label="Overlap", elem_id=f"{self.tab}_h3_cont_overlap")
+                    self.cont_crossfade = gr.Slider(minimum=0, maximum=extend.DEFAULT_OVERLAP_FRAMES, step=1,
+                                                    value=extend.DEFAULT_CROSSFADE_FRAMES,
+                                                    label="Crossfade", elem_id=f"{self.tab}_h3_cont_crossfade")
+                self.cont_prompts = gr.Textbox(
+                    lines=3,
+                    visible=False,
+                    label="Next window prompts (optional)",
+                    placeholder="Window 1 uses the main prompt above.\nSeparate prompts for windows 2, 3, ... with a line containing ---",
+                    elem_id=f"{self.tab}_h3_cont_prompts",
+                )
+                start_hidden(self.cont_prompts)
+                self.cont_plan = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_plan")
             # after the generation, frame by frame with Forge's upscalers; the original video is kept
             with gr.Accordion("Upscale", open=False, elem_id=f"{self.tab}_h3_upscale"):
                 gr.Markdown("Upscales the finished video frame by frame and saves it next to the original, with "
@@ -204,10 +241,13 @@ class Panel(MediaFields):
     @property
     def inputs(self):
         # the order integration.panel_media unpacks, then the Blank reference (integration.PANEL_BLANK), the last
-        # frame (integration.PANEL_FRAMES) and Better sound (integration.PANEL_BETTER_SOUND)
+        # frame (integration.PANEL_FRAMES), Better sound (integration.PANEL_BETTER_SOUND) and Continuation
+        # (integration.PANEL_CONTINUATION)
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
-                self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound]
+                self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
+                self.cont_save, self.cont_from, self.cont_windows, self.cont_overlap, self.cont_crossfade,
+                self.cont_stitch, self.cont_prompts]
 
     @property
     def frame_infotext_fields(self):
@@ -284,7 +324,8 @@ class Panel(MediaFields):
         outputs = ([self.accordion, self.audio, self.audio_shift, self.soundtrack, duration, self.status, self.summary,
                     self.saved, self.reference_media] + native + preset_input
                    + [component for pair in hidden for component in pair] + [self.output, self.blank_accordion,
-                                                                               self.better_sound])
+                                                                               self.better_sound,
+                                                                               self.continuation_accordion])
 
         def update(value, output, module_values, saved, *values):
             preset_value = values[-1] if preset is not None else None
@@ -382,6 +423,7 @@ class Panel(MediaFields):
             else:
                 status = ("Still image renders a single frame; in img2img the input image and the gallery are pictures "
                           "to edit.")
+            video_active = active and output == "Video" and not still_only
             return [gr.update(visible=active), gr.update(visible=active and output == "Video"),
                     gr.update(visible=active and output == "Video"), gr.update(visible=active and output == "Video"),
                     gr.update(value=f"{frames} frames / {FPS} FPS = {frames / FPS:.2f} seconds" if active else "",
@@ -390,7 +432,42 @@ class Panel(MediaFields):
                                   [gr.update()] if preset is not None else []) + hidden_updates(
                                   hidden_names, active, leaving, DETAIL_ACCORDIONS if still_only else ()) + [
                                   output_update, gr.update(visible=active and current == H3_IMAGE),
-                                  gr.update(visible=active and output == "Video" and not still_only)]
+                                  gr.update(visible=video_active), gr.update(visible=video_active)]
+
+        def update_cont_status(file_obj):
+            path = extend.extract_file_path(file_obj)
+            has_file = bool(path)
+            return extend.summarize_checkpoint(path), gr.update(visible=has_file)
+
+        def update_cont_overlap(overlap, crossfade):
+            try:
+                max_fade = extend.parse_overlap_frames(overlap)
+            except H3Error:
+                return gr.update()
+            try:
+                cur = extend.DEFAULT_CROSSFADE_FRAMES if crossfade in (None, "") else int(crossfade)
+            except (TypeError, ValueError):
+                cur = extend.DEFAULT_CROSSFADE_FRAMES
+            return gr.update(maximum=max_fade, value=min(max(0, cur), max_fade))
+
+        def update_cont_prompts_visibility(windows):
+            try:
+                show = int(windows or 1) > 1
+            except (TypeError, ValueError):
+                show = False
+            return gr.update(visible=show)
+
+        def update_cont_plan(frames, save_latent, file_obj, windows, overlap, crossfade):
+            try:
+                frame_count = int(frames)
+            except (TypeError, ValueError):
+                return ""
+            try:
+                settings = extend.parse_settings([save_latent, file_obj, windows, overlap, crossfade, True, ""])
+                text = extend.format_plan(frame_count, settings)
+                return f"**Plan:** {text}" if text else ""
+            except H3Error as exc:
+                return f"**Plan:** {html.escape(str(exc))}"
 
         switch, gallery = COMPONENTS.get(f"{self.tab}_h3_stitch"), COMPONENTS.get(STITCH_GALLERY.format(tab=self.tab))
         facts = [self.saved, self.output, native[0], switch if switch is not None else gr.State(False), self.pictures,
@@ -413,11 +490,30 @@ class Panel(MediaFields):
         for component in (native[0], self.last_frame, self.ref_media, self.guide_video, self.guide_audio,
                           self.control_video, self.control_mask):
             component.change(**described)
+        self.cont_from.change(update_cont_status, inputs=[self.cont_from],
+                              outputs=[self.cont_status, self.cont_stitch], queue=False, show_progress=False)
+        self.cont_overlap.change(update_cont_overlap, inputs=[self.cont_overlap, self.cont_crossfade],
+                                 outputs=[self.cont_crossfade], queue=False, show_progress=False)
+        self.cont_windows.change(update_cont_prompts_visibility, inputs=[self.cont_windows],
+                                 outputs=[self.cont_prompts], queue=False, show_progress=False)
+        cont_plan_inputs = [native[0], self.cont_save, self.cont_from, self.cont_windows,
+                            self.cont_overlap, self.cont_crossfade]
+        for component in cont_plan_inputs:
+            component.change(update_cont_plan, inputs=cont_plan_inputs, outputs=[self.cont_plan],
+                             queue=False, show_progress=False)
         # Frame changes update duration without overwriting any other native controls.
         native[0].change(lambda n, output: gr.update(value=f"{int(n)} frames / {FPS} FPS = {int(n) / FPS:.2f} seconds"),
                          inputs=[native[0], self.output], outputs=[duration], queue=False, show_progress=False)
-        gr.context.Context.root_block.load(update, inputs=inputs, outputs=outputs, queue=False,
-                                           show_progress=False).then(**described)
+        (gr.context.Context.root_block.load(update, inputs=inputs, outputs=outputs, queue=False, show_progress=False)
+         .then(**described)
+         .then(update_cont_status, inputs=[self.cont_from], outputs=[self.cont_status, self.cont_stitch],
+               queue=False, show_progress=False)
+         .then(update_cont_overlap, inputs=[self.cont_overlap, self.cont_crossfade],
+               outputs=[self.cont_crossfade], queue=False, show_progress=False)
+         .then(update_cont_prompts_visibility, inputs=[self.cont_windows],
+               outputs=[self.cont_prompts], queue=False, show_progress=False)
+         .then(update_cont_plan, inputs=cont_plan_inputs, outputs=[self.cont_plan],
+               queue=False, show_progress=False))
         self.bound = True
         logger.info("H3 native controls connected for %s.", self.tab)
 

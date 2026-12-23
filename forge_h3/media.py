@@ -273,3 +273,70 @@ def export_still(image, output, infotext):
         image.save(candidate, format="PNG", pnginfo=info)
         os.replace(candidate, target)
     return str(target)
+
+
+def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
+                  ffmpeg: str = "", infotext: str = "", cancelled=lambda: False):
+    """Concatenate two same-size H3 MP4 segments, optionally crossfading across their boundary."""
+    first = Path(first_path).resolve()
+    second = Path(second_path).resolve()
+    if not first.is_file() or not second.is_file():
+        raise H3Error("Both video segments must exist to stitch a continuation video.")
+    target = Path(output).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    first_info = probe_video(first, executable)
+    second_info = probe_video(second, executable)
+    both_audio = first_info.has_audio and second_info.has_audio
+    one_sided_audio = first_info.has_audio != second_info.has_audio
+    fade = max(0, int(crossfade_frames)) / FPS
+    first_dur = (min(first_frames / FPS, first_info.seconds)
+                 if first_frames and first_frames > 0 else first_info.seconds)
+    use_xfade = crossfade_frames > 0 and first_dur > fade and second_info.seconds > fade
+    if crossfade_frames > 0 and not use_xfade:
+        raise H3Error(
+            f"Cannot crossfade {crossfade_frames} frames across segments of {first_dur:.2f} s and "
+            f"{second_info.seconds:.2f} s."
+        )
+    if one_sided_audio:
+        raise H3Error("Cannot stitch a video with audio to a silent video segment.")
+    with _scratch_folder(target.parent, ".h3-stitch-") as scratch:
+        encoded = scratch / "stitched.mp4"
+        if use_xfade:
+            offset = max(0.0, first_dur - fade)
+            if both_audio:
+                filter_graph = (
+                    f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v];"
+                    f"[0:a][1:a]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
+                )
+                maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                filter_graph = f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
+                maps = ["-map", "[v]", "-an"]
+            command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                       "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
+                       "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                       "-metadata", "comment=" + infotext, str(encoded)]
+        else:
+            listing = scratch / "concat.txt"
+            escaped_first = str(first).replace("'", "'\\''")
+            escaped_second = str(second).replace("'", "'\\''")
+            listing.write_text(f"file '{escaped_first}'\nfile '{escaped_second}'\n", encoding="utf-8")
+            command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                       "-f", "concat", "-safe", "0", "-i", str(listing),
+                       "-c", "copy", "-movflags", "+faststart",
+                       "-metadata", "comment=" + infotext, str(encoded)]
+        if cancelled():
+            raise GenerationCancelled("H3 stitch cancelled.")
+        try:
+            result = subprocess.run(command, capture_output=True, check=False, timeout=600,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video stitch failed: {exc}") from exc
+        if result.returncode != 0 or not encoded.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 video stitch failed: " + detail)
+        if cancelled():
+            raise GenerationCancelled("H3 stitch cancelled.")
+        os.replace(encoded, target)
+    return str(target)

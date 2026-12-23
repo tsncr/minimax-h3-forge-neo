@@ -71,6 +71,7 @@ class GradioSmoke(unittest.TestCase):
             ui.capture(gr.Slider(1, 8, value=1, elem_id="txt2img_batch_size"))
             panel = ui.Panel(False)
             for component in (panel.accordion, panel.frames, panel.blank_accordion, panel.reference_media,
+                              panel.continuation_accordion, panel.cont_stitch, panel.cont_prompts,
                               ui.COMPONENTS["txt2img_h3_duration"]):
                 self.assertIs(component.visible, False, component.elem_id)
 
@@ -116,7 +117,11 @@ class GradioSmoke(unittest.TestCase):
             (box, ticked), (start, start_value), (end, end_value), (sound, sound_value) = panel.infotext_fields
             # Better sound: the script's last argument, pasted back only when it ran
             self.assertEqual(panel.inputs[integration.PANEL_BETTER_SOUND], panel.better_sound)
-            self.assertEqual(len(panel.inputs), integration.PANEL_BETTER_SOUND + 1)
+            self.assertEqual(panel.inputs[integration.PANEL_CONTINUATION], [
+                panel.cont_save, panel.cont_from, panel.cont_windows, panel.cont_overlap,
+                panel.cont_crossfade, panel.cont_stitch, panel.cont_prompts,
+            ])
+            self.assertEqual(len(panel.inputs), integration.PANEL_CONTINUATION.stop)
             self.assertIs(sound, panel.better_sound)
             self.assertFalse(panel.better_sound.value)
             self.assertEqual((sound_value({"H3 Better sound": "on"}), sound_value({})), (True, None))

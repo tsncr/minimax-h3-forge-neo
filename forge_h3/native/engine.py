@@ -218,6 +218,10 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.reference_audios: list[torch.Tensor] = []
         # a guide anchored at a frame (references.Guide), in either mode; set by the script for every generation
         self.guide = None
+        # a raw clean-latent guide dict for overlapping continuation (extend.py), bypassing VAE re-encoding
+        self.guide_latents: dict | None = None
+        # when True, decode_first_stage keeps the raw unpacked video/audio latents on generation for continuation
+        self.capture_latents = False
         # the panel's Controls (control.ControlInput) for this generation, and the last Fun ControlNet loaded,
         # (path, ModelPatcher), kept between generations
         self.controls = []
@@ -261,6 +265,14 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
     def set_guide(self, guide) -> None:
         """Called by the script for every generation: a references.Guide, or None."""
         self.guide = guide
+
+    def set_guide_latents(self, guide_latents: dict | None) -> None:
+        """Called by the script for clean-latent continuation: a raw latent dict anchored at frame 0, or None."""
+        self.guide_latents = guide_latents
+
+    def set_capture_latents(self, enabled: bool) -> None:
+        """Keep the raw unpacked video/audio latents on generation after decode when continuation is active."""
+        self.capture_latents = bool(enabled)
 
     def set_blank_window(self, window) -> None:
         """Called by the script for every generation, after set_references or set_keyframes: a blank_reference.Window
@@ -393,6 +405,9 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                      for index, latent in zip(indices, self._encode_keyframes(width, height))]
         if self.guide is not None:
             keyframes.append(self._encode_guide(self.guide, shapes))
+        if self.guide_latents is not None:
+            from ..extend import pack_guide_latents
+            keyframes.append(pack_guide_latents(self.guide_latents, shapes))
         # each reference on its own grid (ComfyUI MiniMaxH3ReferenceToVideo's ref_blocks)
         refs = [{"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": latent}
                 for image, latent in zip(self.references, self._encode_images(self.references))]
@@ -510,6 +525,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
     def release_generation(self) -> None:
         """Drop the decoded frames and waveform once the script has written them."""
         self.generation = None
+        self.guide_latents = None
+        self.capture_latents = False
         self.forge_objects.unet.model.diffusion_model.generation = None
 
     @torch.inference_mode()
@@ -594,6 +611,10 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         video, audio = generation.shapes.unpack(x[:1].float())
         # the sampler carries the audio scaled onto the video schedule (ComfyUI MiniMaxH3.process_latent_out)
         audio = audio / generation.audio_scale
+        capture = bool(getattr(self, "capture_latents", False))
+        if capture:
+            generation.video_latent = video.detach().cpu().float()
+            generation.audio_latent = None
 
         video_vae = self.forge_objects.vae
         if self.steppe is not None and generation.shapes.video[2] == 1:
@@ -624,6 +645,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         if generation.shapes.video[2] > 1 and self.audio_vae is not None:
             if getattr(self, "better_sound", False):
                 audio = self._redo_sound(frames, audio)
+            if capture:
+                generation.audio_latent = audio.detach().cpu().float()
             memory_management.load_model_gpu(self.audio_vae.patcher)
             waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
             generation.waveform = waveform[0].float().cpu()
