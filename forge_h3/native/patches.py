@@ -364,6 +364,7 @@ def _hook_components() -> None:
                 from backend.loader_gguf import dequantize
 
                 gguf_vision.plain_vision(state_dict, dequantize)
+                gguf_vision.plain_embeddings(state_dict, dequantize)
             storages = filebacked.file_storages(state_dict)
             with _swapped(llama, "Qwen3VL", Qwen3VL32B):
                 text_encoder = original(guess, component_name, lib_name, cls_name, repo_path, state_dict)

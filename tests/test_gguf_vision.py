@@ -54,6 +54,20 @@ class GGUFVisionTests(unittest.TestCase):
         gguf_vision.cast_to_input(visual)
         self.assertTrue(all(m.parameters_manual_cast for m in visual.modules() if isinstance(m, CastLayer)))
 
+    def test_embeddings_become_plain_bf16(self):
+        emb = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+        sd = {
+            "model.embed_tokens.weight": FakeGGUF(emb, [4, 3]),
+            "model.layers.0.mlp.up_proj.weight": FakeGGUF(torch.ones(4, 3), [4, 3]),
+        }
+        self.assertEqual(gguf_vision.plain_embeddings(sd, fake_dequantize), 1)
+        weight = sd["model.embed_tokens.weight"]
+        self.assertEqual((type(weight), weight.dtype, weight.shape), (nn.Parameter, torch.bfloat16, (4, 3)))
+        self.assertFalse(hasattr(weight, "gguf_cls"))
+        self.assertTrue(torch.equal(weight.float(), emb))
+        # linear layers stay quantized
+        self.assertTrue(hasattr(sd["model.layers.0.mlp.up_proj.weight"], "gguf_cls"))
+
 
 if __name__ == "__main__":
     unittest.main()

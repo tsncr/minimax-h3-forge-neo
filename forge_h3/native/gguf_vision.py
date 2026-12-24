@@ -38,6 +38,23 @@ def plain_vision(state_dict: dict, dequantize, in_channels: int = 3) -> int:
     return changed
 
 
+def plain_embeddings(state_dict: dict, dequantize) -> int:
+    """Turn GGUF token embeddings into plain BF16 parameters before load.
+
+    Forge Neo's GGUF Embedding calls dequantize_pytorch on the whole [vocab, hidden] table (for Qwen3-VL 32B's
+    BF16 embed_tokens, allocating two ~2.9 GiB int32/fp32 temporaries just to gather ~160 prompt rows).
+    Unwrapping to a plain BF16 Parameter lets F.embedding gather only the requested rows directly.
+    """
+    changed = 0
+    for key, value in list(state_dict.items()):
+        if not key.endswith("embed_tokens.weight") or not hasattr(value, "gguf_cls"):
+            continue
+        value = dequantize(value, torch.bfloat16)
+        state_dict[key] = torch.nn.Parameter(value.contiguous(), requires_grad=False)
+        changed += 1
+    return changed
+
+
 def cast_to_input(module: torch.nn.Module) -> None:
     """Forge's GGUF operations build the vision layers without manual cast; the patch embedding gets float32 pixels."""
     for layer in module.modules():
