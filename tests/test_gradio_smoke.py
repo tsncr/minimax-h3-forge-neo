@@ -119,7 +119,7 @@ class GradioSmoke(unittest.TestCase):
             self.assertEqual(panel.inputs[integration.PANEL_BETTER_SOUND], panel.better_sound)
             self.assertEqual(panel.inputs[integration.PANEL_CONTINUATION], [
                 panel.cont_save, panel.cont_from, panel.cont_windows, panel.cont_overlap,
-                panel.cont_crossfade, panel.cont_stitch, panel.cont_prompts,
+                panel.cont_crossfade, panel.cont_stitch, panel.cont_prompts, panel.cont_direction,
             ])
             self.assertEqual(len(panel.inputs), integration.PANEL_CONTINUATION.stop)
             self.assertIs(sound, panel.better_sound)

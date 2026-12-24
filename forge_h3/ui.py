@@ -215,11 +215,18 @@ class Panel(MediaFields):
                         self.cont_save = gr.Checkbox(value=False, label="Save continuation latent",
                                                      info="Auto-on while chaining or resuming.",
                                                      elem_id=f"{self.tab}_h3_cont_save")
-                        self.cont_stitch = gr.Checkbox(value=True, label="Stitch onto previous MP4",
-                                                       info="Exports a combined full video when resuming.",
+                        self.cont_stitch = gr.Checkbox(value=True, label="Stitch with previous MP4",
+                                                       info="Combines videos when resuming (appends forward or prepends backward).",
                                                        visible=False,
                                                        elem_id=f"{self.tab}_h3_cont_stitch")
                         start_hidden(self.cont_stitch)
+                    self.cont_direction = gr.Radio(
+                        choices=list(extend.DIRECTION_CHOICES),
+                        value=extend.DIRECTION_FORWARD,
+                        label="Direction",
+                        info="Backward pins the saved clip's start to the end of this clip to generate earlier frames.",
+                        elem_id=f"{self.tab}_h3_cont_direction",
+                    )
                     self.cont_from = gr.File(file_types=[".safetensors"],
                                              label="Continue from latent (.h3cont.safetensors)",
                                              elem_id=f"{self.tab}_h3_cont_from")
@@ -249,7 +256,7 @@ class Panel(MediaFields):
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
                 self.cont_save, self.cont_from, self.cont_windows, self.cont_overlap, self.cont_crossfade,
-                self.cont_stitch, self.cont_prompts]
+                self.cont_stitch, self.cont_prompts, self.cont_direction]
 
     @property
     def frame_infotext_fields(self):
@@ -459,13 +466,14 @@ class Panel(MediaFields):
                 show = False
             return gr.update(visible=show)
 
-        def update_cont_plan(frames, save_latent, file_obj, windows, overlap, crossfade):
+        def update_cont_plan(frames, save_latent, file_obj, windows, overlap, crossfade, direction):
             try:
                 frame_count = int(frames)
             except (TypeError, ValueError):
                 return ""
             try:
-                settings = extend.parse_settings([save_latent, file_obj, windows, overlap, crossfade, True, ""])
+                settings = extend.parse_settings([save_latent, file_obj, windows, overlap, crossfade, True, "",
+                                                  direction])
                 text = extend.format_plan(frame_count, settings)
                 return f"**Plan:** {text}" if text else ""
             except H3Error as exc:
@@ -499,7 +507,7 @@ class Panel(MediaFields):
         self.cont_windows.change(update_cont_prompts_visibility, inputs=[self.cont_windows],
                                  outputs=[self.cont_prompts], queue=False, show_progress=False)
         cont_plan_inputs = [native[0], self.cont_save, self.cont_from, self.cont_windows,
-                            self.cont_overlap, self.cont_crossfade]
+                            self.cont_overlap, self.cont_crossfade, self.cont_direction]
         for component in cont_plan_inputs:
             component.change(update_cont_plan, inputs=cont_plan_inputs, outputs=[self.cont_plan],
                              queue=False, show_progress=False)

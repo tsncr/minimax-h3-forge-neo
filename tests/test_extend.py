@@ -618,6 +618,205 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
         self.assertEqual(first_m, "W0")
         self.assertEqual(clamped.windows, extend.MAX_WINDOWS)
 
+    def test_backward_direction_parse_and_settings(self):
+        self.assertEqual(extend.parse_direction(None), extend.DIRECTION_FORWARD)
+        self.assertEqual(extend.parse_direction(""), extend.DIRECTION_FORWARD)
+        self.assertEqual(extend.parse_direction("forward"), extend.DIRECTION_FORWARD)
+        self.assertEqual(extend.parse_direction("Backward"), extend.DIRECTION_BACKWARD)
+        self.assertEqual(extend.parse_direction("  BACKWARD  "), extend.DIRECTION_BACKWARD)
+        with self.assertRaises(H3Error):
+            extend.parse_direction("sideways")
+
+        # 7-item legacy API slice defaults cleanly to Forward.
+        legacy = extend.parse_settings([False, "/tmp/a.h3cont.safetensors", 1, "22 frames (0.92 s)", 6, True, ""])
+        self.assertEqual(legacy.direction, extend.DIRECTION_FORWARD)
+        self.assertFalse(legacy.is_backward)
+
+        # 8-item slice enables Backward and preserves it through resolve_inline_prompts.
+        back = extend.parse_settings([False, "/tmp/a.h3cont.safetensors", 1, "22 frames (0.92 s)", 6, True, "", "Backward"])
+        self.assertTrue(back.is_backward)
+        self.assertIn("resumed backward", back.label())
+        resolved, first, did_split = extend.resolve_inline_prompts(back, "Earlier 1\n---\nEarlier 2")
+        self.assertTrue(did_split)
+        self.assertEqual(first, "Earlier 1")
+        self.assertEqual(resolved.direction, extend.DIRECTION_BACKWARD)
+        self.assertEqual(resolved.windows, 2)
+        self.assertIn("prepend -204 frames", extend.format_plan(124, resolved))
+
+        # Backward selected without a latent file prompts user cleanly.
+        idle_back = extend.ContinuationSettings(direction=extend.DIRECTION_BACKWARD)
+        self.assertFalse(idle_back.active)
+        self.assertIn(".h3cont.safetensors", extend.format_plan(124, idle_back))
+
+        # Metadata sidecar omits direction for Forward and records Backward.
+        fwd_meta = extend.metadata_sidecar_text("a.mp4", 102, 226, 2)
+        self.assertNotIn("direction", fwd_meta["continuation"])
+        bwd_meta = extend.metadata_sidecar_text("b.mp4", 102, 226, 2, direction=extend.DIRECTION_BACKWARD)
+        self.assertEqual(bwd_meta["continuation"]["direction"], extend.DIRECTION_BACKWARD)
+
+    def test_slice_head_phase_alignment_and_pack(self):
+        target_frames = 124
+        vid = torch.arange(1 * 24 * 37 * 4 * 4, dtype=torch.float32).reshape(1, 24, 37, 4, 4)
+        aud = torch.arange(1 * 32 * 2 * 207, dtype=torch.float32).reshape(1, 32, 2, 207)
+        for overlap in extend.OVERLAP_CHOICES:
+            vt = extend.overlap_latent_t(overlap)
+            at = extend.overlap_audio_t(overlap)
+            guide = extend.slice_head(vid, aud, overlap, target_frames)
+            self.assertEqual(guide["resolved_frame_index"], target_frames - overlap)
+            self.assertEqual(tuple(guide["latent"].shape), (1, 24, vt, 4, 4))
+            self.assertTrue(torch.equal(guide["latent"], vid[:, :, :vt, :, :]))
+            self.assertEqual(tuple(guide["audio_latent"].shape), (1, 32, 2, at))
+            self.assertTrue(torch.equal(guide["audio_latent"], aud[:, :, :, :at]))
+
+            # Verify pack_guide_latents accepts the backward anchor frame and trims audio to fit.
+            class _Shapes:
+                video = (1, 24, 37, 4, 4)
+                audio = (1, 32, 2, 207)
+
+            packed = extend.pack_guide_latents(guide, _Shapes())
+            self.assertEqual(packed["resolved_frame_index"], target_frames - overlap)
+            expected_room = int(207 - extend.FRAME_RESCALE * (target_frames - overlap))
+            self.assertEqual(packed["audio_latent"].shape[-1], min(at, expected_room))
+
+        # Arbitrary middle frame index is rejected.
+        bad_guide = extend.slice_head(vid, aud, 22, target_frames)
+        bad_guide["resolved_frame_index"] = 50
+
+        class _Shapes2:
+            video = (1, 24, 37, 4, 4)
+            audio = (1, 32, 2, 207)
+
+        with self.assertRaises(H3Error):
+            extend.pack_guide_latents(bad_guide, _Shapes2())
+
+        # Target frames must exceed overlap.
+        with self.assertRaises(H3Error):
+            extend.slice_head(vid, aud, 22, 22)
+
+    def test_prepend_video_and_audio_blending(self):
+        # Prepend earlier window (0..123) before later accumulated clip (100..223) with 22f overlap.
+        prev = np.zeros((124, 4, 4, 3), dtype=np.uint8)
+        acc = np.full((124, 4, 4, 3), 200, dtype=np.uint8)
+        hard = extend.blend_video_prepend(prev, acc, overlap_frames=22, crossfade_frames=0)
+        self.assertEqual(hard.shape, (226, 4, 4, 3))
+        self.assertTrue(np.all(hard[:102] == 0))
+        self.assertTrue(np.all(hard[102:] == 200))
+
+        faded = extend.blend_video_prepend(prev, acc, overlap_frames=22, crossfade_frames=6)
+        self.assertEqual(faded.shape, (226, 4, 4, 3))
+        self.assertTrue(np.all(faded[:102] == 0))
+        self.assertTrue(np.all(faded[108:] == 200))
+        ramp = faded[102:108, 0, 0, 0].tolist()
+        self.assertEqual(ramp, sorted(ramp))
+        self.assertGreater(ramp[0], 0)
+        self.assertLess(ramp[-1], 200)
+
+        # Equal-power audio prepend preserves exact length and smooth transition.
+        ov_s = extend.overlap_audio_samples(22)
+        prev_a = np.ones((2, 165333), dtype=np.float32) * 0.25
+        acc_a = np.ones((2, 165333), dtype=np.float32) * 0.75
+        out_a = extend.blend_audio_prepend(prev_a, acc_a, ov_s, crossfade_samples=8000)
+        self.assertEqual(out_a.shape, (2, 165333 - ov_s + 165333))
+        self.assertTrue(np.allclose(out_a[:, :165333 - ov_s], 0.25))
+        self.assertTrue(np.allclose(out_a[:, 165333 - ov_s + 8000:], 0.75))
+
+        # High-level prepend_window wrapper.
+        wf, wa = extend.prepend_window(acc, acc_a, prev, prev_a, overlap_frames=22, crossfade_frames=6)
+        self.assertEqual(wf.shape[0], 226)
+        self.assertIsNotNone(wa)
+        self.assertEqual(wa.shape[1], 165333 - ov_s + 165333)
+
+    def test_backward_validate_request(self):
+        class _Req:
+            def __init__(self, mode="fl2va", last_frame=False, output="Video", frames=124):
+                self.mode = mode
+                self.last_frame = last_frame
+                self.output = output
+                self.frames = frames
+
+        back = extend.ContinuationSettings(continue_from="a.h3cont.safetensors", direction=extend.DIRECTION_BACKWARD)
+        # Backward rejects last_frame (end is pinned by saved latent).
+        with self.assertRaises(H3Error):
+            extend.validate_request(back, _Req(last_frame=True), is_img2img=False, has_guide=False)
+        # Backward allows img2img first_frame in FL2VA mode (full bridge from image into saved clip).
+        extend.validate_request(back, _Req(last_frame=False), is_img2img=True, has_guide=False)
+        # Backward still rejects Guide accordion.
+        with self.assertRaises(H3Error):
+            extend.validate_request(back, _Req(last_frame=False), is_img2img=False, has_guide=True)
+
+    def test_export_and_stitch_backward_order(self):
+        import sys
+        import types
+        from unittest import mock
+
+        from forge_h3 import integration
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_target = Path(tmp) / "part_back.mp4"
+            later_clip = Path(tmp) / "part_later.mp4"
+            later_clip.write_bytes(b"mp4")
+
+            frames = np.zeros((124, 8, 8, 3), dtype=np.uint8)
+            frames[:102] = 10   # new earlier frames
+            frames[102:] = 200  # overlap region matching start of later_clip
+            audio_len = round(124 / extend.FPS * extend.SAMPLE_RATE)
+            audio = np.ones((2, audio_len), dtype=np.float32) * 0.1
+            audio[:, -extend.overlap_audio_samples(22):] = 0.9
+
+            settings = extend.ContinuationSettings(
+                save_latent=True,
+                continue_from=str(Path(tmp) / "part_later.h3cont.safetensors"),
+                windows=1,
+                overlap_frames=22,
+                crossfade_frames=6,
+                stitch_previous=True,
+                direction=extend.DIRECTION_BACKWARD,
+            )
+            processed = types.SimpleNamespace(comments="")
+            exported_calls = []
+            stitched_calls = []
+
+            def fake_export(f, a, target, **_kw):
+                exported_calls.append((f.copy(), None if a is None else a.copy(), str(target)))
+                return str(target)
+
+            def fake_stitch(first, second, target, **kw):
+                stitched_calls.append((str(first), str(second), str(target), kw))
+                return str(target)
+
+            fake_shared = types.SimpleNamespace(opts=types.SimpleNamespace(h3_ffmpeg_path=""))
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                output_path, final_path, exp_f, exp_a, total_f, stitched_prev = (
+                    integration._export_and_stitch_continuation(
+                        out_target, frames, audio, settings, str(later_clip), 124, "", lambda: False, processed
+                    )
+                )
+
+            self.assertEqual(output_path, str(out_target))
+            self.assertEqual(total_f, 102 + 124)
+            self.assertEqual(stitched_prev, str(later_clip))
+            self.assertEqual(exp_f.shape[0], 102)
+            self.assertTrue(np.all(exp_f == 10))
+            self.assertEqual(exp_a.shape[1], audio_len - extend.overlap_audio_samples(22))
+            self.assertTrue(np.allclose(exp_a, 0.1))
+
+            # First export is the trimmed new head; second export is blend_tmp (102 + 6 = 108 frames).
+            self.assertEqual(len(exported_calls), 2)
+            self.assertEqual(exported_calls[1][0].shape[0], 108)
+            self.assertTrue(np.all(exported_calls[1][0][:102] == 10))
+            self.assertTrue(np.all(exported_calls[1][0][102:] == 200))
+
+            # Stitch puts blend_tmp FIRST and later_clip SECOND!
+            self.assertEqual(len(stitched_calls), 1)
+            first_in, second_in, stitched_out, kw = stitched_calls[0]
+            self.assertIn("-blend.mp4", first_in)
+            self.assertEqual(second_in, str(later_clip))
+            self.assertEqual(stitched_out, final_path)
+            self.assertEqual(kw["crossfade_frames"], 6)
+            self.assertEqual(kw["first_frames"], 108)
+
 
 if __name__ == "__main__":
     unittest.main()
