@@ -200,6 +200,38 @@ def parse_window_prompts(base_prompt: str, extra_prompts: str | None, windows: i
     return result
 
 
+def split_inline_prompts(prompt: str | None) -> list[str]:
+    """Split a main prompt on lone '---' lines into non-empty stripped window prompts."""
+    if not prompt:
+        return []
+    return [part.strip() for part in PROMPT_SEPARATOR.split(prompt) if part.strip()]
+
+
+def resolve_inline_prompts(settings: "ContinuationSettings", main_prompt: str | None) -> tuple["ContinuationSettings", str, bool]:
+    """If the user put '---' window separators directly in the main prompt (and left Next window prompts empty),
+    split Window 1 out as the main prompt and promote Windows 2+ into ContinuationSettings.
+
+    Returns (updated_settings, first_window_prompt, was_split).
+    """
+    raw = main_prompt or ""
+    if (settings.window_prompts or "").strip():
+        return settings, raw, False
+    blocks = split_inline_prompts(raw)
+    if len(blocks) <= 1:
+        return settings, raw, False
+    eff_windows = min(MAX_WINDOWS, len(blocks)) if settings.windows <= 1 else settings.windows
+    updated = ContinuationSettings(
+        save_latent=True,
+        continue_from=settings.continue_from,
+        windows=eff_windows,
+        overlap_frames=settings.overlap_frames,
+        crossfade_frames=settings.crossfade_frames,
+        stitch_previous=settings.stitch_previous,
+        window_prompts="\n\n---\n\n".join(blocks[1:]),
+    )
+    return updated, blocks[0], True
+
+
 def continuation_path_for(video_path: str | Path) -> Path:
     """Sidecar path for the saved clean-latent checkpoint next to an exported MP4."""
     target = Path(video_path)

@@ -189,21 +189,8 @@ class Panel(MediaFields):
             with gr.Accordion("Continuation (experimental)", open=False, visible=False,
                               elem_id=f"{self.tab}_h3_continuation") as self.continuation_accordion:
                 start_hidden(self.continuation_accordion)
-                gr.Markdown("Extend clips using raw latents (no VAE drift). Chain **Windows** in one click, "
-                            "or save a `.h3cont.safetensors` latent to continue one clip at a time.")
-                with gr.Row():
-                    self.cont_save = gr.Checkbox(value=False, label="Save continuation latent",
-                                                 info="Auto-on while chaining or resuming.",
-                                                 elem_id=f"{self.tab}_h3_cont_save")
-                    self.cont_stitch = gr.Checkbox(value=True, label="Stitch onto previous MP4",
-                                                   info="Exports a combined full video when resuming.",
-                                                   visible=False,
-                                                   elem_id=f"{self.tab}_h3_cont_stitch")
-                    start_hidden(self.cont_stitch)
-                self.cont_from = gr.File(file_types=[".safetensors"],
-                                         label="Continue from latent (.h3cont.safetensors)",
-                                         elem_id=f"{self.tab}_h3_cont_from")
-                self.cont_status = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_status")
+                gr.Markdown("Extend clips using raw latents (no VAE drift). Put `---` on its own line in the **main "
+                            "prompt** above to add windows without opening this menu, or adjust chaining below.")
                 with gr.Row():
                     self.cont_windows = gr.Slider(minimum=1, maximum=extend.MAX_WINDOWS, step=1, value=1,
                                                   label="Windows", elem_id=f"{self.tab}_h3_cont_windows")
@@ -213,15 +200,30 @@ class Panel(MediaFields):
                     self.cont_crossfade = gr.Slider(minimum=0, maximum=extend.DEFAULT_OVERLAP_FRAMES, step=1,
                                                     value=extend.DEFAULT_CROSSFADE_FRAMES,
                                                     label="Crossfade", elem_id=f"{self.tab}_h3_cont_crossfade")
+                self.cont_plan = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_plan")
                 self.cont_prompts = gr.Textbox(
                     lines=3,
                     visible=False,
                     label="Next window prompts (optional)",
-                    placeholder="Window 1 uses the main prompt above.\nSeparate prompts for windows 2, 3, ... with a line containing ---",
+                    placeholder="Optional — you can also put --- lines directly in the main prompt above.\nWindow 1 uses the main prompt; separate windows 2, 3, ... with a line containing ---",
                     elem_id=f"{self.tab}_h3_cont_prompts",
                 )
                 start_hidden(self.cont_prompts)
-                self.cont_plan = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_plan")
+                with gr.Accordion("Resume saved clip (.h3cont.safetensors)", open=False,
+                                  elem_id=f"{self.tab}_h3_cont_resume"):
+                    with gr.Row():
+                        self.cont_save = gr.Checkbox(value=False, label="Save continuation latent",
+                                                     info="Auto-on while chaining or resuming.",
+                                                     elem_id=f"{self.tab}_h3_cont_save")
+                        self.cont_stitch = gr.Checkbox(value=True, label="Stitch onto previous MP4",
+                                                       info="Exports a combined full video when resuming.",
+                                                       visible=False,
+                                                       elem_id=f"{self.tab}_h3_cont_stitch")
+                        start_hidden(self.cont_stitch)
+                    self.cont_from = gr.File(file_types=[".safetensors"],
+                                             label="Continue from latent (.h3cont.safetensors)",
+                                             elem_id=f"{self.tab}_h3_cont_from")
+                    self.cont_status = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_status")
             # after the generation, frame by frame with Forge's upscalers; the original video is kept
             with gr.Accordion("Upscale", open=False, elem_id=f"{self.tab}_h3_upscale"):
                 gr.Markdown("Upscales the finished video frame by frame and saves it next to the original, with "

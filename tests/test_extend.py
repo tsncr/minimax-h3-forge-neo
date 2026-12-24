@@ -570,6 +570,54 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                         mock.patch("forge_h3.media.probe_video", return_value=info):
                     media.stitch_videos(first, second, out, cancelled=lambda: True)
 
+    def test_inline_prompts_split_and_resolve(self):
+        self.assertEqual(extend.split_inline_prompts(""), [])
+        self.assertEqual(extend.split_inline_prompts("Single shot --- not a separator line"), ["Single shot --- not a separator line"])
+        self.assertEqual(extend.split_inline_prompts("\n---\nOnly one\n---\n"), ["Only one"])
+        self.assertEqual(
+            extend.split_inline_prompts("Win 1\n\n---\n\nWin 2\n  ----  \nWin 3"),
+            ["Win 1", "Win 2", "Win 3"],
+        )
+
+        # Default settings auto-expand from lone --- separators in the main prompt.
+        base = extend.ContinuationSettings()
+        updated, first, split = extend.resolve_inline_prompts(base, "Win 1\n\n---\n\nWin 2\n\n---\n\nWin 3")
+        self.assertTrue(split)
+        self.assertEqual(first, "Win 1")
+        self.assertEqual(updated.windows, 3)
+        self.assertTrue(updated.save_latent)
+        self.assertEqual(extend.parse_window_prompts(first, updated.window_prompts, updated.windows),
+                         ["Win 1", "Win 2", "Win 3"])
+
+        # Explicit Windows > 1 is respected instead of being overwritten by block count.
+        explicit_win = extend.ContinuationSettings(windows=2, overlap_frames=39, crossfade_frames=2)
+        updated2, first2, split2 = extend.resolve_inline_prompts(explicit_win, "A\n---\nB\n---\nC")
+        self.assertTrue(split2)
+        self.assertEqual(first2, "A")
+        self.assertEqual(updated2.windows, 2)
+        self.assertEqual((updated2.overlap_frames, updated2.crossfade_frames), (39, 2))
+        self.assertEqual(extend.parse_window_prompts(first2, updated2.window_prompts, updated2.windows), ["A", "B"])
+
+        # Non-empty Next window prompts box always takes precedence.
+        with_extra = extend.ContinuationSettings(windows=2, window_prompts="Panel Win 2")
+        same, raw, did_split = extend.resolve_inline_prompts(with_extra, "A\n---\nB")
+        self.assertFalse(did_split)
+        self.assertIs(same, with_extra)
+        self.assertEqual(raw, "A\n---\nB")
+
+        # Single block and non-separator prompts pass through untouched.
+        same2, raw2, did_split2 = extend.resolve_inline_prompts(base, "Just one window")
+        self.assertFalse(did_split2)
+        self.assertEqual(raw2, "Just one window")
+        self.assertFalse(same2.active)
+
+        # More than MAX_WINDOWS inline blocks clamps cleanly.
+        many = "\n---\n".join(f"W{i}" for i in range(extend.MAX_WINDOWS + 4))
+        clamped, first_m, did_split_m = extend.resolve_inline_prompts(base, many)
+        self.assertTrue(did_split_m)
+        self.assertEqual(first_m, "W0")
+        self.assertEqual(clamped.windows, extend.MAX_WINDOWS)
+
 
 if __name__ == "__main__":
     unittest.main()

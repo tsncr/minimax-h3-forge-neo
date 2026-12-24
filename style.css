@@ -1,0 +1,91 @@
+.h3-win-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    margin-top: 4px;
+    margin-bottom: 2px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-color-primary, rgba(255, 255, 255, 0.12));
+    background: var(--background-fill-secondary, rgba(24, 28, 36, 0.72));
+    font-size: 12px;
+    line-height: 1.3;
+}
+
+.h3-win-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #dbeafe;
+    background: rgba(59, 130, 246, 0.25);
+    border: 1px solid rgba(96, 165, 250, 0.35);
+}
+
+.h3-win-count {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    color: var(--body-text-color-subdued, #9ca3af);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+
+.h3-win-count.is-multi {
+    color: #bfdbfe;
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(96, 165, 250, 0.38);
+    font-weight: 600;
+}
+
+.h3-win-count.is-warn {
+    color: #fde68a;
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(251, 191, 36, 0.42);
+    font-weight: 600;
+}
+
+.h3-win-spacer {
+    flex: 1 1 auto;
+}
+
+.h3-win-btn {
+    appearance: none;
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid var(--border-color-primary, rgba(255, 255, 255, 0.16));
+    background: var(--button-secondary-background-fill, rgba(255, 255, 255, 0.07));
+    color: var(--body-text-color, #e5e7eb);
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    white-space: nowrap;
+}
+
+.h3-win-btn:hover:not(:disabled) {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: rgba(96, 165, 250, 0.48);
+}
+
+.h3-win-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.h3-win-settings {
+    background: transparent;
+    border-color: transparent;
+    color: var(--body-text-color-subdued, #9ca3af);
+}
+
+.h3-win-settings:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: var(--body-text-color, #e5e7eb);
+}

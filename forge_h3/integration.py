@@ -483,11 +483,28 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     if guide:
         p.h3_guide = references.collect_guide(request.guide_index, request.frames, p.width, p.height, guide["video"],
                                               guide["audio"], guide["soundtrack"], ffmpeg)
+    inline_split = False
+    first_prompt = None
+    if request.output == "Video":
+        base_cont = continuation if continuation is not None else extend.ContinuationSettings()
+        resolved_cont, first_prompt, inline_split = extend.resolve_inline_prompts(base_cont, getattr(p, "prompt", ""))
+        if inline_split:
+            raw_blocks = extend.split_inline_prompts(getattr(p, "prompt", ""))
+            if base_cont.windows <= 1 and len(raw_blocks) > extend.MAX_WINDOWS:
+                print(f"[MiniMax H3] Continuation: found {len(raw_blocks)} inline windows; clamping to {extend.MAX_WINDOWS}.")
+            continuation = resolved_cont
     if continuation is not None and continuation.active:
         has_soundtrack = bool(request.output == "Video" and request.include_audio
                               and soundtrack not in (None, "", GENERATED_SOUNDTRACK))
         extend.validate_request(continuation, request, is_img2img=is_img2img,
                                 has_guide=p.h3_guide is not None, has_soundtrack=has_soundtrack)
+        if inline_split:
+            p.prompt = first_prompt
+            if getattr(p, "all_prompts", None):
+                p.all_prompts = [
+                    (extend.split_inline_prompts(entry) or [entry])[0] if entry else entry
+                    for entry in p.all_prompts
+                ]
         p.h3_continuation = continuation
         if continuation.continue_from:
             source = extend.load_checkpoint(continuation.continue_from)
