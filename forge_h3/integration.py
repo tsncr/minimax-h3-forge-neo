@@ -1109,28 +1109,51 @@ def _set_sparse_attention(p):
 
 
 def _capture_continuation_sample(p):
-    """Capture Forge's exact sampler.sample signature on Window 1 so later windows reuse it cleanly."""
+    """Capture Forge's exact sampler.sample or sampler.sample_img2img call on Window 1 so later windows reuse it."""
     sampler = getattr(p, "sampler", None)
-    if sampler is None or not hasattr(sampler, "sample"):
+    if sampler is None:
         return
-    original = sampler.sample
+    originals = {}
+    for name in ("sample", "sample_img2img"):
+        if hasattr(sampler, name):
+            originals[name] = getattr(sampler, name)
+    if not originals:
+        return
 
-    def sample(*args, **kwargs):
-        sampler.sample = original
-        p.h3_continuation_sample_call = {"fn": original, "args": args, "kwargs": kwargs,
-                                         "sampler": sampler, "restore": None}
-        return original(*args, **kwargs)
+    def _restore_all():
+        for name, orig in originals.items():
+            setattr(sampler, name, orig)
 
-    p.h3_continuation_sample_call = {"fn": None, "args": (), "kwargs": {},
-                                     "sampler": sampler, "restore": original}
-    sampler.sample = sample
+    def _make_wrapper(name, orig):
+        def wrapped(*args, **kwargs):
+            _restore_all()
+            p.h3_continuation_sample_call = {
+                "kind": name, "fn": orig, "args": args, "kwargs": kwargs,
+                "sampler": sampler, "restore": None, "restore_map": None,
+            }
+            return orig(*args, **kwargs)
+        return wrapped
+
+    p.h3_continuation_sample_call = {
+        "kind": None, "fn": None, "args": (), "kwargs": {},
+        "sampler": sampler, "restore": originals.get("sample"), "restore_map": originals,
+    }
+    for name, orig in originals.items():
+        setattr(sampler, name, _make_wrapper(name, orig))
 
 
 def _restore_continuation_sampler(p):
-    """Ensure sampler.sample is restored even if sampling raised before entering the wrapper."""
+    """Ensure sampler methods are restored even if sampling raised before entering either wrapper."""
     call = getattr(p, "h3_continuation_sample_call", None)
-    if call and call.get("restore") is not None and call.get("sampler") is not None:
-        call["sampler"].sample = call["restore"]
+    if not call or call.get("sampler") is None:
+        return
+    sampler = call["sampler"]
+    restore_map = call.get("restore_map")
+    if restore_map:
+        for name, orig in restore_map.items():
+            setattr(sampler, name, orig)
+    elif call.get("restore") is not None:
+        sampler.sample = call["restore"]
 
 
 def _frames_to_uint8(frames):
@@ -1187,12 +1210,20 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
     orig_args = list(call["args"])
     orig_kwargs = dict(call["kwargs"])
     sample_fn = call["fn"]
+    is_img2img = call.get("kind") == "sample_img2img"
     orig_prompt = p.prompt
     orig_seeds = list(p.seeds)
     orig_rng = p.rng
-    orig_c = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("conditioning")
-    orig_uc = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("unconditional_conditioning")
-    orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
+    if is_img2img:
+        orig_x = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("noise")
+        if orig_x is None:
+            orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
+        orig_c = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("conditioning")
+        orig_uc = orig_args[4] if len(orig_args) > 4 else orig_kwargs.get("unconditional_conditioning")
+    else:
+        orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
+        orig_c = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("conditioning")
+        orig_uc = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("unconditional_conditioning")
     if orig_x is None:
         raise H3Error("Continuation could not capture the initial latent tensor from Forge's sampler.")
     prev_prompt = prompts[0]
@@ -1266,25 +1297,31 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
 
             call_args = list(orig_args)
             call_kwargs = dict(orig_kwargs)
-            if len(call_args) >= 4:
-                call_args[0] = p_win
-                call_args[1] = win_noise
-                call_args[2] = cur_c
-                call_args[3] = cur_uc
+            if is_img2img:
+                import torch
+                win_init = torch.zeros_like(win_noise)
+                p_win.init_latent = win_init
+                # Forge Neo sample_img2img(p, x, noise, conditioning, unconditional_conditioning, ...)
+                replacements = [
+                    ("p", p_win),
+                    ("x", win_init),
+                    ("noise", win_noise),
+                    ("conditioning", cur_c),
+                    ("unconditional_conditioning", cur_uc),
+                ]
             else:
-                if len(call_args) >= 1:
-                    call_args[0] = p_win
+                # Forge Neo sample(p, x, conditioning, unconditional_conditioning, ...)
+                replacements = [
+                    ("p", p_win),
+                    ("x", win_noise),
+                    ("conditioning", cur_c),
+                    ("unconditional_conditioning", cur_uc),
+                ]
+            for pos, (kw, val) in enumerate(replacements):
+                if pos < len(call_args):
+                    call_args[pos] = val
                 else:
-                    call_kwargs["p"] = p_win
-                if len(call_args) >= 2:
-                    call_args[1] = win_noise
-                else:
-                    call_kwargs["x"] = win_noise
-                if len(call_args) >= 3:
-                    call_args[2] = cur_c
-                else:
-                    call_kwargs["conditioning"] = cur_c
-                call_kwargs["unconditional_conditioning"] = cur_uc
+                    call_kwargs[kw] = val
 
             direction_tag = " backward" if is_backward else ""
             print(f"[MiniMax H3] Continuation{direction_tag} window {idx + 1}/{continuation.windows}: "

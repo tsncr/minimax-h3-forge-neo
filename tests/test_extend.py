@@ -817,6 +817,135 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
             self.assertEqual(kw["crossfade_frames"], 6)
             self.assertEqual(kw["first_frames"], 108)
 
+    def test_capture_and_restore_both_sampler_methods(self):
+        class FakeSampler:
+            def sample(self, p, x, c, uc):
+                return ("txt2img", x)
+
+            def sample_img2img(self, p, x, noise, c, uc, image_conditioning=None):
+                return ("img2img", x, noise)
+
+        sampler = FakeSampler()
+        orig_sample = sampler.sample
+        orig_i2i = sampler.sample_img2img
+        p = SimpleNamespace(sampler=sampler, h3_continuation_sample_call=None)
+
+        integration._capture_continuation_sample(p)
+        self.assertNotEqual(sampler.sample, orig_sample)
+        self.assertNotEqual(sampler.sample_img2img, orig_i2i)
+
+        # Restoring before entering either wrapper puts both back.
+        integration._restore_continuation_sampler(p)
+        self.assertEqual(sampler.sample, orig_sample)
+        self.assertEqual(sampler.sample_img2img, orig_i2i)
+
+        # Calling sample_img2img captures kind="sample_img2img" and restores both methods immediately.
+        integration._capture_continuation_sample(p)
+        res = sampler.sample_img2img(p, "init0", "noise0", "c0", "uc0", image_conditioning="ic0")
+        self.assertEqual(res, ("img2img", "init0", "noise0"))
+        self.assertEqual(sampler.sample, orig_sample)
+        self.assertEqual(sampler.sample_img2img, orig_i2i)
+        self.assertEqual(p.h3_continuation_sample_call["kind"], "sample_img2img")
+        self.assertEqual(p.h3_continuation_sample_call["kwargs"], {"image_conditioning": "ic0"})
+
+    def test_img2img_continuation_replays_shifted_args_and_clears_first_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "i2i.h3cont.safetensors"
+            shapes = _stream_shapes(22, 128, 128, audio=True)
+            encoded = []
+            sampled = []
+
+            class FakeEngine:
+                def __init__(self):
+                    self.first_frame = torch.zeros(1, 128, 128, 3)
+                    self.last_frame = None
+                    self.guide = None
+                    self.guide_latents = None
+                    self.capture_latents = False
+                    self.generation = _Generation(shapes=shapes, seed=42, audio_scale=4.0)
+
+                def set_guide(self, g):
+                    self.guide = g
+
+                def set_guide_latents(self, gl):
+                    self.guide_latents = gl
+
+                def set_capture_latents(self, enabled):
+                    self.capture_latents = enabled
+
+                def get_learned_conditioning(self, prompts):
+                    encoded.append((list(prompts), self.first_frame is not None))
+                    return f"cond:{prompts[0]}"
+
+                def prepare(self, frames, width, height, seed):
+                    self.generation = _Generation(shapes=shapes, seed=seed, audio_scale=4.0)
+                    return (1, 1, shapes.video_size + shapes.audio[1] * shapes.audio[2] * shapes.audio[3])
+
+                def decode_first_stage(self, samples):
+                    self.generation.frames = torch.full((22, 3, 128, 128), 0.5)
+                    self.generation.waveform = torch.zeros((2, round(22 / 24 * 32000)))
+                    self.generation.video_latent = torch.randn(*shapes.video)
+                    self.generation.audio_latent = torch.randn(*shapes.audio)
+
+            def fake_i2i(p_arg, x, noise, c, uc, image_conditioning=None):
+                sampled.append({
+                    "p_init_zero": float(p_arg.init_latent.abs().sum()) == 0.0,
+                    "x_zero": float(x.abs().sum()) == 0.0,
+                    "noise_val": float(noise.mean()),
+                    "c": c,
+                    "uc": uc,
+                    "ic": image_conditioning,
+                })
+                return noise
+
+            engine = FakeEngine()
+            settings = extend.ContinuationSettings(
+                save_latent=True, windows=2, overlap_frames=5, crossfade_frames=2, window_prompts="Second beat"
+            )
+            request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va", first_frame=True)
+            fake_p = SimpleNamespace(
+                prompt="First beat", negative_prompt="neg",
+                seeds=[42], steps=8, cfg_scale=1.0, rng=None,
+                init_latent=torch.ones(1, 1, 1, 10),
+                h3_continuation_deferred_last=None,
+                h3_continuation_deferred_first=None,
+                h3_continuation_sample_call={
+                    "kind": "sample_img2img",
+                    "fn": fake_i2i,
+                    "args": (None, torch.zeros(1, 1, 1, 10), torch.full((1, 1, 1, 10), 2.0), "c1", "uc1"),
+                    "kwargs": {"image_conditioning": "ic1"},
+                },
+            )
+            fake_rng = SimpleNamespace(
+                ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.full((1, *shape), 3.0))
+            )
+            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
+            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
+            with mock.patch.dict("sys.modules", {
+                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
+                "forge_h3.native.patches": fake_patches,
+            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+                _, _, _, _, completed, last_seed, was_interrupted = integration._run_continuation_windows(
+                    fake_p, request, settings, engine,
+                    np.zeros((22, 128, 128, 3), dtype=np.uint8),
+                    np.zeros((2, round(22 / 24 * 32000)), dtype=np.float32),
+                    torch.randn(*shapes.video), torch.randn(*shapes.audio), ckpt,
+                )
+
+            self.assertFalse(was_interrupted)
+            self.assertEqual(completed, 2)
+            self.assertEqual(last_seed, 43)
+            self.assertEqual(encoded, [(["Second beat"], False)])
+            self.assertEqual(sampled, [{
+                "p_init_zero": True,
+                "x_zero": True,
+                "noise_val": 3.0,
+                "c": "cond:Second beat",
+                "uc": "uc1",
+                "ic": "ic1",
+            }])
+
 
 if __name__ == "__main__":
     unittest.main()
