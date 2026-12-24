@@ -194,7 +194,12 @@
             if (existing) existing.remove();
 
             const entry = buildBar(tab, textarea);
-            promptWrap.insertAdjacentElement("afterend", entry.bar);
+            const promptRow = document.getElementById(`${tab}_prompt_row`);
+            if (promptRow && promptRow.parentElement) {
+                promptRow.insertAdjacentElement("afterend", entry.bar);
+            } else {
+                promptWrap.insertAdjacentElement("afterend", entry.bar);
+            }
             textarea.addEventListener("input", () => updateTab(tab));
             textarea.addEventListener("change", () => updateTab(tab));
             mounted.set(tab, entry);
