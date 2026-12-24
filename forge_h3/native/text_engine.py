@@ -19,6 +19,9 @@ from .ph3 import HIDDEN_STATES, edit_prompt
 PAD = 151643
 VISION_START = 151652
 VISION_END = 151653
+# Extra VRAM headroom for GGUF Qwen3-VL dequantization buffers so 24 GB cards partial-offload a few TE layers
+# instead of full-loading ~17 GiB and OOMing inside JointTextEncoder (the DiT still keeps the full VRAM budget).
+GGUF_PROMPT_RESERVE = 8 * 1024**3
 # MiniMax-H3-Image labels the pictures before the prompt "Picture 1: " (ComfyUI MiniMaxH3ImageConditioning)
 H3_IMAGE_PICTURE_LABEL = "Picture {}: "
 
@@ -60,7 +63,10 @@ class MiniMaxH3TextEngine:
         """The memory one prompt pass needs next to this encoder's weights: its own sizes, the 32B's or the 4B's."""
         encoder = self.text_encoder.transformer
         kept = len(HIDDEN_STATES) if hasattr(encoder, "text_connector") else 0
-        return prompt_memory(pictures, video_blocks, encoder.model.config.hidden_size, encoder.model.config.intermediate_size, kept)
+        reserve = prompt_memory(pictures, video_blocks, encoder.model.config.hidden_size, encoder.model.config.intermediate_size, kept)
+        if getattr(encoder, "_h3_gguf", False):
+            return max(reserve, GGUF_PROMPT_RESERVE)
+        return reserve
 
     def tokenize(self, texts: str | list[str]) -> EMBEDDINGS | list[EMBEDDINGS]:
         return self.tokenizer.tokenizer(texts, add_special_tokens=False)["input_ids"]

@@ -369,6 +369,7 @@ def _hook_components() -> None:
                 text_encoder = original(guess, component_name, lib_name, cls_name, repo_path, state_dict)
             if gguf:
                 gguf_vision.cast_to_input(text_encoder.visual)
+                text_encoder._h3_gguf = True
             _file_backed("text encoder", text_encoder, storages)
             return text_encoder
 

@@ -613,6 +613,14 @@ class EngineTests(unittest.TestCase):
                          prompt_memory(pictures, [], 2560, 9728, 5))
         # a Plato's Key encoder reads the text only
         self.assertEqual(reserve(self.module.PlatosKeyTextEngine, encoder(5120, 25600)), prompt_memory([], []))
+        # GGUF encoders keep extra headroom for dequantization buffers without changing non-GGUF reserves
+        self.assertEqual(reserve(self.module.MiniMaxH3TextEngine, encoder(5120, 25600, _h3_gguf=True)),
+                         max(prompt_memory(pictures, []), self.module.GGUF_PROMPT_RESERVE))
+        engine = object.__new__(self.module.MiniMaxH3TextEngine)
+        engine.text_encoder = types.SimpleNamespace(transformer=encoder(5120, 25600, _h3_gguf=True))
+        self.assertEqual(engine.working_memory([], []), self.module.GGUF_PROMPT_RESERVE)
+        many_blocks = [(768, 1152)] * 20
+        self.assertEqual(engine.working_memory([], many_blocks), prompt_memory([], many_blocks))
 
 
 @unittest.skipIf(torch is None, "needs torch and comfy-kitchen")
