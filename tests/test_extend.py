@@ -1476,6 +1476,59 @@ class BridgeModeTests(unittest.TestCase):
             self.assertEqual(ckpt.total_frames, 328)
             self.assertEqual(sidecar["continuation"]["total_frames"], 328)
 
+    def test_allowed_video_roots_cross_tab_and_manual_save_resolution(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manual_dir = root / "videos"
+            txt2img_dir = root / "txt2img-videos"
+            img2img_dir = root / "img2img-videos"
+            outside_dir = root / "outside"
+            for d in (manual_dir, txt2img_dir, img2img_dir / "2026-12-24", outside_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            opts = types.SimpleNamespace(outdir_samples="", outdir_videos=str(manual_dir))
+            roots = integration.allowed_video_roots(opts, txt2img_dir)
+
+            # img2img (including date subfolder) -> txt2img
+            i2i_mp4 = img2img_dir / "2026-12-24" / "clip.mp4"
+            i2i_mp4.write_bytes(b"mp4")
+            state_i2i = extend.ContinuationState(
+                path=txt2img_dir / "clip.h3cont.safetensors",
+                video_latent=torch.zeros(1, 24, 7, 8, 8),
+                audio_latent=None, frames=22, width=128, height=128,
+                previous_video=str(i2i_mp4),
+            )
+            resolved_i2i, note_i2i = extend.resolve_previous_video(state_i2i, allowed_roots=roots)
+            self.assertEqual(resolved_i2i, i2i_mp4.resolve())
+            self.assertEqual(note_i2i, "")
+
+            # manual videos/ keeper -> txt2img
+            kept_mp4 = manual_dir / "kept.mp4"
+            kept_mp4.write_bytes(b"mp4")
+            state_kept = extend.ContinuationState(
+                path=txt2img_dir / "kept.h3cont.safetensors",
+                video_latent=torch.zeros(1, 24, 7, 8, 8),
+                audio_latent=None, frames=22, width=128, height=128,
+                previous_video=str(kept_mp4),
+            )
+            resolved_kept, note_kept = extend.resolve_previous_video(state_kept, allowed_roots=roots)
+            self.assertEqual(resolved_kept, kept_mp4.resolve())
+            self.assertEqual(note_kept, "")
+
+            # outside root -> blocked
+            evil_mp4 = outside_dir / "evil.mp4"
+            evil_mp4.write_bytes(b"mp4")
+            state_evil = extend.ContinuationState(
+                path=txt2img_dir / "evil.h3cont.safetensors",
+                video_latent=torch.zeros(1, 24, 7, 8, 8),
+                audio_latent=None, frames=22, width=128, height=128,
+                previous_video=str(evil_mp4),
+            )
+            resolved_evil, note_evil = extend.resolve_previous_video(state_evil, allowed_roots=roots)
+            self.assertIsNone(resolved_evil)
+            self.assertIn("outside", note_evil)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -151,6 +151,8 @@ if REFORGE:
     script_callbacks.on_after_component(reforge_ui.capture)
     script_callbacks.on_script_unloaded(reforge_ui.reset)
 else:
+    if ENABLED:
+        script_callbacks.on_before_ui(patches.hook_ui_save)
     script_callbacks.on_before_ui(ui.reset)
     script_callbacks.on_after_component(ui.capture)
     script_callbacks.on_ui_tabs(ui.bind_all)

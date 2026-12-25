@@ -485,6 +485,31 @@ def _hook_lora_patches() -> None:
                                                            lambda m: isinstance(m, MiniMaxH3Model))
 
 
+def _hook_processed_js() -> None:
+    from modules import processing
+
+    from .. import integration
+
+    cls = getattr(processing, "Processed", None)
+    original = getattr(cls, "js", None) if cls is not None else None
+    if original is not None:
+        cls.js = integration.wrap_processed_js(original)
+
+
+def hook_ui_save() -> None:
+    """Wrap modules.ui_common.save_files so manual Save/Zip buttons copy H3 videos and sidecars."""
+    try:
+        from modules import ui_common
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not hook manual Save for H3 videos: {e}")
+        return
+    original = getattr(ui_common, "save_files", None)
+    if original is not None:
+        from .. import integration
+
+        ui_common.save_files = integration.wrap_ui_save(original)
+
+
 def apply() -> None:
     global _applied
     if _applied:
@@ -539,6 +564,14 @@ def apply() -> None:
     except Exception as e:
         # LoRAs still load; an adaLN LoRA made for the other build (pruned or full) is then not converted
         logger.warning(f"[MiniMax H3] could not add the adaLN LoRA conversion: {e}")
+    try:
+        _hook_processed_js()
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not hook Processed.js for H3 video saving: {e}")
+    try:
+        hook_ui_save()
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not hook manual Save for H3 videos: {e}")
 
     _applied = True
     print(f"[MiniMax H3] native backend enabled (torch {torch.__version__}, {os.path.basename(model.CONFIG_DIR)})")

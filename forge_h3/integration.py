@@ -4,9 +4,16 @@ Forge loads the model (native/patches.py registers it), samples and decodes as u
 Frames control into H3's length, give the sampler the packed video+audio noise, and write the MP4 with sound.
 """
 
+import functools
 import json
+import ntpath
+import os
+import secrets
+import shutil
+import types
 from fractions import Fraction
 from pathlib import Path
+from zipfile import ZipFile
 
 from . import blank_reference, detail, extend, frame_line, keyframes, references
 from . import upscale as upscale_module
@@ -404,6 +411,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     _drop_refiner(p)
     from modules import processing, shared
     is_img2img = isinstance(p, processing.StableDiffusionProcessingImg2Img)
+    p.h3_is_img2img = is_img2img
     validate_processing(p)
     if control2 and not control:
         raise H3Error("The second H3 control uses the Fun ControlNet of the first: select it under Control.")
@@ -1441,21 +1449,297 @@ def after_sampling(p):
         patches.end_sampling()
 
 
+def _is_img2img(p) -> bool:
+    cached = getattr(p, "h3_is_img2img", None)
+    if cached is not None:
+        return bool(cached)
+    try:
+        from modules import processing
+        cls = getattr(processing, "StableDiffusionProcessingImg2Img", None)
+        if isinstance(cls, type):
+            return isinstance(p, cls)
+    except Exception:
+        pass
+    return bool(getattr(p, "init_images", None))
+
+
+def video_output_dirs(opts) -> tuple[Path, Path, Path]:
+    """Return (txt2img_dir, img2img_dir, manual_save_dir) derived from opts.outdir_videos."""
+    raw = str(getattr(opts, "outdir_videos", "") or "").strip() or "outputs/videos"
+    manual_dir = Path(raw)
+    base = manual_dir.parent if manual_dir.name.lower() == "videos" else manual_dir
+    return base / "txt2img-videos", base / "img2img-videos", manual_dir
+
+
+def allowed_video_roots(opts, *extra) -> list[Path]:
+    """Return all configured H3 video output directories for safe cross-tab lookup and manual saving."""
+    candidates: list[Path] = list(video_output_dirs(opts))
+    outdir_samples = getattr(opts, "outdir_samples", "")
+    if outdir_samples:
+        candidates.append(Path(outdir_samples))
+    for item in extra:
+        if item:
+            candidates.append(Path(item))
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except (OSError, ValueError):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(resolved)
+    return unique
+
+
+def _video_sidecar_suffix(path: Path) -> str:
+    if path.name.lower().endswith(extend.SUFFIX.lower()):
+        return extend.SUFFIX
+    return path.suffix.lower()
+
+
+def _clip_base_stem(path: Path) -> str:
+    name = path.name
+    if name.lower().endswith(extend.SUFFIX.lower()):
+        stem = name[: -len(extend.SUFFIX)]
+    else:
+        stem = path.stem
+    while True:
+        lower = stem.lower()
+        if lower.endswith("-upscaled"):
+            stem = stem[: -len("-upscaled")]
+        elif lower.endswith("-stitched"):
+            stem = stem[: -len("-stitched")]
+        else:
+            return stem
+
+
+def _safe_subfolder(root: Path, raw_subfolder: str) -> Path | None:
+    """Resolve a relative subfolder under root, rejecting UNC, drive, absolute, null-byte, or '..' paths first."""
+    subfolder = str(raw_subfolder or "").lstrip(" ").rstrip("\\ /")
+    if not subfolder or "\x00" in subfolder:
+        return None
+    normalized = subfolder.replace("/", "\\")
+    if normalized.startswith("\\") or ntpath.splitdrive(normalized)[0] or Path(subfolder).is_absolute():
+        return None
+    if any(part == ".." for part in normalized.split("\\")):
+        return None
+    try:
+        candidate = (root / subfolder).resolve()
+        root_resolved = root.resolve()
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_relative_to(root_resolved):
+        return None
+    return candidate
+
+
+def _validate_h3_save_path(raw: str, allowed_roots: list[Path], *, allowed_suffixes: tuple[str, ...]) -> Path | None:
+    text = str(raw or "").strip()
+    if not text or "\x00" in text or text.replace("/", "\\").startswith("\\\\"):
+        return None
+    try:
+        resolved = Path(text).resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    if _video_sidecar_suffix(resolved).lower() not in allowed_suffixes:
+        return None
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        return None
+    return resolved
+
+
+def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
+    """Copy an H3 MP4 and its .json/.h3cont.safetensors sidecars into the manual save folder (outdir_videos).
+
+    Matches Forge Neo's manual Save for images (ui_common.save_files), which always writes to outdir_save
+    rather than outdir_samples.
+    """
+    import gradio as gr
+    from modules import images, shared
+    from modules.ui_common import plaintext_to_html
+
+    opts = shared.opts
+    allowed_roots = allowed_video_roots(opts)
+    primary = _validate_h3_save_path(data.get("h3_video_path", ""), allowed_roots, allowed_suffixes=(".mp4",))
+    if primary is None:
+        return gr.update(value=[], visible=False), plaintext_to_html("H3 video not found to save.")
+
+    primary_base = _clip_base_stem(primary)
+    sources: list[Path] = [primary]
+    seen_sources: set[Path] = {primary}
+    seen_suffixes: set[str] = {".mp4"}
+    raw_files = data.get("h3_saved_files")
+    if isinstance(raw_files, (list, tuple)):
+        for item in raw_files:
+            resolved = _validate_h3_save_path(
+                item, allowed_roots, allowed_suffixes=(".json", extend.SUFFIX.lower())
+            )
+            if resolved is None or resolved in seen_sources:
+                continue
+            if resolved.parent != primary.parent or _clip_base_stem(resolved) != primary_base:
+                continue
+            sfx = _video_sidecar_suffix(resolved).lower()
+            if sfx in seen_suffixes:
+                continue
+            seen_sources.add(resolved)
+            seen_suffixes.add(sfx)
+            sources.append(resolved)
+
+    _, _, dest_root = video_output_dirs(opts)
+    dest_dir = dest_root
+    if getattr(opts, "use_save_to_dirs_for_ui", False):
+        try:
+            p_stub = types.SimpleNamespace(**data)
+            prompt = data.get("prompt", "")
+            seed = data.get("seed", 0)
+            namegen = images.FilenameGenerator(p_stub, seed, prompt, image=None)
+            raw_sub = namegen.apply(getattr(opts, "directories_filename_pattern", "") or "[prompt_words]")
+            safe_dir = _safe_subfolder(dest_root, raw_sub)
+            if safe_dir is not None:
+                dest_dir = safe_dir
+        except Exception:
+            dest_dir = dest_root
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    base_stem = primary.stem
+    collision_suffixes = (".mp4", ".json", extend.SUFFIX)
+    dest_stem = None
+    for n in range(501):
+        candidate_stem = base_stem if n == 0 else f"{base_stem}-{n}"
+        zip_clash = do_make_zip and (dest_dir / f"{candidate_stem}.zip").exists()
+        if not zip_clash and not any((dest_dir / f"{candidate_stem}{sfx}").exists() for sfx in collision_suffixes):
+            dest_stem = candidate_stem
+            break
+    if dest_stem is None:
+        return gr.update(value=[], visible=False), plaintext_to_html(f"No free file name in {dest_dir}.")
+
+    dest_mp4 = (dest_dir / f"{dest_stem}.mp4").resolve()
+    fullfns: list[str] = []
+    filenames: list[str] = []
+    created: list[Path] = []
+    tmp_zip: Path | None = None
+    dest_root_resolved = dest_root.resolve()
+    try:
+        for src in sources:
+            sfx = _video_sidecar_suffix(src)
+            if sfx.lower() == extend.SUFFIX.lower():
+                dest = (dest_dir / f"{dest_stem}{extend.SUFFIX}").resolve()
+                try:
+                    state = extend.load_checkpoint(src)
+                    extend.save_checkpoint(
+                        dest, state.video_latent, state.audio_latent,
+                        frames=state.frames, width=state.width, height=state.height,
+                        seed=state.seed, previous_video=str(dest_mp4),
+                        window_index=state.window_index, total_frames=state.total_frames,
+                    )
+                except (H3Error, ValueError) as exc:
+                    print(f"[MiniMax H3] copying continuation checkpoint unchanged ({exc})")
+                    shutil.copy2(src, dest)
+            else:
+                dest = (dest_dir / f"{dest_stem}{sfx}").resolve()
+                shutil.copy2(src, dest)
+            created.append(dest)
+            fullfns.append(str(dest))
+            try:
+                filenames.append(os.path.relpath(dest, dest_root_resolved))
+            except ValueError:
+                filenames.append(dest.name)
+
+        if do_make_zip:
+            zip_path = (dest_dir / f"{dest_stem}.zip").resolve()
+            tmp_zip = zip_path.with_name(f".{zip_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            with ZipFile(tmp_zip, "w") as zip_file:
+                for fullfn, arcname in zip(fullfns, filenames):
+                    zip_file.write(fullfn, arcname=arcname)
+            os.replace(tmp_zip, zip_path)
+            tmp_zip = None
+            created.append(zip_path)
+            fullfns.insert(0, str(zip_path))
+    except Exception as exc:
+        if tmp_zip is not None and tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        for path in created:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return gr.update(value=[], visible=False), plaintext_to_html(f"Failed to save H3 video: {exc}")
+
+    return gr.update(value=fullfns, visible=True), plaintext_to_html(f"Saved: {', '.join(filenames)}")
+
+
+def wrap_processed_js(original):
+    """Wrap Processed.js to include h3_video_path and h3_saved_files when set by _write_video."""
+    if getattr(original, "_h3_wrapped", False):
+        return original
+
+    @functools.wraps(original)
+    def js(self):
+        result = original(self)
+        video_path = getattr(self, "h3_video_path", None)
+        if not video_path:
+            return result
+        try:
+            payload = json.loads(result) if isinstance(result, str) else dict(result)
+        except Exception:
+            return result
+        if not isinstance(payload, dict):
+            return result
+        payload["h3_video_path"] = str(video_path)
+        payload["h3_saved_files"] = [str(item) for item in (getattr(self, "h3_saved_files", None) or [video_path])]
+        return json.dumps(payload, default=lambda o: None) if isinstance(result, str) else payload
+
+    js._h3_wrapped = True
+    return js
+
+
+def wrap_ui_save(original):
+    """Wrap modules.ui_common.save_files so manual Save/Zip buttons copy H3 videos and sidecars."""
+    if getattr(original, "_h3_wrapped", False):
+        return original
+
+    @functools.wraps(original)
+    def save_files(js_data, images, do_make_zip, index):
+        if not images and js_data:
+            try:
+                data = json.loads(js_data) if isinstance(js_data, str) else js_data
+            except Exception:
+                data = None
+            if isinstance(data, dict) and str(data.get("h3_video_path") or "").strip():
+                return save_h3_video_files(data, do_make_zip=bool(do_make_zip))
+        return original(js_data, images, do_make_zip, index)
+
+    save_files._h3_wrapped = True
+    return save_files
+
+
 def video_target(p, seed):
-    """Where Forge Neo saves its own videos, named as it names its images: the Videos output folder (or the single
-    Output Directory, when Settings sets one), the image subfolder pattern when images are saved into subfolders, and
-    the <counter>-<filename pattern> name, so the newest clip sorts last."""
+    """Where Forge Neo saves its own videos, named as it names its images: txt2img-videos / img2img-videos derived
+    from the Videos output folder (or the single Output Directory, when Settings sets one), the image subfolder
+    pattern when images are saved into subfolders, and the <counter>-<filename pattern> name, so the newest clip sorts last."""
     from modules import images, shared
     opts = shared.opts
-    folder = Path(getattr(opts, "outdir_samples", "") or getattr(opts, "outdir_videos", "") or "outputs/videos")
+    outdir_samples = getattr(opts, "outdir_samples", "")
+    if outdir_samples:
+        folder = Path(outdir_samples)
+    else:
+        txt2img_dir, img2img_dir, _ = video_output_dirs(opts)
+        folder = img2img_dir if _is_img2img(p) else txt2img_dir
     prompts = getattr(p, "prompts", None)
     namegen = images.FilenameGenerator(p, seed, prompts[0] if prompts else p.prompt, image=None)
     to_dirs = getattr(opts, "save_to_dirs", False)
     if to_dirs:
-        subfolder = namegen.apply(getattr(opts, "directories_filename_pattern", "") or "[prompt_words]")
-        subfolder = subfolder.lstrip(" ").rstrip("\\ /")
-        if subfolder:
-            folder = folder / subfolder
+        raw_sub = namegen.apply(getattr(opts, "directories_filename_pattern", "") or "[prompt_words]")
+        safe_dir = _safe_subfolder(folder, raw_sub)
+        if safe_dir is not None:
+            folder = safe_dir
     folder.mkdir(parents=True, exist_ok=True)
     pattern = (getattr(p, "override_settings", None) or {}).get("samples_filename_pattern")
     if pattern is None:
@@ -1730,10 +2014,11 @@ def _write_video(p, processed, request, generation):
     was_interrupted = False
     checkpoint_path = extend.continuation_path_for(target)
 
+    video_roots = allowed_video_roots(shared.opts, target.parent)
     prev_video_path = ""
     prev_total_frames = 0
     if continuation is not None and cont_source is not None:
-        resolved_prev, prev_note = extend.resolve_previous_video(cont_source, allowed_roots=[target.parent])
+        resolved_prev, prev_note = extend.resolve_previous_video(cont_source, allowed_roots=video_roots)
         if resolved_prev is not None:
             prev_video_path = str(resolved_prev)
             prev_total_frames = cont_source.total_frames or cont_source.frames
@@ -1745,7 +2030,7 @@ def _write_video(p, processed, request, generation):
     end_total_frames = 0
     if continuation is not None and end_source is not None:
         resolved_end, end_note = extend.resolve_previous_video(
-            end_source, allowed_roots=[target.parent], label="end video"
+            end_source, allowed_roots=video_roots, label="end video"
         )
         if resolved_end is not None:
             end_video_path = str(resolved_end)
@@ -1802,6 +2087,7 @@ def _write_video(p, processed, request, generation):
         if (stitched_end and end_source is not None)
         else window_index
     )
+    saved_latent = ""
     if stitched_end and end_source is not None:
         saved_latent = extend.save_checkpoint(
             checkpoint_path, end_source.video_latent, end_source.audio_latent,
@@ -1837,8 +2123,14 @@ def _write_video(p, processed, request, generation):
                                                     saved_window_index, direction=side_dir, end_video=stitched_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
-    Path(output).with_suffix(".json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    sidecar_path = Path(output).with_suffix(".json")
+    sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
     processed.video_path = final_video_path
+    h3_files = [final_video_path, str(sidecar_path)]
+    if saved_latent:
+        h3_files.append(saved_latent)
+    processed.h3_video_path = final_video_path
+    processed.h3_saved_files = h3_files
     processed.comments += f"H3 video saved to {output}\n"
     chosen = getattr(p, "h3_upscale", None)
     if chosen:
@@ -1849,6 +2141,8 @@ def _write_video(p, processed, request, generation):
                               cancelled=export_cancelled,
                               transform=upscale_module.frame_function(chosen))
         processed.video_path = larger
+        processed.h3_video_path = larger
+        processed.h3_saved_files = [larger, *h3_files[1:]]
         processed.comments += f"H3 upscaled video saved to {larger}\n"
     for n, control in enumerate(getattr(p, "h3_controls", [])):
         if not control.preprocessor or control.frames is None:
