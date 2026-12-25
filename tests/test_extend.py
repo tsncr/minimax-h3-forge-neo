@@ -1588,25 +1588,37 @@ class UnifiedAnchorBarTests(unittest.TestCase):
         self.assertEqual(legacy_cont.direction, "Forward")
         self.assertEqual(legacy_cont.continue_to, "")
 
-        # Partial PANEL_ANCHORS with end_mode=None clears stale last_frame
+        # Partial PANEL_ANCHORS (43-arg legacy) with end_mode=None clears stale last_frame and scales
         partial_frames = integration.panel_frames(base + ["None", None, None])
         self.assertIsNone(partial_frames["first_frame"])
         self.assertIsNone(partial_frames["last_frame"])
+        self.assertIsNone(partial_frames["first_frame_scale"])
+        self.assertIsNone(partial_frames["last_frame_scale"])
 
-        # With PANEL_ANCHORS: Start=Frame + End=Latent ignores stale last_img and stale start latent
-        anchored = base + ["Frame", "start_img", "Latent"]
+        # With PANEL_ANCHORS: Start=Frame + End=Latent ignores stale last_img, end scale, and start latent
+        anchored = base + ["Frame", "start_img", "Latent", "Just resize", "Just resize"]
         af = integration.panel_frames(anchored)
         self.assertEqual(af["first_frame"], "start_img")
+        self.assertEqual(af["first_frame_scale"], "Just resize")
         self.assertIsNone(af["last_frame"])
+        self.assertIsNone(af["last_frame_scale"])
         ac = integration.panel_continuation(anchored)
         self.assertEqual((ac.direction, ac.continue_from, ac.continue_to),
                          ("Backward", "end.h3cont.safetensors", ""))
 
-        # Bridge ignores stale last_img and start_img
-        bridge = base + ["Latent", "start_img", "Latent"]
+        # Start=Frame + End=Frame forwards both scale modes
+        both_frames = base + ["Frame", "start_img", "Frame", "Crop and resize", "Just resize"]
+        bff = integration.panel_frames(both_frames)
+        self.assertEqual(bff["first_frame_scale"], "Crop and resize")
+        self.assertEqual(bff["last_frame_scale"], "Just resize")
+
+        # Bridge ignores stale last_img, start_img, and scales
+        bridge = base + ["Latent", "start_img", "Latent", "Just resize", "Just resize"]
         bf = integration.panel_frames(bridge)
         self.assertIsNone(bf["first_frame"])
         self.assertIsNone(bf["last_frame"])
+        self.assertIsNone(bf["first_frame_scale"])
+        self.assertIsNone(bf["last_frame_scale"])
         bc = integration.panel_continuation(bridge)
         self.assertEqual((bc.direction, bc.continue_from, bc.continue_to),
                          ("Bridge", "start.h3cont.safetensors", "end.h3cont.safetensors"))

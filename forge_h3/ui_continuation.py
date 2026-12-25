@@ -2,7 +2,7 @@
 
 import gradio as gr
 
-from . import extend
+from . import extend, keyframes
 from .contracts import GENERATED_SOUNDTRACK, STILL_VARIANTS, H3Error
 
 
@@ -54,8 +54,17 @@ class ContinuationFields:
                         visible=False, elem_id=f"{self.tab}_h3_start_frame",
                     )
                     start_hidden(self.start_frame)
+                    self.start_frame_scale = gr.Radio(
+                        list(keyframes.FRAME_SCALE_CHOICES),
+                        value=keyframes.FRAME_SCALE_CROP,
+                        label="Start frame scale",
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_start_frame_scale",
+                        elem_classes=["h3-seg"],
+                    )
+                    start_hidden(self.start_frame_scale)
                     self.start_img2img_note = gr.Markdown(
-                        "Uses the **img2img input image** above as Start frame.",
+                        "Uses the **img2img input image** & **Resize mode** above as Start frame.",
                         visible=False, elem_id=f"{self.tab}_h3_start_i2i_note",
                     )
                     start_hidden(self.start_img2img_note)
@@ -73,6 +82,15 @@ class ContinuationFields:
                         visible=False, elem_id=f"{self.tab}_h3_last_frame",
                     )
                     start_hidden(self.last_frame)
+                    self.end_frame_scale = gr.Radio(
+                        list(keyframes.FRAME_SCALE_CHOICES),
+                        value=keyframes.FRAME_SCALE_CROP,
+                        label="End frame scale",
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_end_frame_scale",
+                        elem_classes=["h3-seg"],
+                    )
+                    start_hidden(self.end_frame_scale)
                     self.cont_to = gr.File(
                         file_types=[".safetensors"],
                         label="End latent (.h3cont.safetensors)",
@@ -118,6 +136,7 @@ class ContinuationFields:
             self.cont_save, self.cont_from, self.cont_windows, self.cont_overlap, self.cont_crossfade,
             self.cont_stitch, self.cont_prompts, self.cont_direction, self.cont_to,
             self.start_mode, self.start_frame, self.end_mode,
+            self.start_frame_scale, self.end_frame_scale,
         ]
 
     def bind_continuation(self, native_frames, components, preset_allows_fn):
@@ -207,6 +226,8 @@ class ContinuationFields:
                 direction,
                 gr.update(value=status_md, visible=bool(status_md)),
                 plan_md,
+                gr.update(visible=show_start_frame),
+                gr.update(visible=show_end_frame),
             ]
 
         bar_inputs = [
@@ -220,7 +241,7 @@ class ContinuationFields:
         bar_outputs = [
             self.bar_slots, self.start_slot, self.start_frame, self.start_img2img_note, self.cont_from,
             self.end_slot, self.last_frame, self.cont_to, self.cont_stitch, self.cont_direction,
-            self.cont_status, self.cont_plan,
+            self.cont_status, self.cont_plan, self.start_frame_scale, self.end_frame_scale,
         ]
         bar_kw = dict(fn=update_bar_state, inputs=bar_inputs, outputs=bar_outputs, queue=False, show_progress=False)
 

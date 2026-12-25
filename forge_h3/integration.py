@@ -73,8 +73,9 @@ PANEL_FRAMES = slice(28, 30)
 PANEL_BETTER_SOUND = 30
 # then the Continuation (experimental) controls (extend.py)
 PANEL_CONTINUATION = slice(31, 40)
-# then the unified Start/End anchor selectors and txt2img Start frame (start_mode, start_frame, end_mode)
-PANEL_ANCHORS = slice(40, 43)
+# then the unified Start/End anchor selectors, txt2img Start frame, and per-frame scale modes
+# (start_mode, start_frame, end_mode, start_frame_scale, end_frame_scale)
+PANEL_ANCHORS = slice(40, 45)
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -239,14 +240,21 @@ def panel_media(values) -> dict:
 
 
 def panel_frames(values) -> dict:
-    """The panel's Last frame, frame instruction box, and (when present) txt2img Start frame, honoring Start/End modes."""
+    """The panel's Last frame, frame instruction box, and (when present) txt2img Start frame and frame scale modes."""
     last_frame, instruction = (list(values[PANEL_FRAMES]) + [None] * 2)[:2]
     if len(values) > PANEL_CONTINUATION.stop:
-        start_mode, first_raw, end_mode = (list(values[PANEL_ANCHORS]) + [None] * 3)[:3]
-        first_frame = first_raw if extend.parse_anchor_mode(start_mode) == extend.ANCHOR_FRAME else None
-        if extend.parse_anchor_mode(end_mode) != extend.ANCHOR_FRAME:
-            last_frame = None
-        return {"first_frame": first_frame, "last_frame": last_frame, "frame_instruction": bool(instruction)}
+        (start_mode, first_raw, end_mode, first_scale_raw, last_scale_raw) = (
+            list(values[PANEL_ANCHORS]) + [None] * 5
+        )[:5]
+        start_is_frame = extend.parse_anchor_mode(start_mode) == extend.ANCHOR_FRAME
+        end_is_frame = extend.parse_anchor_mode(end_mode) == extend.ANCHOR_FRAME
+        return {
+            "first_frame": first_raw if start_is_frame else None,
+            "last_frame": last_frame if end_is_frame else None,
+            "frame_instruction": bool(instruction),
+            "first_frame_scale": first_scale_raw if start_is_frame else None,
+            "last_frame_scale": last_scale_raw if end_is_frame else None,
+        }
     return {"last_frame": last_frame, "frame_instruction": bool(instruction)}
 
 
@@ -383,7 +391,8 @@ def collect_control(settings, width, height, frames, ffmpeg=""):
 
 def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios=(), ref_videos=(), keep_soundtrack=True,
                    guide=None, ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
-                   last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None):
+                   last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None,
+                   first_frame_scale=None, last_frame_scale=None):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
     p.h3_request = None
     p.h3_better_sound = bool(better_sound)
@@ -391,7 +400,8 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
     try:
         _before_process(p, output, include_audio, audio_shift, ref_audios, ref_videos, keep_soundtrack, guide, ref_media,
                         control, control2, soundtrack, upscale, last_frame, frame_instruction,
-                        continuation=continuation, first_frame=first_frame)
+                        continuation=continuation, first_frame=first_frame,
+                        first_frame_scale=first_frame_scale, last_frame_scale=last_frame_scale)
     except H3Error as error:
         set_pending_error(error)
         raise
@@ -428,7 +438,8 @@ def validate_img2img(p, mode="fl2va"):
 
 def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_videos=(), keep_soundtrack=True, guide=None,
                     ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
-                    last_frame=None, frame_instruction=False, continuation=None, first_frame=None):
+                    last_frame=None, frame_instruction=False, continuation=None, first_frame=None,
+                    first_frame_scale=None, last_frame_scale=None):
     p.h3_controls = []
     p.h3_soundtrack = None
     p.h3_upscale = None
@@ -525,8 +536,11 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
         p.h3_reference_images = images if variant == PH3_IMAGE else []
     else:
         if not is_img2img and not still:
-            first = keyframes.first_frame(p, p.width, p.height, chosen_first)
-        last = keyframes.last_frame(p, p.width, p.height, None if still else chosen)
+            first = keyframes.first_frame(p, p.width, p.height, chosen_first, scale=first_frame_scale)
+        last = keyframes.last_frame(
+            p, p.width, p.height, None if still else chosen,
+            scale=None if (still or chosen is None) else last_frame_scale,
+        )
     p.h3_first_frame = first
     request = GenerationRequest(width=p.width, height=p.height, frames=p.batch_size, output=output, include_audio=include_audio,
                                 first_frame=(is_img2img or first is not None) and mode == "fl2va", last_frame=last is not None,

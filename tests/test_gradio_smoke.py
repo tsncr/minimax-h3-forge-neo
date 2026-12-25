@@ -71,14 +71,16 @@ class GradioSmoke(unittest.TestCase):
                 patch.object(gr.Image, "__init__", port(gr.Image.__init__)), \
                 patch.object(gr.File, "__init__", port(gr.File.__init__)), \
                 patch.object(gr.Textbox, "__init__", port(gr.Textbox.__init__)), \
-                patch.object(gr.Markdown, "__init__", port(gr.Markdown.__init__)), gr.Blocks():
+                patch.object(gr.Markdown, "__init__", port(gr.Markdown.__init__)), \
+                patch.object(gr.Radio, "__init__", port(gr.Radio.__init__)), gr.Blocks():
             ui.capture(gr.Slider(1, 8, value=1, elem_id="txt2img_batch_size"))
             panel = ui.Panel(False)
             for component in (panel.accordion, panel.frames, panel.blank_accordion, panel.reference_media,
                               panel.continuation_accordion, panel.cont_stitch, panel.cont_prompts, panel.cont_to,
                               panel.cont_direction, panel.prompt_bar, panel.bar_slots, panel.start_slot,
-                              panel.start_frame, panel.start_img2img_note, panel.cont_from, panel.end_slot,
-                              panel.last_frame, panel.cont_status, ui.COMPONENTS["txt2img_h3_duration"]):
+                              panel.start_frame, panel.start_frame_scale, panel.start_img2img_note, panel.cont_from,
+                              panel.end_slot, panel.last_frame, panel.end_frame_scale, panel.cont_status,
+                              ui.COMPONENTS["txt2img_h3_duration"]):
                 self.assertIs(component.visible, False, component.elem_id)
 
     def test_panel_labels_are_unique_for_ui_config(self):
@@ -129,6 +131,7 @@ class GradioSmoke(unittest.TestCase):
             ])
             self.assertEqual(panel.inputs[integration.PANEL_ANCHORS], [
                 panel.start_mode, panel.start_frame, panel.end_mode,
+                panel.start_frame_scale, panel.end_frame_scale,
             ])
             self.assertEqual(len(panel.inputs), integration.PANEL_ANCHORS.stop)
             self.assertIs(sound, panel.better_sound)

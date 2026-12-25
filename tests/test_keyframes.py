@@ -101,6 +101,98 @@ class GalleryTests(unittest.TestCase):
         self.assertTrue(request.keyframes)
         self.assertFalse(GenerationRequest(width=64, height=64, frames=22).keyframes)
 
+    def test_parse_frame_scale_and_crop_vs_just_resize_pixels(self):
+        self.assertIsNone(keyframes.parse_frame_scale(None))
+        self.assertIsNone(keyframes.parse_frame_scale(""))
+        self.assertEqual(keyframes.parse_frame_scale("Crop and resize"), keyframes.FRAME_SCALE_CROP)
+        self.assertEqual(keyframes.parse_frame_scale("  crop  "), keyframes.FRAME_SCALE_CROP)
+        self.assertEqual(keyframes.parse_frame_scale("Just resize"), keyframes.FRAME_SCALE_RESIZE)
+        self.assertEqual(keyframes.parse_frame_scale("STRETCH"), keyframes.FRAME_SCALE_RESIZE)
+        with self.assertRaises(H3Error):
+            keyframes.parse_frame_scale("bogus")
+
+        # Wide 200x100 image: red left quarter [0:50], green center [50:150], blue right quarter [150:200]
+        wide = Image.new("RGB", (200, 100), (0, 255, 0))
+        wide.paste((255, 0, 0), (0, 0, 50, 100))
+        wide.paste((0, 0, 255), (150, 0, 200, 100))
+        p_txt = processing(["Video", True, False, [], 1024])
+
+        for fn in (keyframes.first_frame, keyframes.last_frame):
+            cropped = fn(p_txt, 100, 100, wide, scale=keyframes.FRAME_SCALE_CROP)
+            self.assertEqual(cropped.size, (100, 100))
+            # Center crop discards the red/blue outer quarters, leaving green at left/right edges
+            self.assertGreater(cropped.getpixel((2, 50))[1], 200)
+            self.assertLess(cropped.getpixel((2, 50))[0], 50)
+            self.assertGreater(cropped.getpixel((97, 50))[1], 200)
+            self.assertLess(cropped.getpixel((97, 50))[2], 50)
+
+            stretched = fn(p_txt, 100, 100, wide, scale=keyframes.FRAME_SCALE_RESIZE)
+            self.assertEqual(stretched.size, (100, 100))
+            # Just resize preserves red at left edge and blue at right edge
+            self.assertGreater(stretched.getpixel((2, 50))[0], 200)
+            self.assertGreater(stretched.getpixel((97, 50))[2], 200)
+
+        # Explicit scale overrides p.resize_mode in img2img; scale=None still delegates to p.resize_mode
+        calls = []
+
+        def resize_image(mode, image, width, height):
+            calls.append(mode)
+            return image.resize((width, height))
+
+        images = forge_stubs.module("modules.images", resize_image=resize_image)
+        p_i2i = processing(["Video", True, False, [], 1024])
+        p_i2i.resize_mode = 2
+        with patch.dict(sys.modules, {"modules": forge_stubs.module("modules", images=images), "modules.images": images}):
+            keyframes.last_frame(p_i2i, 100, 100, wide, scale=keyframes.FRAME_SCALE_CROP)
+            keyframes.last_frame(p_i2i, 100, 100, wide, scale=keyframes.FRAME_SCALE_RESIZE)
+            self.assertEqual(calls, [])
+            keyframes.last_frame(p_i2i, 100, 100, wide, scale=None)
+            self.assertEqual(calls, [2])
+
+    def test_frame_crop_js_geometry_helpers(self):
+        import json
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        js_path = Path(__file__).resolve().parent.parent / "javascript" / "h3_frame_crop.js"
+        script = f"""
+        const fs = require("fs");
+        eval(fs.readFileSync({json.dumps(str(js_path))}, "utf8"));
+        const api = globalThis.__h3FrameCrop;
+        const out = {{
+            wide: api.computeCropOverlay(2000, 1000, 1000, 1000),
+            tall: api.computeCropOverlay(1000, 2000, 1000, 1000),
+            same: api.computeCropOverlay(1024, 576, 1024, 576),
+            invalid: api.computeCropOverlay(0, 100, 100, 100),
+            containWide: api.computeContainedRect(200, 130, 1000, 250, "contain"),
+            containTall: api.computeContainedRect(200, 130, 250, 1000, "contain"),
+            scaleDown: api.computeContainedRect(200, 130, 100, 50, "scale-down"),
+            fill: api.computeContainedRect(200, 130, 1000, 250, "fill"),
+        }};
+        process.stdout.write(JSON.stringify(out));
+        """
+        proc = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["wide"]["axis"], "x")
+        self.assertAlmostEqual(data["wide"]["cropFrac"], 0.25, places=6)
+        self.assertEqual(data["wide"]["cropPx"], 1000)
+        self.assertEqual(data["tall"]["axis"], "y")
+        self.assertAlmostEqual(data["tall"]["cropFrac"], 0.25, places=6)
+        self.assertEqual(data["tall"]["cropPx"], 1000)
+        self.assertEqual(data["same"]["axis"], "none")
+        self.assertIsNone(data["invalid"])
+        self.assertAlmostEqual(data["containWide"]["width"], 200.0, places=6)
+        self.assertAlmostEqual(data["containWide"]["height"], 50.0, places=6)
+        self.assertAlmostEqual(data["containWide"]["top"], 40.0, places=6)
+        self.assertAlmostEqual(data["containTall"]["height"], 130.0, places=6)
+        self.assertAlmostEqual(data["containTall"]["width"], 32.5, places=6)
+        self.assertAlmostEqual(data["containTall"]["left"], 83.75, places=6)
+        self.assertEqual(data["scaleDown"], {"left": 50, "top": 40, "width": 100, "height": 50})
+        self.assertEqual(data["fill"], {"left": 0, "top": 0, "width": 200, "height": 130})
+
 
 @unittest.skipUnless(forge_stubs.KITCHEN, "needs comfy-kitchen")
 class TextEngineTests(unittest.TestCase):
