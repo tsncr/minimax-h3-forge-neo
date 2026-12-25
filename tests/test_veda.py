@@ -204,6 +204,56 @@ class VedaLayoutAndRunnerTests(unittest.TestCase):
         self.assertEqual(parsed.dense_layers, frozenset({1}))
         self.assertTrue(parsed.reference.keeps_all)
 
+        parsed_tiles = bridge.parse_veda_options(bridge.VedaOptions(video_sparsity="32"), bundle)
+        self.assertEqual(parsed_tiles.generated, selection.Budget(tiles=32.0))
+        self.assertIn("32", bridge.SPARSITY_CHOICES)
+        self.assertIn("24", bridge.SPARSITY_CHOICES)
+
+    def test_generation_video_tokens_and_small_grid_skip(self):
+        _, _, bridge, _, _, _, _, _, _, _, _ = self._load_veda()
+        from forge_h3 import integration
+
+        small_gen = types.SimpleNamespace(
+            shapes=types.SimpleNamespace(video=(1, 24, 37, 24, 38)),
+            veda=None,
+            sparse=None,
+        )
+        full_gen = types.SimpleNamespace(
+            shapes=types.SimpleNamespace(video=(1, 24, 37, 40, 64)),
+            veda=None,
+            sparse=None,
+        )
+        self.assertEqual(bridge.generation_video_tokens(small_gen), 8436)
+        self.assertEqual(bridge.generation_video_tokens(full_gen), 23680)
+        self.assertEqual(bridge.generation_video_tokens(types.SimpleNamespace(shapes=None)), 0)
+
+        sentinel = object()
+        req = types.SimpleNamespace(output="Video", mode="fl2va")
+
+        # Small grid (608x384x124f = 8436 tok < 16384): Veda skipped cleanly, stays dense.
+        p_small = types.SimpleNamespace(
+            sd_model=types.SimpleNamespace(generation=small_gen, mode="fl2va"),
+            h3_request=req,
+            h3_attention_mode=bridge.ATTN_VEDA,
+            h3_veda_options=bridge.VedaOptions(),
+        )
+        with patch.object(bridge, "create_runner", return_value=sentinel) as mock_create:
+            integration._set_sparse_attention(p_small)
+            mock_create.assert_not_called()
+        self.assertIsNone(small_gen.veda)
+
+        # Full grid (1024x640x124f = 23680 tok >= 16384): Veda enabled.
+        p_full = types.SimpleNamespace(
+            sd_model=types.SimpleNamespace(generation=full_gen, mode="fl2va"),
+            h3_request=req,
+            h3_attention_mode=bridge.ATTN_VEDA,
+            h3_veda_options=bridge.VedaOptions(),
+        )
+        with patch.object(bridge, "create_runner", return_value=sentinel) as mock_create:
+            integration._set_sparse_attention(p_full)
+            mock_create.assert_called_once()
+        self.assertIs(full_gen.veda, sentinel)
+
 
 if __name__ == "__main__":
     unittest.main()

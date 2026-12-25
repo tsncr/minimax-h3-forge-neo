@@ -1266,6 +1266,13 @@ def _set_sparse_attention(p):
     video_output = request is None or request.output == "Video"
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
     if video_output and attn_mode == veda_bridge.ATTN_VEDA:
+        vtok = veda_bridge.generation_video_tokens(generation)
+        if 0 < vtok < veda_bridge.MIN_VIDEO_TOKENS:
+            print(
+                f"[MiniMax H3] Veda skipped on small grid ({vtok} video tokens < {veda_bridge.MIN_VIDEO_TOKENS}); "
+                "using dense attention to avoid small-grid wobble"
+            )
+            return
         mode = request.mode if request is not None else getattr(engine, "mode", "fl2va")
         opts = getattr(p, "h3_veda_options", None) or veda_bridge.VedaOptions()
         generation.veda = veda_bridge.create_runner(mode, opts, auto_download=True)

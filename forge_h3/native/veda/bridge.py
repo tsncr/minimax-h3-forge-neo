@@ -26,7 +26,8 @@ ATTN_CHOICES = (ATTN_DEFAULT, ATTN_VEDA, ATTN_H3_SPARSE)
 T2VA_PREDICTOR = "minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors"
 R2VA_PREDICTOR = "minimax_h3_r2va_veda_preview_fp8.safetensors"
 
-SPARSITY_CHOICES = ("trained", "90%", "85%", "80%", "75%")
+MIN_VIDEO_TOKENS = 16_384
+SPARSITY_CHOICES = ("trained", "90%", "85%", "80%", "75%", "32", "24")
 REF_SPARSITY_CHOICES = ("trained", "0%", "50%", "75%")
 
 _HEAD_DIM = 128
@@ -53,6 +54,16 @@ def veda_folder() -> str:
     from modules import paths_internal
 
     return os.path.join(paths_internal.models_path, _FOLDER)
+
+
+def generation_video_tokens(generation) -> int:
+    """Return 2x2-patched target video token count for `generation`, or 0 if unavailable."""
+    shapes = getattr(generation, "shapes", None)
+    video = getattr(shapes, "video", None)
+    if not video or len(video) < 5:
+        return 0
+    _, _, vt, vh, vw = video
+    return int(vt) * ((int(vh) + 1) // 2) * ((int(vw) + 1) // 2)
 
 
 def default_predictor_name(mode: str = "fl2va") -> str:

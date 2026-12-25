@@ -114,7 +114,8 @@ class AccelFields:
             gr.Markdown(
                 "**Veda Sparse Attention** skips ~90% of video attention tiles using a tiny 275 MB "
                 "distilled predictor (auto-downloaded into `models/veda` on first run) with text, "
-                "keyframes, and audio kept dense. Requires `triton-windows` on Windows / `triton` on Linux."
+                "keyframes, and audio kept dense. Requires `triton-windows` on Windows / `triton` on Linux. "
+                "Auto-uses dense attention below 16k video tokens (e.g. 2-Stage drafts) to avoid small-grid wobble."
             )
             with gr.Row():
                 self.veda_sparsity = gr.Dropdown(
