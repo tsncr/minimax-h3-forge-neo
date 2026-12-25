@@ -1530,5 +1530,200 @@ class BridgeModeTests(unittest.TestCase):
             self.assertIn("outside", note_evil)
 
 
+class UnifiedAnchorBarTests(unittest.TestCase):
+    def _save(self, path: Path, *, frames=22, width=128, height=128, audio=True):
+        shapes = _stream_shapes(frames, width, height, audio=audio)
+        vid = torch.zeros(*shapes.video)
+        aud = torch.zeros(*shapes.audio) if audio else None
+        extend.save_checkpoint(path, vid, aud, frames=frames, width=width, height=height, seed=7)
+        return path
+
+    def test_inspect_checkpoint_header_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with_audio = self._save(root / "a.h3cont.safetensors", frames=22, width=128, height=160, audio=True)
+            silent = self._save(root / "s.h3cont.safetensors", frames=22, width=128, height=128, audio=False)
+
+            sum_a = extend.inspect_checkpoint(with_audio)
+            self.assertEqual((sum_a.frames, sum_a.width, sum_a.height, sum_a.has_audio, sum_a.seed),
+                             (22, 128, 160, True, 7))
+            sum_s = extend.inspect_checkpoint(silent)
+            self.assertEqual((sum_s.frames, sum_s.width, sum_s.height, sum_s.has_audio), (22, 128, 128, False))
+
+            with self.assertRaises(H3Error):
+                extend.inspect_checkpoint(root / "missing.h3cont.safetensors")
+
+            bad = root / "bad.h3cont.safetensors"
+            bad.write_bytes(b"not-a-safetensors")
+            with self.assertRaises(H3Error):
+                extend.inspect_checkpoint(bad)
+
+            from safetensors.torch import save_file
+            wrong_fmt = root / "wrong.h3cont.safetensors"
+            save_file({"video_latent": torch.zeros(1, 24, 7, 8, 8)}, str(wrong_fmt), metadata={"format": "other"})
+            with self.assertRaises(H3Error):
+                extend.inspect_checkpoint(wrong_fmt)
+
+            missing_vid = root / "novid.h3cont.safetensors"
+            save_file({"other": torch.zeros(1)}, str(missing_vid), metadata={"format": extend.FORMAT_TAG, "fps": "24"})
+            with self.assertRaises(H3Error):
+                extend.inspect_checkpoint(missing_vid)
+
+    def test_resolve_anchor_settings_all_nine_combinations_and_stale_files(self):
+        cases = [
+            ("None", "None", "Forward", "", ""),
+            ("None", "Frame", "Forward", "", ""),
+            ("None", "Latent", "Backward", "end.h3cont.safetensors", ""),
+            ("Frame", "None", "Forward", "", ""),
+            ("Frame", "Frame", "Forward", "", ""),
+            ("Frame", "Latent", "Backward", "end.h3cont.safetensors", ""),
+            ("Latent", "None", "Forward", "start.h3cont.safetensors", ""),
+            ("Latent", "Frame", "Forward", "start.h3cont.safetensors", ""),
+            ("Latent", "Latent", "Bridge", "start.h3cont.safetensors", "end.h3cont.safetensors"),
+        ]
+        for s_mode, e_mode, exp_dir, exp_from, exp_to in cases:
+            cfg = extend.resolve_anchor_settings(
+                s_mode, e_mode, False, "start.h3cont.safetensors", "end.h3cont.safetensors",
+                1, "22 frames (0.92 s)", 6, True,
+            )
+            self.assertEqual((cfg.direction, cfg.continue_from, cfg.continue_to), (exp_dir, exp_from, exp_to),
+                             f"{s_mode} -> {e_mode}")
+
+    def test_panel_frames_and_panel_continuation_with_anchors_and_legacy(self):
+        base = [None] * 40
+        base[28] = "last_img"
+        base[29] = True
+        base[31] = False  # save_latent
+        base[32] = "start.h3cont.safetensors"
+        base[33] = 1
+        base[34] = "22 frames (0.92 s)"
+        base[35] = 6
+        base[36] = True  # stitch_previous
+        base[37] = ""
+        base[38] = "Forward"
+        base[39] = "end.h3cont.safetensors"
+
+        # Legacy 40-arg call stays backward compatible
+        legacy_frames = integration.panel_frames(base)
+        self.assertNotIn("first_frame", legacy_frames)
+        self.assertEqual(legacy_frames["last_frame"], "last_img")
+        legacy_cont = integration.panel_continuation(base)
+        self.assertEqual(legacy_cont.direction, "Forward")
+        self.assertEqual(legacy_cont.continue_to, "")
+
+        # Partial PANEL_ANCHORS with end_mode=None clears stale last_frame
+        partial_frames = integration.panel_frames(base + ["None", None, None])
+        self.assertIsNone(partial_frames["first_frame"])
+        self.assertIsNone(partial_frames["last_frame"])
+
+        # With PANEL_ANCHORS: Start=Frame + End=Latent ignores stale last_img and stale start latent
+        anchored = base + ["Frame", "start_img", "Latent"]
+        af = integration.panel_frames(anchored)
+        self.assertEqual(af["first_frame"], "start_img")
+        self.assertIsNone(af["last_frame"])
+        ac = integration.panel_continuation(anchored)
+        self.assertEqual((ac.direction, ac.continue_from, ac.continue_to),
+                         ("Backward", "end.h3cont.safetensors", ""))
+
+        # Bridge ignores stale last_img and start_img
+        bridge = base + ["Latent", "start_img", "Latent"]
+        bf = integration.panel_frames(bridge)
+        self.assertIsNone(bf["first_frame"])
+        self.assertIsNone(bf["last_frame"])
+        bc = integration.panel_continuation(bridge)
+        self.assertEqual((bc.direction, bc.continue_from, bc.continue_to),
+                         ("Bridge", "start.h3cont.safetensors", "end.h3cont.safetensors"))
+
+    def test_evaluate_anchors_compatibility_checks_and_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = self._save(root / "a<b>.h3cont.safetensors", frames=22, width=128, height=128, audio=True)
+            b_ok = self._save(root / "b.h3cont.safetensors", frames=22, width=128, height=128, audio=True)
+            b_size = self._save(root / "b_size.h3cont.safetensors", frames=22, width=160, height=128, audio=True)
+            b_silent = self._save(root / "b_silent.h3cont.safetensors", frames=22, width=128, height=128, audio=False)
+
+            # Idle stays quiet
+            d, status, _ = extend.evaluate_anchors(start_mode="None", end_mode="None")
+            self.assertEqual((d, status), ("Forward", ""))
+
+            # Missing hints
+            _, st_miss, _ = extend.evaluate_anchors(start_mode="Latent", end_mode="None")
+            self.assertIn("Drop a Start latent", st_miss)
+            _, st_miss_f, _ = extend.evaluate_anchors(start_mode="Frame", end_mode="None", is_img2img=False)
+            self.assertIn("Drop a Start frame", st_miss_f)
+
+            # Valid Bridge summary + HTML escaping
+            d, st_ok, plan = extend.evaluate_anchors(
+                start_mode="Latent", end_mode="Latent", start_latent_path=a, end_latent_path=b_ok,
+                frames=124, width=128, height=128, include_audio=True, stitch_previous=True,
+                overlap=22, crossfade=6,
+            )
+            self.assertEqual(d, "Bridge")
+            self.assertIn("✓", st_ok)
+            self.assertIn("a&lt;b&gt;.h3cont.safetensors", st_ok)
+            self.assertIn("auto-stitch", st_ok)
+            self.assertIn("bridge +80 frames", plan)
+
+            # Bridge size + audio mismatches + slider mismatch + Guide conflict + short frames
+            _, st_bad, _ = extend.evaluate_anchors(
+                start_mode="Latent", end_mode="Latent", start_latent_path=a, end_latent_path=b_size,
+                frames=39, width=256, height=256, include_audio=False, has_guide=True,
+                overlap=22, crossfade=6,
+            )
+            self.assertIn("Bridge size mismatch", st_bad)
+            self.assertIn("Size mismatch: Start latent", st_bad)
+            self.assertIn("Include generated audio is off", st_bad)
+            self.assertIn("twice the overlap", st_bad)
+            self.assertIn("Guide", st_bad)
+
+            # Bridge audio mismatch between Start & End
+            _, st_aud, _ = extend.evaluate_anchors(
+                start_mode="Latent", end_mode="Latent", start_latent_path=a, end_latent_path=b_silent,
+                frames=124, width=128, height=128, include_audio=True, overlap=22, crossfade=6,
+            )
+            self.assertIn("Bridge audio mismatch", st_aud)
+            self.assertIn("End latent is silent", st_aud)
+
+            # Ref2VA frame conflict & img2img FL2VA Start latent conflict
+            _, st_ref, _ = extend.evaluate_anchors(
+                start_mode="Frame", end_mode="Frame", mode="ref2va", is_img2img=False,
+            )
+            self.assertIn("Ref2VA", st_ref)
+            _, st_i2i, _ = extend.evaluate_anchors(
+                start_mode="Latent", end_mode="None", start_latent_path=a, mode="fl2va", is_img2img=True,
+                frames=124, width=128, height=128, include_audio=True,
+            )
+            self.assertIn("img2img input image conflicts", st_i2i)
+
+            # Corrupt checkpoint
+            corrupt = root / "corrupt.h3cont.safetensors"
+            corrupt.write_bytes(b"oops")
+            _, st_corrupt, _ = extend.evaluate_anchors(
+                start_mode="Latent", end_mode="None", start_latent_path=corrupt,
+                frames=124, width=128, height=128, include_audio=True,
+            )
+            self.assertIn("Invalid Start latent", st_corrupt)
+
+    def test_txt2img_first_frame_validate_request_and_keyframes_helper(self):
+        from PIL import Image
+
+        from forge_h3 import keyframes
+
+        img = Image.new("RGB", (200, 100), (10, 20, 30))
+        resized = keyframes.first_frame(SimpleNamespace(), 128, 128, img)
+        self.assertEqual(resized.size, (128, 128))
+        self.assertIsNone(keyframes.first_frame(SimpleNamespace(), 128, 128, None))
+
+        # Forward latent + txt2img Start frame (request.first_frame=True) rejected in FL2VA
+        fwd = extend.ContinuationSettings(save_latent=True, continue_from="a.h3cont.safetensors", direction="Forward")
+        req_first = GenerationRequest(width=128, height=128, frames=124, mode="fl2va", first_frame=True)
+        with self.assertRaises(H3Error):
+            extend.validate_request(fwd, req_first, is_img2img=False, has_guide=False)
+
+        # Backward latent + txt2img Start frame allowed!
+        back = extend.ContinuationSettings(save_latent=True, continue_from="b.h3cont.safetensors", direction="Backward")
+        extend.validate_request(back, req_first, is_img2img=False, has_guide=False)
+
+
 if __name__ == "__main__":
     unittest.main()

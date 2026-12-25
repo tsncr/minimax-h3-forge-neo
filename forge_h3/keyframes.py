@@ -63,14 +63,26 @@ def settle_preserved_aspect(p) -> None:
     p.resize_mode = RESIZE_AND_FILL
 
 
-def panel_picture(value):
-    """The panel's Last frame: a picture from the UI; through the API base64, or the path of a file on this machine."""
+def panel_picture(value, label: str = "Last frame"):
+    """A panel keyframe picture: a picture from the UI; through the API base64, or the path of a file on this machine."""
     try:
         if isinstance(value, str) and len(value) < 1024 and Path(value).is_file():
             return Image.open(value)
         return load(value)
     except (OSError, ValueError) as error:
-        raise H3Error(f"The H3 Last frame is not a picture that can be read: {error}") from error
+        raise H3Error(f"The H3 {label} is not a picture that can be read: {error}") from error
+
+
+def first_frame(p, width: int, height: int, chosen=None):
+    """The panel's Start frame (txt2img) resized to the output size the same way as last_frame; None without one."""
+    if chosen is None:
+        return None
+    image = chosen.convert("RGB")
+    resize_mode = getattr(p, "resize_mode", None)
+    if resize_mode is None:
+        return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS)
+    from modules import images as forge_images
+    return forge_images.resize_image(resize_mode, image, width, height)
 
 
 def last_frame(p, width: int, height: int, chosen=None):

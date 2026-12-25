@@ -43,6 +43,10 @@ DIRECTION_FORWARD = "Forward"
 DIRECTION_BACKWARD = "Backward"
 DIRECTION_BRIDGE = "Bridge"
 DIRECTION_CHOICES = (DIRECTION_FORWARD, DIRECTION_BACKWARD, DIRECTION_BRIDGE)
+ANCHOR_NONE = "None"
+ANCHOR_FRAME = "Frame"
+ANCHOR_LATENT = "Latent"
+ANCHOR_CHOICES = (ANCHOR_NONE, ANCHOR_FRAME, ANCHOR_LATENT)
 PROMPT_SEPARATOR = re.compile(r"^\s*---+\s*$", re.MULTILINE)
 VIDEO_CHANNELS = 24
 AUDIO_CHANNELS = 32
@@ -50,6 +54,20 @@ AUDIO_STEREO = 2
 INFOTEXT = "H3 Continuation"
 LATENT_INFOTEXT = "H3 Continuation latent"
 LATENT_END_INFOTEXT = "H3 Continuation end latent"
+
+
+def parse_anchor_mode(value) -> str:
+    """Normalize an anchor selector to 'None', 'Frame', or 'Latent'."""
+    if value is None or value == "":
+        return ANCHOR_NONE
+    raw = str(value).strip().lower()
+    if raw == "none":
+        return ANCHOR_NONE
+    if raw == "frame":
+        return ANCHOR_FRAME
+    if raw == "latent":
+        return ANCHOR_LATENT
+    raise H3Error(f"H3 anchor mode must be None, Frame, or Latent; got {value!r}.")
 
 
 def parse_direction(value) -> str:
@@ -336,9 +354,14 @@ def continuation_path_for(video_path: str | Path) -> Path:
 
 
 def extract_file_path(file_obj) -> str:
-    """Normalize a Gradio File value (dict, NamedString/file-like, or str) into a path string."""
+    """Normalize a Gradio File value (dict, PathLike, FileData/file-like, or str) into a path string."""
+    if isinstance(file_obj, os.PathLike):
+        return os.fsdecode(file_obj).strip()
     if isinstance(file_obj, dict):
         return str(file_obj.get("path") or file_obj.get("name") or "").strip()
+    path_attr = getattr(file_obj, "path", None)
+    if path_attr:
+        return str(path_attr).strip()
     if hasattr(file_obj, "name"):
         return str(file_obj.name or "").strip()
     return str(file_obj or "").strip()
@@ -442,6 +465,91 @@ def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: 
     return str(target)
 
 
+@dataclass(frozen=True)
+class CheckpointSummary:
+    """Header-only metadata for a continuation checkpoint (no tensor deserialization)."""
+    path: Path
+    frames: int
+    width: int
+    height: int
+    has_audio: bool
+    seed: int = 0
+    previous_video: str = ""
+    window_index: int = 0
+    total_frames: int = 0
+
+
+def inspect_checkpoint(path: str | Path) -> CheckpointSummary:
+    """Validate and summarize a continuation checkpoint strictly from its safetensors header."""
+    from safetensors import safe_open
+
+    try:
+        source = Path(path).expanduser().resolve()
+    except (OSError, ValueError) as exc:
+        raise H3Error(f"Could not resolve continuation latent path: {exc}") from None
+    if not source.is_file():
+        raise H3Error(f"Continuation latent file does not exist: {source.name}")
+    try:
+        with safe_open(str(source), framework="pt", device="cpu") as reader:
+            meta = reader.metadata() or {}
+            keys = set(reader.keys())
+            if meta.get("format") != FORMAT_TAG:
+                raise H3Error(f"{source.name} is not an H3 continuation latent file (missing {FORMAT_TAG} header).")
+            fps = _parse_meta_int(meta, "fps", FPS, source.name)
+            if fps != FPS:
+                raise H3Error(f"{source.name} uses {fps} FPS, expected {FPS} FPS.")
+            if "video_latent" not in keys:
+                raise H3Error(f"{source.name} is missing 'video_latent'.")
+            video_shape = tuple(reader.get_slice("video_latent").get_shape())
+            has_audio = "audio_latent" in keys
+            if has_audio:
+                audio_shape = tuple(reader.get_slice("audio_latent").get_shape())
+            else:
+                audio_shape = None
+    except H3Error:
+        raise
+    except Exception as exc:
+        raise H3Error(f"Could not read continuation latent file {source.name}: {exc}") from None
+
+    if len(video_shape) != 5 or video_shape[0] != 1 or video_shape[1] != VIDEO_CHANNELS:
+        raise H3Error(f"{source.name} video_latent must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {video_shape}.")
+    if video_shape[2] < 2 or (video_shape[2] - 2) % 5 != 0:
+        raise H3Error(f"{source.name} video_latent temporal length must follow 5k + 2; got {video_shape[2]}.")
+    if video_shape[3] <= 0 or video_shape[4] <= 0:
+        raise H3Error(f"{source.name} video_latent spatial size must be positive; got {video_shape}.")
+    if meta.get("has_audio") == "1" and not has_audio:
+        raise H3Error(f"{source.name} declares audio, but 'audio_latent' is missing.")
+    if meta.get("has_audio") == "0" and has_audio:
+        raise H3Error(f"{source.name} declares no audio, but 'audio_latent' is present.")
+    if audio_shape is not None and (
+        len(audio_shape) != 4 or audio_shape[0] != 1
+        or audio_shape[1] != AUDIO_CHANNELS or audio_shape[2] != AUDIO_STEREO or audio_shape[3] <= 0
+    ):
+        raise H3Error(
+            f"{source.name} audio_latent must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; got {audio_shape}."
+        )
+    expected_frames = pixel_frames(video_shape[2])
+    frames = _parse_meta_int(meta, "frames", expected_frames, source.name)
+    if frames != expected_frames:
+        raise H3Error(f"{source.name} reports {frames} frames, but its latent holds {expected_frames}.")
+    width = _parse_meta_int(meta, "width", video_shape[4] * SPATIAL, source.name)
+    height = _parse_meta_int(meta, "height", video_shape[3] * SPATIAL, source.name)
+    if width % SPATIAL or height % SPATIAL or (height // SPATIAL, width // SPATIAL) != video_shape[3:]:
+        raise H3Error(f"{source.name} reports {width}x{height}, inconsistent with latent shape {video_shape}.")
+    total_frames = _parse_meta_int(meta, "total_frames", frames, source.name)
+    return CheckpointSummary(
+        path=source,
+        frames=frames,
+        width=width,
+        height=height,
+        has_audio=has_audio,
+        seed=_parse_meta_int(meta, "seed", 0, source.name),
+        previous_video=str(meta.get("previous_video") or ""),
+        window_index=_parse_meta_int(meta, "window_index", 0, source.name),
+        total_frames=max(frames, total_frames),
+    )
+
+
 def load_checkpoint(path: str | Path) -> ContinuationState:
     """Load and validate a clean-latent continuation safetensors checkpoint."""
     from safetensors import safe_open
@@ -449,7 +557,7 @@ def load_checkpoint(path: str | Path) -> ContinuationState:
 
     try:
         source = Path(path).expanduser().resolve()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise H3Error(f"Could not resolve continuation latent path: {exc}") from None
     if not source.is_file():
         raise H3Error(f"Continuation latent file does not exist: {source.name}")
@@ -700,6 +808,185 @@ def parse_settings(values) -> ContinuationSettings:
     )
 
 
+def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end_latent,
+                            windows, overlap, crossfade, stitch_previous, window_prompts="") -> ContinuationSettings:
+    """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent)."""
+    s_mode = parse_anchor_mode(start_mode)
+    e_mode = parse_anchor_mode(end_mode)
+    if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
+        direction = DIRECTION_BRIDGE
+        continue_from = start_latent
+        continue_to = end_latent
+    elif s_mode == ANCHOR_LATENT:
+        direction = DIRECTION_FORWARD
+        continue_from = start_latent
+        continue_to = ""
+    elif e_mode == ANCHOR_LATENT:
+        direction = DIRECTION_BACKWARD
+        continue_from = end_latent
+        continue_to = ""
+    else:
+        direction = DIRECTION_FORWARD
+        continue_from = ""
+        continue_to = ""
+    return parse_settings([
+        save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
+        window_prompts, direction, continue_to,
+    ])
+
+
+def evaluate_anchors(
+    *,
+    start_mode,
+    end_mode,
+    start_frame_present: bool = False,
+    end_frame_present: bool = False,
+    start_latent_path="",
+    end_latent_path="",
+    frames: int = 124,
+    width: int = 0,
+    height: int = 0,
+    include_audio: bool = True,
+    save_latent: bool = False,
+    stitch_previous: bool = True,
+    windows: int = 1,
+    overlap=DEFAULT_OVERLAP_FRAMES,
+    crossfade=DEFAULT_CROSSFADE_FRAMES,
+    mode: str = "fl2va",
+    is_img2img: bool = False,
+    has_guide: bool = False,
+    has_soundtrack: bool = False,
+) -> tuple[str, str, str]:
+    """Check Start/End anchor compatibility using header-only checkpoint inspection.
+
+    Returns (inferred_direction, status_markdown, plan_markdown).
+    """
+    try:
+        s_mode = parse_anchor_mode(start_mode)
+        e_mode = parse_anchor_mode(end_mode)
+    except H3Error as exc:
+        msg = f"⚠️ {html.escape(str(exc))}"
+        return DIRECTION_FORWARD, msg, f"**Plan:** {html.escape(str(exc))}"
+
+    s_path = extract_file_path(start_latent_path) if s_mode == ANCHOR_LATENT else ""
+    e_path = extract_file_path(end_latent_path) if e_mode == ANCHOR_LATENT else ""
+    if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
+        direction = DIRECTION_BRIDGE
+    elif e_mode == ANCHOR_LATENT:
+        direction = DIRECTION_BACKWARD
+    else:
+        direction = DIRECTION_FORWARD
+
+    try:
+        f_int = int(frames or 1)
+        w_int = int(width or 0)
+        h_int = int(height or 0)
+        settings = resolve_anchor_settings(
+            s_mode, e_mode, save_latent, s_path, e_path, windows, overlap, crossfade, stitch_previous
+        )
+        plan_text = format_plan(f_int, settings)
+    except (H3Error, TypeError, ValueError) as exc:
+        msg = f"⚠️ {html.escape(str(exc))}"
+        return direction, msg, f"**Plan:** {html.escape(str(exc))}"
+
+    warnings: list[str] = []
+    start_sum: CheckpointSummary | None = None
+    end_sum: CheckpointSummary | None = None
+    if s_path:
+        try:
+            start_sum = inspect_checkpoint(s_path)
+        except H3Error as exc:
+            warnings.append(f"Invalid Start latent: {html.escape(str(exc))}")
+    if e_path:
+        try:
+            end_sum = inspect_checkpoint(e_path)
+        except H3Error as exc:
+            warnings.append(f"Invalid End latent: {html.escape(str(exc))}")
+
+    has_latent = bool(start_sum is not None or end_sum is not None)
+    if mode == "ref2va" and ((not is_img2img and s_mode == ANCHOR_FRAME) or e_mode == ANCHOR_FRAME):
+        warnings.append("Ref2VA checkpoints use reference pictures, not FL2VA Start/End frames.")
+    if is_img2img and mode == "fl2va" and s_mode == ANCHOR_LATENT:
+        warnings.append("img2img input image conflicts with Start latent in FL2VA; switch to txt2img (or use Ref2VA).")
+
+    if start_sum is not None and end_sum is not None:
+        if (start_sum.width, start_sum.height) != (end_sum.width, end_sum.height):
+            warnings.append(
+                f"Bridge size mismatch: Start is {start_sum.width}x{start_sum.height}, "
+                f"End is {end_sum.width}x{end_sum.height}."
+            )
+        if start_sum.has_audio != end_sum.has_audio:
+            warnings.append("Bridge audio mismatch: one latent has audio and the other is silent.")
+
+    if w_int > 0 and h_int > 0:
+        for slot_label, summary in (("Start", start_sum), ("End", end_sum)):
+            if summary is not None and (summary.width, summary.height) != (w_int, h_int):
+                warnings.append(
+                    f"Size mismatch: {slot_label} latent is {summary.width}x{summary.height}, "
+                    f"current size is {w_int}x{h_int}."
+                )
+
+    for slot_label, summary in (("Start", start_sum), ("End", end_sum)):
+        if summary is None:
+            continue
+        if summary.has_audio and not include_audio:
+            warnings.append(f"{slot_label} latent has audio, but Include generated audio is off.")
+        elif not summary.has_audio and include_audio:
+            warnings.append(f"{slot_label} latent is silent, while Include generated audio is on.")
+
+    if direction == DIRECTION_BRIDGE and (s_path or e_path) and f_int <= 2 * settings.overlap_frames:
+        warnings.append(
+            f"Frames ({f_int}) must be greater than twice the overlap ({2 * settings.overlap_frames}) in Bridge mode."
+        )
+    elif (has_latent or settings.windows > 1) and f_int <= settings.overlap_frames:
+        warnings.append(
+            f"Frames ({f_int}) must be greater than overlap ({settings.overlap_frames})."
+        )
+
+    if settings.windows > 1 and has_soundtrack:
+        warnings.append("Multiple windows generate fresh audio per window; set Soundtrack to Generated.")
+    if has_guide and has_latent:
+        warnings.append("Clear Guide video/audio — cannot combine Guide with a continuation latent.")
+
+    plan_md = f"**Plan:** {plan_text}" if plan_text else ""
+    if warnings:
+        status_md = "  \n".join(f"⚠️ {w}" for w in warnings)
+        return direction, status_md, plan_md
+
+    hints: list[str] = []
+    if s_mode == ANCHOR_LATENT and not s_path:
+        hints.append("Drop a Start latent (.h3cont.safetensors) to extend forward.")
+    if e_mode == ANCHOR_LATENT and not e_path:
+        hints.append("Drop an End latent (.h3cont.safetensors) to extend backward or bridge.")
+    if s_mode == ANCHOR_FRAME and not is_img2img and not start_frame_present:
+        hints.append("Drop a Start frame image.")
+    if e_mode == ANCHOR_FRAME and not end_frame_present:
+        hints.append("Drop a Last frame image.")
+    if hints:
+        return direction, "  \n".join(hints), plan_md
+
+    if not settings.active and s_mode == ANCHOR_NONE and e_mode == ANCHOR_NONE:
+        return direction, "", plan_md
+
+    start_desc = {
+        ANCHOR_NONE: "Text",
+        ANCHOR_FRAME: "img2img frame" if is_img2img else "Start frame",
+        ANCHOR_LATENT: f"Start latent `{html.escape(start_sum.path.name)}`" if start_sum else "Start latent",
+    }[s_mode]
+    end_desc = {
+        ANCHOR_NONE: "Free end",
+        ANCHOR_FRAME: "Last frame",
+        ANCHOR_LATENT: f"End latent `{html.escape(end_sum.path.name)}`" if end_sum else "End latent",
+    }[e_mode]
+    details = []
+    if plan_text:
+        details.append(plan_text)
+    if has_latent:
+        details.append("auto-stitch" if settings.stitch_previous else "no stitch")
+    suffix = f": {', '.join(details)}" if details else ""
+    return direction, f"✓ {start_desc} → {end_desc}{suffix}", plan_md
+
+
 def validate_request(settings: ContinuationSettings, request, *, is_img2img: bool, has_guide: bool,
                      has_soundtrack: bool = False) -> None:
     """Reject incompatible combinations early with actionable messages."""
@@ -719,9 +1006,9 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
             raise H3Error(
                 "H3 Continuation with multiple windows generates fresh audio per window; set Soundtrack to Generated."
             )
-        if is_img2img and request.mode == "fl2va":
+        if (is_img2img or request.first_frame) and request.mode == "fl2va":
             raise H3Error(
-                "H3 Bridge continuation cannot also use an img2img first frame. Switch to txt2img "
+                "H3 Bridge continuation cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
                 "(or use Ref2VA if you want reference pictures)."
             )
         if request.last_frame:
@@ -747,9 +1034,9 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
             raise H3Error(
                 "H3 Backward continuation pins the end of the clip from the saved latent; clear Last frame."
             )
-        if not settings.is_backward and is_img2img and request.mode == "fl2va":
+        if not settings.is_backward and (is_img2img or request.first_frame) and request.mode == "fl2va":
             raise H3Error(
-                "H3 Continuation from a latent cannot also use an img2img first frame. Switch to txt2img "
+                "H3 Continuation from a latent cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
                 "(or use Ref2VA if you want reference pictures)."
             )
         if has_guide:

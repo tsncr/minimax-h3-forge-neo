@@ -75,27 +75,29 @@
         if (el.hidden || el.hasAttribute("hidden")) return false;
         if (el.classList.contains("hide") || el.classList.contains("hidden")) return false;
         if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") return false;
         return true;
     }
 
-    function isH3VideoActive(tab) {
+    function isH3BarVisible(tab, promptBar) {
+        if (promptBar) {
+            return isDirectlyShown(promptBar);
+        }
         const panel = document.getElementById(`${tab}_h3_panel`);
         const cont = document.getElementById(`${tab}_h3_continuation`);
-        // cont lives inside panel's collapsible body, so check only cont's own visibility flag
-        // instead of walking up into the collapsed accordion wrapper.
         return isShown(panel) && isDirectlyShown(cont);
     }
 
-    function buildBar(tab, textarea) {
+    function buildUtilStrip(tab, textarea) {
         const bar = document.createElement("div");
         bar.id = `${tab}_h3_window_bar`;
-        bar.className = "h3-win-bar";
-        bar.style.display = "none";
+        bar.className = "h3-bar-util";
 
         const badge = document.createElement("span");
         badge.className = "h3-win-badge";
         badge.textContent = "H3";
-        badge.title = "MiniMax H3 inline continuation windows";
+        badge.title = "MiniMax H3 Start / End stitching and inline continuation windows";
 
         const countEl = document.createElement("span");
         countEl.className = "h3-win-count";
@@ -115,8 +117,8 @@
         const settingsBtn = document.createElement("button");
         settingsBtn.type = "button";
         settingsBtn.className = "h3-win-btn h3-win-settings";
-        settingsBtn.textContent = "Continuation ▾";
-        settingsBtn.title = "Expand and jump to Overlap, Crossfade, and Resume saved clip options";
+        settingsBtn.textContent = "Finer options ▾";
+        settingsBtn.title = "Expand and jump to Windows, Overlap, Crossfade, and Next window prompts";
         settingsBtn.addEventListener("click", (e) => {
             e.preventDefault();
             ensureAccordionOpen(`${tab}_h3_panel`);
@@ -137,17 +139,19 @@
         bar.appendChild(spacer);
         bar.appendChild(settingsBtn);
 
-        return { bar, countEl, textarea, addBtn };
+        return { util: bar, countEl, textarea, addBtn };
     }
 
     function updateTab(tab) {
         const entry = mounted.get(tab);
         if (!entry) return;
-        const { bar, countEl, textarea, addBtn } = entry;
-        const active = isH3VideoActive(tab);
-        const wantDisplay = active ? "flex" : "none";
-        if (bar.style.display !== wantDisplay) {
-            bar.style.display = wantDisplay;
+        const { util, promptBar, countEl, textarea, addBtn } = entry;
+        const active = isH3BarVisible(tab, promptBar);
+        if (!promptBar) {
+            const wantDisplay = active ? "flex" : "none";
+            if (util.style.display !== wantDisplay) {
+                util.style.display = wantDisplay;
+            }
         }
         if (!active) return;
 
@@ -182,27 +186,45 @@
 
     function mountTabs() {
         for (const tab of TABS) {
-            if (mounted.has(tab) && document.body.contains(mounted.get(tab).bar)) {
-                continue;
-            }
             const promptWrap = document.getElementById(`${tab}_prompt`);
             if (!promptWrap) continue;
             const textarea = promptWrap.querySelector("textarea");
             if (!textarea) continue;
 
-            const existing = document.getElementById(`${tab}_h3_window_bar`);
-            if (existing) existing.remove();
-
-            const entry = buildBar(tab, textarea);
             const promptRow = document.getElementById(`${tab}_prompt_row`);
-            if (promptRow && promptRow.parentElement) {
-                promptRow.insertAdjacentElement("afterend", entry.bar);
-            } else {
-                promptWrap.insertAdjacentElement("afterend", entry.bar);
+            const anchor = (promptRow && promptRow.parentElement) ? promptRow : promptWrap;
+            const promptBar = document.getElementById(`${tab}_h3_prompt_bar`);
+
+            if (promptBar && promptBar.dataset.h3Relocated !== "1") {
+                anchor.insertAdjacentElement("afterend", promptBar);
+                promptBar.dataset.h3Relocated = "1";
             }
-            textarea.addEventListener("input", () => updateTab(tab));
-            textarea.addEventListener("change", () => updateTab(tab));
-            mounted.set(tab, entry);
+
+            const existing = mounted.get(tab);
+            if (existing && existing.promptBar === promptBar && document.body.contains(existing.util)) {
+                continue;
+            }
+            if (existing && existing.util && existing.util.parentElement) {
+                existing.util.remove();
+            }
+            const stale = document.getElementById(`${tab}_h3_window_bar`);
+            if (stale) stale.remove();
+
+            const parts = buildUtilStrip(tab, textarea);
+            if (promptBar) {
+                promptBar.insertBefore(parts.util, promptBar.firstChild);
+            } else {
+                parts.util.className = "h3-win-bar";
+                parts.util.style.display = "none";
+                anchor.insertAdjacentElement("afterend", parts.util);
+            }
+
+            if (!textarea.dataset.h3WinBound) {
+                textarea.dataset.h3WinBound = "1";
+                textarea.addEventListener("input", () => updateTab(tab));
+                textarea.addEventListener("change", () => updateTab(tab));
+            }
+            mounted.set(tab, { ...parts, promptBar });
         }
     }
 

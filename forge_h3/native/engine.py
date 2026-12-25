@@ -244,13 +244,14 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         config = getattr(estimated_config, "unet_config", None) or {}
         return PredictionH3Image(estimated_config, config.get("pdd_sigmas") or h3_image.PDD_SIGMAS)
 
-    def set_keyframes(self, last_frame: torch.Tensor | None = None) -> None:
+    def set_keyframes(self, last_frame: torch.Tensor | None = None,
+                      first_frame: torch.Tensor | None = None) -> None:
         """Called by the script for every FL2VA generation, before Forge's img2img init brings the first frame."""
         self.mode = "fl2va"
         self.references = []
         self.reference_videos = []
         self.reference_audios = []
-        self.first_frame = None
+        self.first_frame = first_frame
         self.last_frame = last_frame
 
     def set_references(self, references: list[torch.Tensor], audios=(), videos=()) -> None:

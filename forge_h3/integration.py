@@ -55,6 +55,8 @@ PANEL_FRAMES = slice(28, 30)
 PANEL_BETTER_SOUND = 30
 # then the Continuation (experimental) controls (extend.py)
 PANEL_CONTINUATION = slice(31, 40)
+# then the unified Start/End anchor selectors and txt2img Start frame (start_mode, start_frame, end_mode)
+PANEL_ANCHORS = slice(40, 43)
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -219,9 +221,14 @@ def panel_media(values) -> dict:
 
 
 def panel_frames(values) -> dict:
-    """The panel's Last frame and frame instruction box, from all the script's arguments; an API call that sends fewer
-    has neither."""
+    """The panel's Last frame, frame instruction box, and (when present) txt2img Start frame, honoring Start/End modes."""
     last_frame, instruction = (list(values[PANEL_FRAMES]) + [None] * 2)[:2]
+    if len(values) > PANEL_CONTINUATION.stop:
+        start_mode, first_raw, end_mode = (list(values[PANEL_ANCHORS]) + [None] * 3)[:3]
+        first_frame = first_raw if extend.parse_anchor_mode(start_mode) == extend.ANCHOR_FRAME else None
+        if extend.parse_anchor_mode(end_mode) != extend.ANCHOR_FRAME:
+            last_frame = None
+        return {"first_frame": first_frame, "last_frame": last_frame, "frame_instruction": bool(instruction)}
     return {"last_frame": last_frame, "frame_instruction": bool(instruction)}
 
 
@@ -231,7 +238,15 @@ def panel_better_sound(values) -> bool:
 
 
 def panel_continuation(values) -> extend.ContinuationSettings:
-    """The panel's Continuation (experimental) controls; safely off when omitted by an API call."""
+    """The panel's Continuation controls; derives direction from Start/End modes when PANEL_ANCHORS is present."""
+    if len(values) > PANEL_CONTINUATION.stop:
+        (save_latent, cont_from, windows, overlap, crossfade, stitch_previous,
+         window_prompts, _direction, cont_to) = (list(values[PANEL_CONTINUATION]) + [None] * 9)[:9]
+        start_mode, _first_raw, end_mode = (list(values[PANEL_ANCHORS]) + [None] * 3)[:3]
+        return extend.resolve_anchor_settings(
+            start_mode, end_mode, save_latent, cont_from, cont_to,
+            windows, overlap, crossfade, stitch_previous, window_prompts,
+        )
     return extend.parse_settings(values[PANEL_CONTINUATION])
 
 
@@ -350,14 +365,15 @@ def collect_control(settings, width, height, frames, ffmpeg=""):
 
 def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios=(), ref_videos=(), keep_soundtrack=True,
                    guide=None, ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
-                   last_frame=None, frame_instruction=False, better_sound=False, continuation=None):
+                   last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
     p.h3_request = None
     p.h3_better_sound = bool(better_sound)
     set_pending_error(None)
     try:
         _before_process(p, output, include_audio, audio_shift, ref_audios, ref_videos, keep_soundtrack, guide, ref_media,
-                        control, control2, soundtrack, upscale, last_frame, frame_instruction, continuation=continuation)
+                        control, control2, soundtrack, upscale, last_frame, frame_instruction,
+                        continuation=continuation, first_frame=first_frame)
     except H3Error as error:
         set_pending_error(error)
         raise
@@ -394,10 +410,11 @@ def validate_img2img(p, mode="fl2va"):
 
 def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_videos=(), keep_soundtrack=True, guide=None,
                     ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
-                    last_frame=None, frame_instruction=False, continuation=None):
+                    last_frame=None, frame_instruction=False, continuation=None, first_frame=None):
     p.h3_controls = []
     p.h3_soundtrack = None
     p.h3_upscale = None
+    p.h3_first_frame = None
     p.h3_last_frame = None
     p.h3_frame_instruction = False
     p.h3_references = []
@@ -465,11 +482,14 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     if p.h3_fast:
         # its recipe: 8 steps, video shift 10 (audio 3), and the VSA sparse attention it was trained with
         print("[MiniMax H3] FastH3 checkpoint: use 8 steps and Shift 10; turn on Sparse Attention Integrated for its VSA attention")
+    chosen_first = keyframes.panel_picture(first_frame, label="Start frame")
+    if chosen_first is not None and (still or mode == "ref2va" or is_img2img):
+        print("[MiniMax H3] the panel's Start frame is for txt2img video with an FL2VA checkpoint; this generation runs without it")
     chosen = keyframes.panel_picture(last_frame)
     if chosen is not None and (still or mode == "ref2va"):
         # hidden in the panel then, but the field keeps its picture
         print("[MiniMax H3] the panel's Last frame is for video with an FL2VA checkpoint; this generation runs without it")
-    last, refs, audios, videos = None, [], [], []
+    first, last, refs, audios, videos = None, None, [], [], []
     ffmpeg = getattr(shared.opts, "h3_ffmpeg_path", "")
     # the panel's single file list, told apart by FFmpeg, then any files an API call names by kind
     media_videos, media_audios = references.split_media(ref_media, ffmpeg)
@@ -486,9 +506,12 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
         refs = [references.prepare(image, p.width, p.height) for image in images]
         p.h3_reference_images = images if variant == PH3_IMAGE else []
     else:
+        if not is_img2img and not still:
+            first = keyframes.first_frame(p, p.width, p.height, chosen_first)
         last = keyframes.last_frame(p, p.width, p.height, None if still else chosen)
+    p.h3_first_frame = first
     request = GenerationRequest(width=p.width, height=p.height, frames=p.batch_size, output=output, include_audio=include_audio,
-                                first_frame=is_img2img and mode == "fl2va", last_frame=last is not None,
+                                first_frame=(is_img2img or first is not None) and mode == "fl2va", last_frame=last is not None,
                                 audio_shift=audio_shift, mode=mode, references=len(refs),
                                 reference_audios=len(ref_audios), reference_videos=len(ref_videos),
                                 guide_frame=guide["frame"] if guide else None, control=bool(control),
@@ -671,6 +694,7 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     # H3 names in its key map, and its LoRA module may have been imported after the extension
     lora_keys.install()
     engine = p.sd_model
+    first = getattr(p, "h3_first_frame", None)
     last = getattr(p, "h3_last_frame", None)
     refs = getattr(p, "h3_references", [])
     audios = getattr(p, "h3_reference_audios", [])
@@ -688,7 +712,10 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     elif request.mode == "ref2va":
         engine.set_references(refs, audios, videos)
     else:
-        engine.set_keyframes(keyframes.to_tensor(last) if last is not None else None)
+        engine.set_keyframes(
+            keyframes.to_tensor(last) if last is not None else None,
+            first_frame=keyframes.to_tensor(first) if first is not None else None,
+        )
     if window is None and request.variant == H3_IMAGE and request.mode != "ref2va":
         # recorded off too, so pasting this picture's infotext unticks a box ticked by default (ui-config.json)
         p.extra_generation_params[blank_reference.INFOTEXT] = blank_reference.OFF
