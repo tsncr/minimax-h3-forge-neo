@@ -92,6 +92,22 @@
             updateTab(tab);
         });
 
+        const speedBtn = document.createElement("button");
+        speedBtn.type = "button";
+        speedBtn.className = "h3-win-btn h3-win-settings";
+        speedBtn.textContent = "Speed ▾";
+        speedBtn.title = "Expand and jump to 2-Stage Latent Upscale and Veda Sparse Attention options";
+        speedBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            ensureAccordionOpen(`${tab}_h3_panel`);
+            const target = ensureAccordionOpen(`${tab}_h3_accel`);
+            if (target) {
+                setTimeout(() => {
+                    target.scrollIntoView({ behavior: "smooth", block: "center" });
+                }, 60);
+            }
+        });
+
         const settingsBtn = document.createElement("button");
         settingsBtn.type = "button";
         settingsBtn.className = "h3-win-btn h3-win-settings";
@@ -115,6 +131,7 @@
         bar.appendChild(countEl);
         bar.appendChild(addBtn);
         bar.appendChild(spacer);
+        bar.appendChild(speedBtn);
         bar.appendChild(settingsBtn);
 
         return { util: bar, countEl, textarea, addBtn, lastText: null, lastActive: null };

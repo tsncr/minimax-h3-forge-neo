@@ -76,6 +76,7 @@ class GradioSmoke(unittest.TestCase):
             ui.capture(gr.Slider(1, 8, value=1, elem_id="txt2img_batch_size"))
             panel = ui.Panel(False)
             for component in (panel.accordion, panel.frames, panel.blank_accordion, panel.reference_media,
+                              panel.accel_accordion, panel.accel_status,
                               panel.continuation_accordion, panel.cont_stitch, panel.cont_prompts, panel.cont_to,
                               panel.cont_direction, panel.prompt_bar, panel.bar_slots, panel.start_slot,
                               panel.start_frame, panel.start_frame_scale, panel.start_img2img_note, panel.cont_from,
@@ -123,7 +124,7 @@ class GradioSmoke(unittest.TestCase):
             self.assertEqual((panel.blank.value, panel.blank_from.value, panel.blank_to.value), (False, 33, 100))
             self.assertFalse(panel.blank_accordion.visible)
             (box, ticked), (start, start_value), (end, end_value), (sound, sound_value) = panel.infotext_fields
-            # Better sound: pasted back only when it ran (followed by PANEL_CONTINUATION and PANEL_ANCHORS)
+            # Better sound: pasted back only when it ran (followed by PANEL_CONTINUATION, PANEL_ANCHORS, PANEL_ACCEL)
             self.assertEqual(panel.inputs[integration.PANEL_BETTER_SOUND], panel.better_sound)
             self.assertEqual(panel.inputs[integration.PANEL_CONTINUATION], [
                 panel.cont_save, panel.cont_from, panel.cont_windows, panel.cont_overlap,
@@ -133,7 +134,13 @@ class GradioSmoke(unittest.TestCase):
                 panel.start_mode, panel.start_frame, panel.end_mode,
                 panel.start_frame_scale, panel.end_frame_scale,
             ])
-            self.assertEqual(len(panel.inputs), integration.PANEL_ANCHORS.stop)
+            self.assertEqual(panel.inputs[integration.PANEL_ACCEL], [
+                panel.hires_scale, panel.attention_mode, panel.hires_refiner, panel.hires_steps,
+                panel.hires_strength, panel.hires_keep_audio, panel.veda_sparsity, panel.veda_ref_sparsity,
+                panel.veda_full_steps, panel.veda_full_layers, panel.veda_verbose,
+            ])
+            self.assertEqual(len(panel.inputs), integration.PANEL_ACCEL.stop)
+            self.assertEqual(len(panel.inputs), 56)
             self.assertIs(sound, panel.better_sound)
             self.assertFalse(panel.better_sound.value)
             self.assertEqual((sound_value({"H3 Better sound": "on"}), sound_value({})), (True, None))

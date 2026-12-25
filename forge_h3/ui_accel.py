@@ -1,0 +1,270 @@
+"""The H3 prompt bar's 2-Stage & Attention row, Speed & 2-Stage accordion, and live status callbacks."""
+
+from __future__ import annotations
+
+import gradio as gr
+
+from . import detail, extend, video_hires
+from .native.veda import bridge as veda_bridge
+
+
+def _lora_search_folders() -> list[str]:
+    try:
+        from .integration import lora_folders
+
+        return lora_folders()
+    except Exception:
+        return []
+
+
+def regen_lora_status() -> tuple[bool, str]:
+    """Check whether Open-H3 Regenerate 2K LoRA is present in Forge's LoRA folders (never downloads)."""
+    folders = _lora_search_folders()
+    if not folders:
+        return False, ""
+    try:
+        found = detail.find_lora(folders)
+    except Exception:
+        return False, ""
+    if found:
+        return True, f"Found `{detail.LORA_STEM}` in `models/Lora`."
+    return False, f"Optional `{detail.LORA_STEM}.safetensors` (6.2 GB) not found in `models/Lora`."
+
+
+class AccelFields:
+    """Mixin adding 2-Stage Video Latent Upscale and Veda/H3-Sparse Attention controls to Panel."""
+
+    def accel_prompt_bar_row(self, start_hidden):
+        """Compact 2-Stage + Attention segmented controls placed inside `self.prompt_bar`."""
+        with gr.Row(elem_id=f"{self.tab}_h3_accel_row", elem_classes=["h3-bar-row", "h3-accel-row"]):
+            self.hires_scale = gr.Radio(
+                list(video_hires.SCALE_CHOICES),
+                value=video_hires.SCALE_OFF,
+                label="2-Stage",
+                elem_id=f"{self.tab}_h3_hires_scale",
+                elem_classes=["h3-seg"],
+            )
+            self.attention_mode = gr.Radio(
+                list(veda_bridge.ATTN_CHOICES),
+                value=veda_bridge.ATTN_DEFAULT,
+                label="Attention",
+                elem_id=f"{self.tab}_h3_attention_mode",
+                elem_classes=["h3-seg"],
+            )
+        self.accel_status = gr.Markdown(
+            "",
+            visible=False,
+            elem_id=f"{self.tab}_h3_accel_status",
+            elem_classes=["h3-bar-status", "h3-accel-status"],
+        )
+        start_hidden(self.accel_status)
+
+    def accel_accordion_fields(self, start_hidden):
+        """Finer 2-Stage and Veda Sparse Attention settings inside the MiniMax H3 panel."""
+        with gr.Accordion(
+            "Speed & 2-Stage — finer options",
+            open=False,
+            visible=False,
+            elem_id=f"{self.tab}_h3_accel",
+        ) as self.accel_accordion:
+            start_hidden(self.accel_accordion)
+            gr.Markdown(
+                "**2-Stage Latent Upscale** keeps **Width × Height** as the final output resolution, "
+                "drafts at a smaller grid (`0.5x` or `0.6x`), upscales in 3D latent space "
+                "(auto-downloads 0.69 GB upscaler once), and runs a short Euler refine pass."
+            )
+            with gr.Row():
+                self.hires_refiner = gr.Dropdown(
+                    choices=list(video_hires.REFINER_CHOICES),
+                    value=video_hires.REFINER_CURRENT,
+                    label="Stage 2 refiner",
+                    elem_id=f"{self.tab}_h3_hires_refiner",
+                )
+                self.hires_steps = gr.Slider(
+                    minimum=1,
+                    maximum=6,
+                    step=1,
+                    value=video_hires.DEFAULT_STEPS,
+                    label="Refine steps",
+                    elem_id=f"{self.tab}_h3_hires_steps",
+                )
+                self.hires_strength = gr.Slider(
+                    minimum=0.20,
+                    maximum=0.91,
+                    step=0.01,
+                    value=video_hires.DEFAULT_STRENGTH_CURRENT,
+                    label="Refine strength (start sigma)",
+                    elem_id=f"{self.tab}_h3_hires_strength",
+                )
+            self.hires_keep_audio = gr.Checkbox(
+                value=True,
+                label="Keep Stage 1 audio",
+                info="Pins Stage 1 stereo audio during Stage 2 video refinement so sound never drifts.",
+                elem_id=f"{self.tab}_h3_hires_keep_audio",
+            )
+            _, initial_lora_note = regen_lora_status()
+            self.hires_lora_note = gr.Markdown(
+                initial_lora_note,
+                visible=bool(initial_lora_note),
+                elem_id=f"{self.tab}_h3_hires_lora_note",
+            )
+            gr.Markdown(
+                "**Veda Sparse Attention** skips ~90% of video attention tiles using a tiny 275 MB "
+                "distilled predictor (auto-downloaded into `models/veda` on first run) with text, "
+                "keyframes, and audio kept dense. Requires `triton-windows` on Windows / `triton` on Linux."
+            )
+            with gr.Row():
+                self.veda_sparsity = gr.Dropdown(
+                    choices=list(veda_bridge.SPARSITY_CHOICES),
+                    value="trained",
+                    allow_custom_value=True,
+                    label="Video sparsity",
+                    elem_id=f"{self.tab}_h3_veda_sparsity",
+                )
+                self.veda_ref_sparsity = gr.Dropdown(
+                    choices=list(veda_bridge.REF_SPARSITY_CHOICES),
+                    value="trained",
+                    allow_custom_value=True,
+                    label="Reference sparsity",
+                    elem_id=f"{self.tab}_h3_veda_ref_sparsity",
+                )
+            with gr.Row():
+                self.veda_full_steps = gr.Textbox(
+                    value="",
+                    placeholder="e.g. 0",
+                    label="Full-attention steps",
+                    elem_id=f"{self.tab}_h3_veda_full_steps",
+                )
+                self.veda_full_layers = gr.Textbox(
+                    value="",
+                    placeholder="e.g. 0, 1, 48, 49",
+                    label="Full-attention blocks",
+                    elem_id=f"{self.tab}_h3_veda_full_layers",
+                )
+            self.veda_verbose = gr.Checkbox(
+                value=False,
+                label="Verbose Veda timing log",
+                elem_id=f"{self.tab}_h3_veda_verbose",
+            )
+
+    @property
+    def accel_inputs(self):
+        """Exact PANEL_ACCEL slice order (11 inputs, appended after PANEL_ANCHORS)."""
+        return [
+            self.hires_scale,
+            self.attention_mode,
+            self.hires_refiner,
+            self.hires_steps,
+            self.hires_strength,
+            self.hires_keep_audio,
+            self.veda_sparsity,
+            self.veda_ref_sparsity,
+            self.veda_full_steps,
+            self.veda_full_layers,
+            self.veda_verbose,
+        ]
+
+    def bind_accel(self, native_frames, components):
+        """Wire live status updates and refiner strength defaults for 2-Stage & Attention."""
+        width_comp = components.get(f"{self.tab}_width")
+        height_comp = components.get(f"{self.tab}_height")
+
+        def update_accel_status(
+            saved,
+            hires_scale,
+            attention_mode,
+            hires_refiner,
+            hires_steps,
+            hires_strength,
+            frames,
+            width,
+            height,
+            control_video,
+            guide_video,
+            guide_audio,
+            start_mode,
+        ):
+            saved = saved or {}
+            mode = saved.get("mode", "fl2va")
+            settings = video_hires.parse_settings(
+                (hires_scale, hires_refiner, hires_steps, hires_strength, True)
+            )
+            lora_found, lora_note = regen_lora_status()
+            has_start_latent = str(start_mode or "") == extend.ANCHOR_LATENT
+            summary, warnings = video_hires.format_status_line(
+                settings,
+                frames,
+                width,
+                height,
+                has_control=bool(control_video),
+                has_guide=bool(guide_video or guide_audio),
+                regen_lora_found=lora_found,
+                has_start_latent=has_start_latent,
+            )
+            attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
+            if attn == veda_bridge.ATTN_VEDA:
+                ok, veda_msg = veda_bridge.probe_veda_status(mode)
+                if ok:
+                    summary = f"{summary} · {veda_msg}" if summary else veda_msg
+                else:
+                    warnings.append(veda_msg)
+            elif attn == veda_bridge.ATTN_H3_SPARSE:
+                summary = f"{summary} · H3 Sparse (0–100%)" if summary else "H3 Sparse (0–100%)"
+            lines = []
+            if summary:
+                lines.append(summary)
+            for warn in warnings:
+                lines.append(f"⚠️ {warn}")
+            text = "  \n".join(lines)
+            return gr.update(value=text, visible=bool(text)), gr.update(value=lora_note, visible=bool(lora_note))
+
+        def on_refiner_change(refiner):
+            return gr.update(value=video_hires.default_strength_for(str(refiner or video_hires.REFINER_CURRENT)))
+
+        accel_inputs = [
+            self.saved,
+            self.hires_scale,
+            self.attention_mode,
+            self.hires_refiner,
+            self.hires_steps,
+            self.hires_strength,
+            native_frames,
+            width_comp if width_comp is not None else gr.State(0),
+            height_comp if height_comp is not None else gr.State(0),
+            self.control_video,
+            self.guide_video,
+            self.guide_audio,
+            self.start_mode,
+        ]
+        accel_outputs = [self.accel_status, self.hires_lora_note]
+        accel_kw = dict(
+            fn=update_accel_status,
+            inputs=accel_inputs,
+            outputs=accel_outputs,
+            queue=False,
+            show_progress=False,
+        )
+        self.hires_refiner.change(
+            on_refiner_change,
+            inputs=[self.hires_refiner],
+            outputs=[self.hires_strength],
+            queue=False,
+            show_progress=False,
+        ).then(**accel_kw)
+        watched = [
+            self.hires_scale,
+            self.attention_mode,
+            self.hires_steps,
+            self.hires_strength,
+            native_frames,
+            self.control_video,
+            self.guide_video,
+            self.guide_audio,
+            self.start_mode,
+        ]
+        for comp in (width_comp, height_comp):
+            if comp is not None:
+                watched.append(comp)
+        for comp in watched:
+            comp.change(**accel_kw)
+        return accel_kw

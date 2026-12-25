@@ -349,5 +349,22 @@ function makeFile(b64) {{
         self.assertEqual(proc.returncode, 0, f"node failed:\n{proc.stderr}\n{proc.stdout}")
 
 
+class AccelInfotextTests(unittest.TestCase):
+    def test_pasted_hires_scale_and_attention_mode(self):
+        self.assertEqual(infotext.pasted_hires_scale({"H3 2-Stage": "0.5x, 3 steps @ 0.55 (current)"}), "0.5x")
+        self.assertEqual(infotext.pasted_hires_scale({"H3 2-Stage": "0.6x, 4 steps @ 0.75 (regen2k)"}), "0.6x")
+        self.assertEqual(infotext.pasted_hires_scale({"H3 Frames": "124", "H3 Output": "Video"}), "Off")
+        self.assertIsNone(infotext.pasted_hires_scale({"H3 Frames": "1", "H3 Output": "Still image"}))
+        self.assertIsNone(infotext.pasted_hires_scale({}))
+        self.assertIsNone(infotext.pasted_hires_scale({"H3 2-Stage": "9.0x, bad"}))
+
+        self.assertEqual(infotext.pasted_attention_mode({"H3 Attention": "Veda 90%"}), "Veda 90%")
+        self.assertEqual(infotext.pasted_attention_mode({"H3 Attention": "H3 Sparse"}), "H3 Sparse")
+        self.assertEqual(infotext.pasted_attention_mode({"H3 Frames": "124", "H3 Output": "Video"}), "Default")
+        self.assertIsNone(infotext.pasted_attention_mode({"H3 Frames": "1", "H3 Output": "Still image"}))
+        self.assertIsNone(infotext.pasted_attention_mode({}))
+        self.assertIsNone(infotext.pasted_attention_mode({"H3 Attention": "Unknown"}))
+
+
 if __name__ == "__main__":
     unittest.main()

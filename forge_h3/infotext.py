@@ -343,6 +343,38 @@ def pasted_upscale_by(params: dict, max_scale: float) -> float | None:
     return _parse_clamped_float(raw, 1.0, float(max_scale))
 
 
+def pasted_hires_scale(params: dict) -> str | None:
+    """Restore '2-Stage' toggle from 'H3 2-Stage' infotext, defaulting to Off for H3 Video without it."""
+    from . import video_hires
+
+    raw = params.get(video_hires.INFOTEXT)
+    if raw not in (None, ""):
+        text = str(raw).strip()
+        prefix = text.split(",", 1)[0].strip()
+        if prefix in video_hires.SCALE_CHOICES:
+            return prefix
+        return None
+    if "H3 Frames" in params and not _is_still_params(params):
+        return video_hires.SCALE_OFF
+    return None
+
+
+def pasted_attention_mode(params: dict) -> str | None:
+    """Restore 'Attention' toggle from 'H3 Attention' infotext, defaulting to Default for H3 Video without it."""
+    from . import video_hires
+    from .native.veda import bridge as veda_bridge
+
+    raw = params.get(video_hires.ATTN_INFOTEXT)
+    if raw not in (None, ""):
+        text = str(raw).strip()
+        if text in veda_bridge.ATTN_CHOICES:
+            return text
+        return None
+    if "H3 Frames" in params and not _is_still_params(params):
+        return veda_bridge.ATTN_DEFAULT
+    return None
+
+
 def apply_h3_pasted_params(params: dict, *, h3_video_active: bool) -> None:
     """Map 'H3 Frames' into Forge's 'Batch size' (Frames) field only while an H3 video model is active."""
     if not isinstance(params, dict) or "H3 Frames" not in params or not h3_video_active:

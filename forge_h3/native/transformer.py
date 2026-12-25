@@ -206,14 +206,23 @@ class MiniMaxH3Model(nn.Module):
         options = {**transformer_options, "sample_sigmas": transformer_options.get("sampling_sigmas")}
         if generation.sparse is not None:
             options["minimax_h3_sparse"] = generation.sparse
+        if getattr(generation, "veda", None) is not None:
+            options["minimax_h3_veda"] = generation.veda
+        pinned_audio = getattr(generation, "pinned_audio", None)
         outputs = []
         # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
         with lora.low_rank(self):
             for i in range(x.shape[0]):
                 video, audio = shapes.unpack(x[i:i + 1])
+                stream_kwargs = {"minimax_payload": payload}
+                if pinned_audio is not None and audio.numel():
+                    stream_kwargs["pinned_audio"] = pinned_audio
+                    stream_kwargs["audio_denoise_mask"] = torch.zeros(
+                        (1, 1, audio.shape[2], audio.shape[3]), device=audio.device, dtype=torch.float32
+                    )
                 # the batch item (prompt / negative prompt) keeps its own sparse-attention statistics
                 v, a = self.forward_streams([video, audio], timestep[i:i + 1], context[i:i + 1],
-                                            {**options, "minimax_h3_item": i}, minimax_payload=payload)
+                                            {**options, "minimax_h3_item": i}, **stream_kwargs)
                 outputs.append(shapes.pack(v, a))
         return torch.cat(outputs)
 
@@ -252,12 +261,21 @@ class MiniMaxH3Model(nn.Module):
         return self._layouts[key]
 
     def forward_streams(self, x, timestep, context, transformer_options={}, minimax_payload=None,
-                        denoise_mask=None, audio_denoise_mask=None, **kwargs):
+                        denoise_mask=None, audio_denoise_mask=None, pinned_audio=None, **kwargs):
         """x: [video [1, 24, T, H, W], audio [1, 32, 2, T40]]; timestep is sigma * 1000. Returns both velocities."""
         # the sampler carries the audio as (sigma_v / sigma_a) * x_audio; undo it so the network sees the stream's
         # own latent and velocity
         scale = float((minimax_payload or {}).get("audio_scale", 1.0))
         audio_src = x[1]
+        if pinned_audio is not None:
+            # 2-stage video refine: feed clean unscaled Stage-1 audio directly and zero its velocity
+            x = [x[0], pinned_audio.to(device=x[0].device, dtype=audio_src.dtype)]
+            out = self._forward(x, timestep, context, transformer_options, minimax_payload=minimax_payload,
+                                denoise_mask=denoise_mask, audio_denoise_mask=audio_denoise_mask)
+            if denoise_mask is not None:
+                out[0] = out[0] * denoise_mask
+            out[1] = torch.zeros_like(audio_src)
+            return out
         if scale != 1.0:
             shift_v, shift_a = self._shifts(transformer_options)
             sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)

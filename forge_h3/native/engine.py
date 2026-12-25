@@ -95,6 +95,37 @@ def still_sampling_memory(generation: Generation) -> int:
     return still_sampling_tokens(generation) * STILL_BYTES_PER_TOKEN + STILL_FIXED_BYTES
 
 
+# Video sampling working memory after MLP/QKV/out_proj/FinalLayer token chunking.
+VIDEO_SPARSE_BYTES_PER_TOKEN = 64 * 1024
+VIDEO_SPARSE_FIXED_BYTES = 1536 * 1024 * 1024
+VIDEO_DENSE_BYTES_PER_TOKEN = 96 * 1024
+VIDEO_DENSE_FIXED_BYTES = 1792 * 1024 * 1024
+
+
+def video_sampling_tokens(generation: Generation) -> int:
+    """Total DiT sequence tokens for a video generation: video, audio, keyframes/guides, refs, vision spans, text."""
+    tokens = _rows(generation.shapes.video) + _rows(generation.shapes.audio) + STILL_TEXT_TOKENS
+    for kf in getattr(generation, "keyframes", ()) or ():
+        for key in ("latent", "audio_latent"):
+            if kf.get(key) is not None:
+                tokens += _rows(kf[key])
+    for ref in getattr(generation, "refs", ()) or ():
+        for key in ("latent", "audio_latent"):
+            if ref.get(key) is not None:
+                tokens += _rows(ref[key])
+    tokens += sum(stop - start for start, stop in getattr(generation, "vision_spans", ()) or ())
+    return tokens
+
+
+def video_sampling_memory(generation: Generation, *, attention_mode: str = "default") -> int:
+    """Estimated peak working VRAM (bytes) for chunked H3 video sampling."""
+    tokens = video_sampling_tokens(generation)
+    mode = (attention_mode or "default").lower()
+    if "sparse" in mode or "veda" in mode:
+        return tokens * VIDEO_SPARSE_BYTES_PER_TOKEN + VIDEO_SPARSE_FIXED_BYTES
+    return tokens * VIDEO_DENSE_BYTES_PER_TOKEN + VIDEO_DENSE_FIXED_BYTES
+
+
 def still_decode_memory(shapes) -> int:
     """Room for decoding a still: the decoder tiles and the canvas (3 float32 channels), so the DiT or the text
     encoder leave VRAM when they must."""
@@ -234,6 +265,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         # the last positive encode (Forge reuses them while the prompt stays the same), for the sound pass
         self.better_sound = False
         self.positive_states = None
+        # Optional callable invoked once by decode_first_stage for 2-stage video latent upscale + refine.
+        self.stage2_hook = None
 
     def _h3_predictor(self, estimated_config):
         """MiniMax-H3-Image samples on the sigma grid its output heads were distilled on (sampling.py), so Forge's own
@@ -528,6 +561,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.generation = None
         self.guide_latents = None
         self.capture_latents = False
+        self.stage2_hook = None
         self.forge_objects.unet.model.diffusion_model.generation = None
 
     @torch.inference_mode()
@@ -603,6 +637,12 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
     @torch.inference_mode()
     def decode_first_stage(self, x: torch.Tensor):
+        hook = getattr(self, "stage2_hook", None)
+        if hook is not None:
+            self.stage2_hook = None
+            x = hook(self, x)
+            if x is None:
+                return torch.zeros((1, 3, 1, 1), device=self.forge_objects.vae.device)
         generation = self.generation
         if generation is None or x.shape[-1] != math.prod(generation.shapes.video[1:]) + math.prod(generation.shapes.audio[1:]):
             raise RuntimeError("[MiniMax H3] the latent does not belong to the current H3 generation")
@@ -611,7 +651,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                           "another sampler, scheduler or attention option.")
         video, audio = generation.shapes.unpack(x[:1].float())
         # the sampler carries the audio scaled onto the video schedule (ComfyUI MiniMaxH3.process_latent_out)
-        audio = audio / generation.audio_scale
+        pinned = getattr(generation, "pinned_audio", None)
+        audio = pinned.to(device=audio.device, dtype=torch.float32) if pinned is not None else audio / generation.audio_scale
         capture = bool(getattr(self, "capture_latents", False))
         if capture:
             generation.video_latent = video.detach().cpu().float()

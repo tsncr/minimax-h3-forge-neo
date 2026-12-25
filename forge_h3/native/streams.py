@@ -80,6 +80,10 @@ class Generation:
     blank: tuple[float, float] | None = None
     # H3's sparse attention for this request (native/sparse.py), when Sparse Attention Integrated is on
     sparse: object | None = None
+    # Veda learned sparse attention for this request (native/veda/bridge.py), when Attention is set to Veda
+    veda: object | None = None
+    # Clean Stage-1 audio latent pinned during 2-stage video refine (unscaled, audio_denoise_mask = 0)
+    pinned_audio: torch.Tensor | None = None
     # the Fun ControlNet runs of this request (fun_control.ControlRun), when the H3 panel's Control has a model and a video
     controls: list = field(default_factory=list)
     # MiniMax-H3-Image with the pDMD LoRA: each step weighs the output heads by the share of their grid interval it

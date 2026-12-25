@@ -249,10 +249,11 @@ def _set_engine_guide(engine, guide) -> None:
 def run_continuation_windows(p, request, continuation, engine, first_frames, first_audio,
                              first_video_latent, first_audio_latent, checkpoint_path,
                              prev_video_path: str = "", prev_total_frames: int = 0,
-                             *, set_sparse_attention):
+                             *, set_sparse_attention, reserve_video=None):
     """Chain Windows 2..N in-memory using clean-latent tails, saving a checkpoint after every window."""
     from modules import rng, shared
 
+    from . import video_hires
     from .native import patches
 
     call = getattr(p, "h3_continuation_sample_call", None)
@@ -281,6 +282,11 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
     base_window_index = cont_source.window_index if cont_source is not None else 0
     orig_guide = getattr(engine, "guide", None)
 
+    base_unet = (
+        engine.forge_objects.unet
+        if getattr(engine, "forge_objects", None) is not None and getattr(engine.forge_objects, "unet", None) is not None
+        else None
+    )
     # Save Window 1 immediately so progress survives any interruption or OOM in later windows.
     if last_video_latent is not None:
         extend.save_checkpoint(
@@ -296,6 +302,8 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 was_interrupted = True
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
+            if base_unet is not None:
+                engine.forge_objects.unet = base_unet
             is_last = idx == continuation.windows - 1
             win_seed = base_seed + idx
             win_prompt = prompts[idx]
@@ -326,9 +334,31 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
                     cur_uc = encode_window_conditioning(p, engine, getattr(p, "negative_prompt", ""), negative=True)
                 prev_prompt, prev_has_first, prev_has_last = win_prompt, has_first, has_last
-            shape = engine.prepare(request.frames, request.width, request.height, win_seed)
-            # prepare() creates a fresh Generation object, so re-apply sparse attention per window.
+            vh = getattr(p, "h3_video_hires", None)
+            vh_draft = getattr(p, "h3_video_hires_draft", None)
+            win_saved_vh = None
+            if vh is not None and vh_draft is not None:
+                draft_w, draft_h = vh_draft
+                win_saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
+                shape = engine.prepare(request.frames, draft_w, draft_h, win_seed)
+                upscaler_path, regen_lora = p.h3_video_hires_files
+                engine.stage2_hook = video_hires.make_stage2_hook(
+                    p, request, vh,
+                    draft_w=draft_w, draft_h=draft_h,
+                    upscaler_path=upscaler_path, regen_lora=regen_lora,
+                    seed=win_seed, saved_state=win_saved_vh,
+                    setup_attention_fn=set_sparse_attention,
+                    reserve_video_fn=reserve_video or (lambda _p: None),
+                    reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
+                    base_unet=base_unet,
+                    cond_override=(cur_c, cur_uc, orig_kwargs.get("image_conditioning")),
+                )
+            else:
+                shape = engine.prepare(request.frames, request.width, request.height, win_seed)
+            # prepare() creates a fresh Generation object, so re-apply attention and VRAM reserve per window.
             set_sparse_attention(p)
+            if reserve_video is not None:
+                reserve_video(p)
             win_rng = rng.ImageRNG(
                 shape, [win_seed], subseeds=getattr(p, "subseeds", None),
                 subseed_strength=getattr(p, "subseed_strength", 0.0),
@@ -355,10 +385,21 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 patches.end_sampling()
             if shared.state.interrupted or shared.state.skipped:
                 was_interrupted = True
+                if win_saved_vh is not None:
+                    video_hires.restore_full_res_state(engine, win_saved_vh)
+                    p.h3_video_hires_saved = None
+                if hasattr(engine, "stage2_hook"):
+                    engine.stage2_hook = None
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
             engine.decode_first_stage(samples)
+            if win_saved_vh is not None:
+                p.h3_video_hires_saved = None
             gen = engine.generation
+            if shared.state.interrupted or shared.state.skipped or gen.frames is None:
+                was_interrupted = True
+                print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
+                break
             win_frames = frames_to_uint8(gen.frames)
             win_audio = waveform_to_numpy(gen.waveform) if request.include_audio else None
             blend_fn = extend.prepend_window if is_backward else extend.append_window
@@ -391,6 +432,10 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
         p.h3_continuation_deferred_last = None
         p.h3_continuation_deferred_first = None
         p.h3_continuation_end_head = None
+        if base_unet is not None:
+            engine.forge_objects.unet = base_unet
+        if hasattr(engine, "stage2_hook"):
+            engine.stage2_hook = None
         if orig_guide is not None:
             _set_engine_guide(engine, orig_guide)
 

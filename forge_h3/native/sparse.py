@@ -212,7 +212,8 @@ class SparseAttention:
         out = out.view(n, heads * head_dim)
         if plan is not None:
             out = out[plan["inv"]]
-        return attn.out_proj(out)
+        from .dit import chunked_linear
+        return chunked_linear(attn.out_proj, out)
 
 
 def is_forge_sparse_override(function) -> bool:

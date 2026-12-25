@@ -17,6 +17,7 @@ from . import (
     infotext,
     keyframes,
     references,
+    video_hires,
     video_save,
 )
 from . import upscale as upscale_module
@@ -38,6 +39,7 @@ from .contracts import (
 from .infotext import wrap_image_data as wrap_image_data
 from .media import export_video, find_ffmpeg, stitch_videos
 from .models import image_grid, inspect_model, resolve_components
+from .native.veda import bridge as veda_bridge
 from .video_save import (
     allowed_video_roots as allowed_video_roots,
 )
@@ -76,6 +78,8 @@ PANEL_CONTINUATION = slice(31, 40)
 # then the unified Start/End anchor selectors, txt2img Start frame, and per-frame scale modes
 # (start_mode, start_frame, end_mode, start_frame_scale, end_frame_scale)
 PANEL_ANCHORS = slice(40, 45)
+# then 2-Stage Video Latent Upscale and Veda/H3-Sparse Attention controls (ui_accel.py)
+PANEL_ACCEL = slice(45, 56)
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -276,6 +280,25 @@ def panel_continuation(values) -> extend.ContinuationSettings:
     return extend.parse_settings(values[PANEL_CONTINUATION])
 
 
+def panel_accel(values) -> dict:
+    """Parse PANEL_ACCEL (2-Stage Video Latent Upscale and Veda/H3-Sparse Attention) with safe defaults."""
+    raw = list(values[PANEL_ACCEL]) if len(values) > PANEL_ANCHORS.stop else []
+    (hires_scale, attention_mode, hires_refiner, hires_steps, hires_strength, hires_keep_audio,
+     veda_sparsity, veda_ref_sparsity, veda_full_steps, veda_full_layers, veda_verbose) = (raw + [None] * 11)[:11]
+    attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
+    if attn not in veda_bridge.ATTN_CHOICES:
+        attn = veda_bridge.ATTN_DEFAULT
+    vh = video_hires.parse_settings((hires_scale, hires_refiner, hires_steps, hires_strength, hires_keep_audio))
+    veda_opts = veda_bridge.VedaOptions(
+        video_sparsity=str(veda_sparsity or "trained"),
+        ref_sparsity=str(veda_ref_sparsity or "trained"),
+        full_steps=str(veda_full_steps or ""),
+        full_layers=str(veda_full_layers or ""),
+        verbose=bool(veda_verbose),
+    )
+    return {"video_hires": vh, "attention_mode": attn, "veda_options": veda_opts}
+
+
 def control_model_path(value):
     """A Fun ControlNet chosen by file name (the panel's list) or given as a path (an API call)."""
     if not value:
@@ -392,7 +415,8 @@ def collect_control(settings, width, height, frames, ffmpeg=""):
 def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios=(), ref_videos=(), keep_soundtrack=True,
                    guide=None, ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                    last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None,
-                   first_frame_scale=None, last_frame_scale=None):
+                   first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
+                   attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
     p.h3_request = None
     p.h3_better_sound = bool(better_sound)
@@ -401,7 +425,9 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
         _before_process(p, output, include_audio, audio_shift, ref_audios, ref_videos, keep_soundtrack, guide, ref_media,
                         control, control2, soundtrack, upscale, last_frame, frame_instruction,
                         continuation=continuation, first_frame=first_frame,
-                        first_frame_scale=first_frame_scale, last_frame_scale=last_frame_scale)
+                        first_frame_scale=first_frame_scale, last_frame_scale=last_frame_scale,
+                        video_hires_settings=video_hires_settings,
+                        attention_mode=attention_mode, veda_options=veda_options)
     except H3Error as error:
         set_pending_error(error)
         raise
@@ -411,9 +437,12 @@ def script_before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, *me
     """before_process as Forge's script runner calls it: a rejected request prints one line instead of the traceback
     Forge logs for any exception; the error stays pending and stops the generation when the model is first called."""
     values = (output, include_audio, audio_shift, *media)
+    accel = panel_accel(values)
     try:
         before_process(p, output, include_audio, audio_shift, **panel_media(media), **panel_frames(values),
-                       better_sound=panel_better_sound(values), continuation=panel_continuation(values))
+                       better_sound=panel_better_sound(values), continuation=panel_continuation(values),
+                       video_hires_settings=accel["video_hires"], attention_mode=accel["attention_mode"],
+                       veda_options=accel["veda_options"])
     except H3Error as error:
         print(f"[MiniMax H3] {error}")
 
@@ -439,7 +468,8 @@ def validate_img2img(p, mode="fl2va"):
 def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_videos=(), keep_soundtrack=True, guide=None,
                     ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                     last_frame=None, frame_instruction=False, continuation=None, first_frame=None,
-                    first_frame_scale=None, last_frame_scale=None):
+                    first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
+                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None):
     p.h3_controls = []
     p.h3_soundtrack = None
     p.h3_upscale = None
@@ -458,6 +488,12 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     p.h3_continuation_end_head = None
     p.h3_continuation_sample_call = None
     p.h3_detail = p.h3_detail_files = p.h3_draft = None
+    p.h3_video_hires = None
+    p.h3_video_hires_draft = None
+    p.h3_video_hires_files = None
+    p.h3_video_hires_saved = None
+    p.h3_attention_mode = str(attention_mode or veda_bridge.ATTN_DEFAULT)
+    p.h3_veda_options = veda_options
     info = select_h3(p)
     if info is None:
         return
@@ -584,6 +620,26 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     p.h3_soundtrack_choice = soundtrack if p.h3_soundtrack is not None else None
     if image_model and not is_img2img:
         p.h3_detail = detail_plan(p, variant)
+    elif not still and video_hires_settings is not None and video_hires_settings.active:
+        draft_dims = video_hires.validate_request(
+            video_hires_settings, request,
+            has_control=bool(control), has_guide=p.h3_guide is not None,
+        )
+        if draft_dims is not None:
+            regen_lora = None
+            if video_hires_settings.refiner == video_hires.REFINER_REGEN_2K:
+                regen_lora = detail.find_lora(lora_folders())
+                if regen_lora is None:
+                    raise detail.missing_lora()
+            upscaler = detail.upscaler_path()
+            p.h3_video_hires = video_hires_settings
+            p.h3_video_hires_draft = draft_dims
+            p.h3_video_hires_files = (upscaler, regen_lora)
+    if not still and p.h3_attention_mode == veda_bridge.ATTN_VEDA:
+        ok, veda_msg = veda_bridge.probe_veda_status(request.mode)
+        if not ok:
+            raise H3Error(veda_msg)
+        veda_bridge.resolve_predictor_path(request.mode, auto_download=True)
     p.h3_request = request
     p.h3_last_frame = last
     # an API request has its prompt sent as it is: its caller writes the line, or leaves it out
@@ -759,6 +815,12 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     if plan is not None:
         # Forge records the Hires. fix fields themselves (Hires upscale, steps, Denoising strength...)
         p.extra_generation_params[detail.INFOTEXT] = plan.label()
+    vh = getattr(p, "h3_video_hires", None)
+    if vh is not None and vh.active:
+        p.extra_generation_params[video_hires.INFOTEXT] = vh.label()
+    attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
+    if request.output == "Video" and attn_mode != veda_bridge.ATTN_DEFAULT:
+        p.extra_generation_params[video_hires.ATTN_INFOTEXT] = attn_mode
     if request.variant == H3_IMAGE:
         _, canvas, first = generation_sizes(p, request)
         size = f"{canvas[0]}x{canvas[1]}"
@@ -861,20 +923,42 @@ def before_sampling(p, noise):
         _detail_references(p, request, width, height)
     engine.set_output_size(None if (width, height) == expected else expected)
     continuation = getattr(p, "h3_continuation", None)
-    shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
+    vh = getattr(p, "h3_video_hires", None)
+    vh_draft = getattr(p, "h3_video_hires_draft", None)
+    base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
+    p.h3_reserve_low_rank_fn = _reserve_low_rank
+    if vh is not None and vh_draft is not None and request.output == "Video":
+        draft_w, draft_h = vh_draft
+        saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
+        shape = engine.prepare(request.frames, draft_w, draft_h, int(p.seeds[0]))
+        _capture_continuation_sample(p)
+        upscaler_path, regen_lora = p.h3_video_hires_files
+        engine.stage2_hook = video_hires.make_stage2_hook(
+            p, request, vh,
+            draft_w=draft_w, draft_h=draft_h,
+            upscaler_path=upscaler_path, regen_lora=regen_lora,
+            seed=int(p.seeds[0]), saved_state=saved_vh,
+            setup_attention_fn=_set_sparse_attention,
+            reserve_video_fn=_reserve_video,
+            reserve_low_rank_fn=_reserve_low_rank,
+            base_unet=base_unet,
+        )
+    else:
+        shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
+        if continuation is not None and continuation.windows > 1:
+            _capture_continuation_sample(p)
     if detail_pass:
         _start_detail_pass(p, plan, draft)
     elif plan is not None:
         _keep_draft(p)
-    if continuation is not None and continuation.windows > 1:
-        _capture_continuation_sample(p)
     _set_sparse_attention(p)
     _add_control(p)
     if request.output == "Still image":
         _reserve_still(p)
     else:
-        _reserve_references(p)
+        # video_sampling_tokens inside _reserve_video already counts refs, keyframes, and vision spans.
         _reserve_low_rank(p)
+        _reserve_video(p)
     _use_pdmd(p, request)
     _use_pi_h3(p, request)
     _use_better_sound(p, request)
@@ -1136,16 +1220,75 @@ def _reserve_still(p):
           f"({still_sampling_tokens(engine.generation)} tokens at most)")
 
 
+def _reserve_video(p):
+    """Reserve accurate chunked working VRAM for video sampling without double-counting Forge's baseline."""
+    engine = getattr(p, "sd_model", None)
+    generation = getattr(engine, "generation", None)
+    forge_objects = getattr(engine, "forge_objects", None)
+    if generation is None or forge_objects is None or getattr(forge_objects, "unet", None) is None:
+        return
+    from .native.engine import video_sampling_memory
+    if getattr(generation, "veda", None) is not None:
+        attn_mode = "veda"
+    elif getattr(generation, "sparse", None) is not None:
+        attn_mode = "sparse"
+    else:
+        attn_mode = "dense"
+    target = video_sampling_memory(generation, attention_mode=attn_mode)
+    unet = forge_objects.unet.clone()
+    base = 0
+    try:
+        from modules import shared
+        batch = 2 if getattr(shared, "batch_cond_uncond", True) else 1
+        packed = generation.shapes.video_size + (
+            generation.shapes.audio[1] * generation.shapes.audio[2] * generation.shapes.audio[3]
+            if len(generation.shapes.audio) >= 4 else 0
+        )
+        base = int(unet.model.memory_required([batch, 1, packed]))
+    except Exception:
+        base = 0
+    extra = max(0, target - base)
+    if extra > 0:
+        unet.add_extra_preserved_memory_during_sampling(extra)
+        forge_objects.unet = unet
+
+
 def _set_sparse_attention(p):
-    """With Sparse Attention Integrated on, H3 runs its own version of it: the conditioning and generated-audio rows
-    stay exact, and FastH3 uses the VSA tiling it was trained with (native/sparse.py)."""
+    """Configure Veda, H3 Sparse (0-100%), or Forge's Sparse Attention Integrated on the current generation."""
     from .native import sparse
+    engine = p.sd_model
+    generation = getattr(engine, "generation", None)
+    if generation is None:
+        return
+    generation.veda = None
+    generation.sparse = None
+    request = getattr(p, "h3_request", None)
+    video_output = request is None or request.output == "Video"
+    attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
+    if video_output and attn_mode == veda_bridge.ATTN_VEDA:
+        mode = request.mode if request is not None else getattr(engine, "mode", "fl2va")
+        opts = getattr(p, "h3_veda_options", None) or veda_bridge.VedaOptions()
+        generation.veda = veda_bridge.create_runner(mode, opts, auto_download=True)
+        print(f"[MiniMax H3] Veda Sparse Attention enabled ({mode}, {opts.video_sparsity} video / {opts.ref_sparsity} ref)")
+        return
+    if video_output and attn_mode == veda_bridge.ATTN_H3_SPARSE:
+        vsa = getattr(p, "h3_fast", False)
+        generation.sparse = sparse.SparseAttention(
+            tau=1.25,
+            topk_ratio=sparse.VSA_KEEP_RATIO if vsa else 0.0,
+            vsa=vsa,
+            sigma_start=float("inf"),
+            sigma_end=0.0,
+        )
+        label = "VSA 10%, as FastH3 was trained" if vsa else "0-100%, text/keyframes/audio exact"
+        print(f"[MiniMax H3] H3 Sparse attention enabled ({label})")
+        return
     settings = sparse.script_settings(p)
     if settings is None:
         return
     vsa = getattr(p, "h3_fast", False)
-    predictor = p.sd_model.forge_objects.unet.model.predictor
-    p.sd_model.generation.sparse = sparse.from_settings(settings, predictor.percent_to_sigma, vsa=vsa)
+    predictor = engine.forge_objects.unet.model.predictor
+    generation.sparse = sparse.from_settings(settings, predictor.percent_to_sigma, vsa=vsa)
     mode = "VSA, as FastH3 was trained" if vsa else "text, picture and audio rows exact"
     print(f"[MiniMax H3] Sparse Attention Integrated: H3 sparse attention ({mode})")
 
@@ -1159,12 +1302,22 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
         first_video_latent, first_audio_latent, checkpoint_path,
         prev_video_path=prev_video_path, prev_total_frames=prev_total_frames,
         set_sparse_attention=_set_sparse_attention,
+        reserve_video=_reserve_video,
     )
+
+
+def _finish_veda(p):
+    engine = getattr(p, "sd_model", None)
+    gen = getattr(engine, "generation", None)
+    veda = getattr(gen, "veda", None) if gen is not None else None
+    if veda is not None and hasattr(veda, "finish"):
+        veda.finish()
 
 
 def after_sampling(p):
     from .native import patches
     if getattr(p, "h3_request", None) is not None:
+        _finish_veda(p)
         patches.end_sampling()
 
 
@@ -1253,7 +1406,14 @@ def postprocess(p, processed):
             return
         _write_video(p, processed, request, generation)
     finally:
+        _finish_veda(p)
         _restore_continuation_sampler(p)
+        saved_vh = getattr(p, "h3_video_hires_saved", None)
+        if saved_vh is not None:
+            video_hires.restore_full_res_state(engine, saved_vh)
+            p.h3_video_hires_saved = None
+        if hasattr(engine, "stage2_hook"):
+            engine.stage2_hook = None
         p.h3_continuation_sample_call = None
         p.h3_continuation_deferred_last = None
         p.h3_continuation_deferred_first = None
@@ -1392,6 +1552,12 @@ def _write_video(p, processed, request, generation):
                                                     saved_window_index, direction=side_dir, end_video=stitched_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
+    vh = getattr(p, "h3_video_hires", None)
+    if vh is not None and vh.active:
+        sidecar["video_hires"] = vh.label()
+    attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
+    if attn_mode != veda_bridge.ATTN_DEFAULT:
+        sidecar["attention_mode"] = attn_mode
     sidecar_path = Path(output).with_suffix(".json")
     sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
     processed.video_path = final_video_path

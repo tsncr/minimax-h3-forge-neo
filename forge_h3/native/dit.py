@@ -20,6 +20,24 @@ from .layout import time_shift_sigma
 # modality tags of the adaLN rows: each timestep has three rows (video, text, audio)
 SEGMENT_TAG = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "cond_audio": 2, "ref_audio": 2}
 
+# Token slice size for large linear projections and SwiGLU MLP activations to bound transient VRAM peaks.
+MLP_CHUNK = 4096
+PROJ_CHUNK = 4096
+
+
+def chunked_linear(layer, x, chunk: int = PROJ_CHUNK):
+    """Apply a linear layer in token slices when x exceeds `chunk` rows (bit-identical, lower peak VRAM)."""
+    if x.dim() != 2 or x.shape[0] <= chunk:
+        return layer(x)
+    out = None
+    for start in range(0, x.shape[0], chunk):
+        end = min(start + chunk, x.shape[0])
+        part = layer(x[start:end])
+        if out is None:
+            out = part.new_empty(x.shape[0], part.shape[-1])
+        out[start:end] = part
+    return out
+
 
 class TimeEmbedder(nn.Module):
     def __init__(self, freq_dim, hidden, out, dtype=None, device=None):
@@ -61,20 +79,48 @@ class Attention(nn.Module):
             # VSA gate of the FastH3 weights, unused by the dense forward
             self.to_gate_compress = nn.Linear(hidden, inner, bias=False, dtype=dtype, device=device)
 
-    def forward(self, x, rope_freqs=None, transformer_options=None):
-        sparse_attention = (transformer_options or {}).get("minimax_h3_sparse")
-        if sparse_attention is not None:
-            # H3's own sparse path (native/sparse.py) replaces Forge's Sparse Attention Integrated override
-            if sparse_attention.eligible(self, x, rope_freqs, transformer_options):
-                return sparse_attention.attention(self, x, rope_freqs, transformer_options)
-            transformer_options = sparse.dense_options(transformer_options)
+    def _project_qkv(self, x):
         s = x.shape[0]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
-        v = v.view(s, self.heads, self.head_dim)
+        inner = self.heads * self.head_dim
+        if s <= PROJ_CHUNK:
+            q, k, v = self.qkv_proj(x).split(inner, dim=-1)
+            return (
+                q.view(s, self.heads, self.head_dim),
+                k.view(s, self.heads, self.head_dim),
+                v.view(s, self.heads, self.head_dim),
+            )
+        q = k = v = None
+        for start in range(0, s, PROJ_CHUNK):
+            end = min(start + PROJ_CHUNK, s)
+            pq, pk, pv = self.qkv_proj(x[start:end]).split(inner, dim=-1)
+            if q is None:
+                q = pq.new_empty(s, self.heads, self.head_dim)
+                k = pk.new_empty(s, self.heads, self.head_dim)
+                v = pv.new_empty(s, self.heads, self.head_dim)
+            q[start:end] = pq.view(end - start, self.heads, self.head_dim)
+            k[start:end] = pk.view(end - start, self.heads, self.head_dim)
+            v[start:end] = pv.view(end - start, self.heads, self.head_dim)
+        return q, k, v
+
+    def forward(self, x, rope_freqs=None, transformer_options=None):
+        options = transformer_options or {}
+        veda = options.get("minimax_h3_veda")
+        use_veda = veda is not None and veda.eligible(self, x, rope_freqs, options)
+        if not use_veda:
+            sparse_attention = options.get("minimax_h3_sparse")
+            if sparse_attention is not None:
+                # H3's own sparse path (native/sparse.py) replaces Forge's Sparse Attention Integrated override
+                if sparse_attention.eligible(self, x, rope_freqs, options):
+                    return sparse_attention.attention(self, x, rope_freqs, options)
+                transformer_options = sparse.dense_options(options)
+            elif veda is not None:
+                transformer_options = sparse.dense_options(options)
+        s = x.shape[0]
+        q, k, v = self._project_qkv(x)
         if rope_freqs is not None:
-            # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
-            q = q.view(1, s, self.heads, self.head_dim)
-            k = k.view(1, s, self.heads, self.head_dim)
+            # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffers
+            q = q.unsqueeze(0)
+            k = k.unsqueeze(0)
             qw = kernels.cast_to(self.q_norm.weight, dtype=q.dtype, device=x.device)
             kw = kernels.cast_to(self.k_norm.weight, dtype=k.dtype, device=x.device)
             rot = rope_freqs.shape[-3] * 2
@@ -82,12 +128,16 @@ class Attention(nn.Module):
             q = q[0]
             k = k[0]
         else:
-            q = self.q_norm(q.view(s, self.heads, self.head_dim))
-            k = self.k_norm(k.view(s, self.heads, self.head_dim))
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        if use_veda:
+            out = veda.attention(q, k, v, options)
+            return chunked_linear(self.out_proj, out.reshape(s, self.heads * self.head_dim))
 
         out = kernels.attention(q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
                                 v.transpose(0, 1).unsqueeze(0), self.heads, transformer_options)
-        return self.out_proj(out.squeeze(0))
+        return chunked_linear(self.out_proj, out.squeeze(0))
 
 
 class MLP(nn.Module):
@@ -97,8 +147,18 @@ class MLP(nn.Module):
         self.fc2 = nn.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
     def forward(self, x):
-        gate, up = self.fc1(x).chunk(2, dim=-1)
-        return self.fc2(nn.functional.silu(gate).mul_(up))
+        if x.dim() != 2 or x.shape[0] <= MLP_CHUNK:
+            gate, up = self.fc1(x).chunk(2, dim=-1)
+            return self.fc2(nn.functional.silu(gate).mul_(up))
+        out = None
+        for start in range(0, x.shape[0], MLP_CHUNK):
+            end = min(start + MLP_CHUNK, x.shape[0])
+            gate, up = self.fc1(x[start:end]).chunk(2, dim=-1)
+            part = self.fc2(nn.functional.silu(gate).mul_(up))
+            if out is None:
+                out = part.new_empty(x.shape[0], part.shape[-1])
+            out[start:end] = part
+        return out
 
 
 class AdalnProj(nn.Module):
@@ -245,18 +305,31 @@ class FinalLayer(nn.Module):
         # plans, for the pDMD LoRA's schedule) rather than taking the heads between the grid points nearest its ends
         shift, scale = self.adaln_proj(t_emb)
 
-        def mod(seg):
-            a, b, row = seg
-            out = half.rms_norm(self.norm, x[a:b]) * (1.0 + _mod_row(scale, row, scale.dtype)) + _mod_row(shift, row, shift.dtype)
+        def mod_slice(lo, hi, row_val):
+            out = half.rms_norm(self.norm, x[lo:hi]) * (1.0 + _mod_row(scale, row_val, scale.dtype)) + _mod_row(shift, row_val, shift.dtype)
             return out.to(torch.float32)
+
+        def project_seg(seg, fn):
+            a, b, row = seg
+            if b - a <= PROJ_CHUNK:
+                return fn(mod_slice(a, b, row))
+            result = None
+            for offset in range(0, b - a, PROJ_CHUNK):
+                end = min(offset + PROJ_CHUNK, b - a)
+                row_slice = row[offset:end] if torch.is_tensor(row) else row
+                part = fn(mod_slice(a + offset, a + end, row_slice))
+                if result is None:
+                    result = part.new_empty(b - a, part.shape[-1])
+                result[offset:end] = part
+            return result
 
         # a PDD LoRA bank stacks n heads in the rows of the output projection: in the weight once Forge merged the
         # LoRA into it, otherwise in the reshape of the patch it applies at every call
         n = head_count(self.video_out, self.video_dim)
         if n == 1:
             if self.audio_out is None:
-                return self.video_out(mod(video_seg))
-            return self.video_out(mod(video_seg)), self.audio_out(mod(audio_seg))
+                return project_seg(video_seg, self.video_out)
+            return project_seg(video_seg, self.video_out), project_seg(audio_seg, self.audio_out)
 
         # PDD head bank: row block 0 is a full head, later blocks are offsets from it;
         # a step consumes the dt-weighted mean of the heads it spans
@@ -269,18 +342,17 @@ class FinalLayer(nn.Module):
             plan = overlap_plan(grid, sigma_start, sigma_next) if overlap else None
             if plan is not None:
                 start, stop, w = plan
-                h = mod(video_seg)
-                return _blend_heads(self.video_out, h, n, start, stop, w.to(h))
+                return project_seg(video_seg, lambda h: _blend_heads(self.video_out, h, n, start, stop, w.to(h)))
             # the checkpoint's own grid (ComfyUI MiniMaxH3ImageModel): the nearest grid points of the step's two sigmas
             start, stop = (min(range(n + 1), key=lambda k: abs(grid[k] - s)) for s in (sigma_start, sigma_next))
             start = min(start, n - 1)
             stop = max(stop, start + 1)
-            return _grid_head(self.video_out, mod(video_seg), grid, start, stop)
+            return project_seg(video_seg, lambda h: _grid_head(self.video_out, h, grid, start, stop))
         start, stop = (round(float(1.0 - time_shift_sigma(s, shifts[0], 1.0)) * n) for s in (sigma_start, sigma_next))
         start = min(start, n - 1)
         stop = max(stop, start + 1)
-        return (_pdd_head(self.video_out, mod(video_seg), n, start, stop, shifts[0]),
-                _pdd_head(self.audio_out, mod(audio_seg), n, start, stop, shifts[1]))
+        return (project_seg(video_seg, lambda h: _pdd_head(self.video_out, h, n, start, stop, shifts[0])),
+                project_seg(audio_seg, lambda h: _pdd_head(self.audio_out, h, n, start, stop, shifts[1])))
 
 
 def overlap_plan(grid, high, low):

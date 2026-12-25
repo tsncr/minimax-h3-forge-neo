@@ -22,6 +22,7 @@ from .contracts import (
 from .integration import checkpoint_info
 from .keyframes import IMAGE_STITCH
 from .models import ROLE_LABELS, inspect_model
+from .ui_accel import AccelFields
 from .ui_continuation import ContinuationFields
 from .ui_media import MediaFields
 from .ui_state import frame_view, mode_text, preset_frame_view
@@ -120,7 +121,7 @@ def _preset_allows_h3_video(preset_value) -> bool:
     return arch in ("", "all", H3_PRESET)
 
 
-class Panel(MediaFields, ContinuationFields):
+class Panel(MediaFields, ContinuationFields, AccelFields):
     def __init__(self, is_img2img):
         self.tab = "img2img" if is_img2img else "txt2img"
         self.is_img2img = is_img2img
@@ -204,6 +205,7 @@ class Panel(MediaFields, ContinuationFields):
             # any H3 checkpoint (ui_media.py)
             self.guide_fields()
             self.control_fields()
+            self.accel_accordion_fields(start_hidden)
             self.continuation_accordion_fields(start_hidden)
             # after the generation, frame by frame with Forge's upscalers; the original video is kept
             with gr.Accordion("Upscale", open=False, elem_id=f"{self.tab}_h3_upscale"):
@@ -225,11 +227,12 @@ class Panel(MediaFields, ContinuationFields):
     def inputs(self):
         # the order integration.panel_media unpacks, then the Blank reference (integration.PANEL_BLANK), the last
         # frame (integration.PANEL_FRAMES), Better sound (integration.PANEL_BETTER_SOUND), Continuation
-        # (integration.PANEL_CONTINUATION), and Start/End anchor selectors (integration.PANEL_ANCHORS)
+        # (integration.PANEL_CONTINUATION), Start/End anchor selectors (integration.PANEL_ANCHORS), and Speed/2-Stage
+        # (integration.PANEL_ACCEL)
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
-                *self.continuation_inputs]
+                *self.continuation_inputs, *self.accel_inputs]
 
     @property
     def frame_infotext_fields(self):
@@ -245,6 +248,8 @@ class Panel(MediaFields, ContinuationFields):
             (self.audio, infotext.pasted_audio),
             (self.upscaler, lambda d: infotext.pasted_upscaler(d, upscaler_names())),
             (self.upscale_by, lambda d: infotext.pasted_upscale_by(d, MAX_UPSCALE)),
+            (self.hires_scale, infotext.pasted_hires_scale),
+            (self.attention_mode, infotext.pasted_attention_mode),
         ]
 
     @property
@@ -318,6 +323,7 @@ class Panel(MediaFields, ContinuationFields):
                     self.saved, self.reference_media] + native + preset_input
                    + [component for pair in hidden for component in pair] + [self.output, self.blank_accordion,
                                                                                self.better_sound,
+                                                                               self.accel_accordion,
                                                                                self.continuation_accordion,
                                                                                self.prompt_bar])
 
@@ -428,11 +434,12 @@ class Panel(MediaFields, ContinuationFields):
                                   hidden_names, active, leaving, DETAIL_ACCORDIONS if still_only else ()) + [
                                   output_update, gr.update(visible=active and current == H3_IMAGE),
                                   gr.update(visible=video_active), gr.update(visible=video_active),
-                                  gr.update(visible=bar_visible)]
+                                  gr.update(visible=video_active), gr.update(visible=bar_visible)]
 
         bar_kw, update_preset_bar, update_cont_overlap, update_cont_prompts_visibility = self.bind_continuation(
             native[0], COMPONENTS, _preset_allows_h3_video
         )
+        accel_kw = self.bind_accel(native[0], COMPONENTS)
         self._update_preset_bar = update_preset_bar
         self._preset_bound = False
 
@@ -443,7 +450,7 @@ class Panel(MediaFields, ContinuationFields):
         described = dict(fn=self.describe, inputs=facts, outputs=[self.mode, self.frames], js=COUNT_PICTURES, queue=False,
                          show_progress=False)
         for event in (checkpoint.change, self.output.change, modules.change):
-            event(update, inputs=inputs, outputs=outputs, queue=False, show_progress=False).then(**described).then(**bar_kw)
+            event(update, inputs=inputs, outputs=outputs, queue=False, show_progress=False).then(**described).then(**bar_kw).then(**accel_kw)
         if preset is not None:
             preset.change(update_preset_bar, inputs=[preset, self.saved, self.output],
                           outputs=[self.prompt_bar], queue=False, show_progress=False)
@@ -470,7 +477,8 @@ class Panel(MediaFields, ContinuationFields):
                outputs=[self.cont_crossfade], queue=False, show_progress=False)
          .then(update_cont_prompts_visibility, inputs=[self.cont_windows],
                outputs=[self.cont_prompts], queue=False, show_progress=False)
-         .then(**bar_kw))
+         .then(**bar_kw)
+         .then(**accel_kw))
         self.bound = True
         logger.info("H3 native controls connected for %s.", self.tab)
 

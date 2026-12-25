@@ -43,6 +43,7 @@ class ContinuationFields:
                     elem_classes=["h3-bar-check"],
                 )
                 start_hidden(self.cont_stitch)
+            self.accel_prompt_bar_row(start_hidden)
             with gr.Row(visible=False, elem_id=f"{self.tab}_h3_bar_slots",
                         elem_classes=["h3-slots-row"]) as self.bar_slots:
                 start_hidden(self.bar_slots)

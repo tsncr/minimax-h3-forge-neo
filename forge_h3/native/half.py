@@ -76,13 +76,18 @@ def attention(layer, h: torch.Tensor, rope_freqs, transformer_options, guard: Gu
     return out.float().mul_(scale)
 
 
-def mlp(layer, h: torch.Tensor, guard: Guard) -> torch.Tensor:
-    """The MLP module on the float32 stream h, in float16; float32 out."""
-    if guard.wide:
-        return torch.cat([_mlp_wide(layer, h[i:i + WIDE_ROWS]) for i in range(0, h.shape[0], WIDE_ROWS)])
+def _mlp_normal(layer, h: torch.Tensor) -> torch.Tensor:
     gate, up = layer.fc1(h.to(torch.float16)).chunk(2, dim=-1)
     act = F.silu(gate).mul_(up.mul_(1.0 / UP_SCALE)).mul_(1.0 / ACT_SCALE)
     return layer.fc2(act).float().mul_(UP_SCALE * ACT_SCALE)
+
+
+def mlp(layer, h: torch.Tensor, guard: Guard) -> torch.Tensor:
+    """The MLP module on the float32 stream h, in float16; float32 out."""
+    fn = _mlp_wide if guard.wide else _mlp_normal
+    if h.dim() != 2 or h.shape[0] <= WIDE_ROWS:
+        return fn(layer, h)
+    return torch.cat([fn(layer, h[i:i + WIDE_ROWS]) for i in range(0, h.shape[0], WIDE_ROWS)])
 
 
 def _mlp_wide(layer, h: torch.Tensor) -> torch.Tensor:
