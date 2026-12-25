@@ -8,6 +8,7 @@ frame 0) and backward continuation (head sliced from start, pinned at target_fra
 All helpers here are plain Python / NumPy / PyTorch (no Forge imports), so CPU tests cover them directly.
 """
 
+import html
 import os
 import re
 import secrets
@@ -40,17 +41,19 @@ MAX_WINDOWS = 12
 OVERLAP_CHOICES = (5, 22, 39, 56)
 DIRECTION_FORWARD = "Forward"
 DIRECTION_BACKWARD = "Backward"
-DIRECTION_CHOICES = (DIRECTION_FORWARD, DIRECTION_BACKWARD)
+DIRECTION_BRIDGE = "Bridge"
+DIRECTION_CHOICES = (DIRECTION_FORWARD, DIRECTION_BACKWARD, DIRECTION_BRIDGE)
 PROMPT_SEPARATOR = re.compile(r"^\s*---+\s*$", re.MULTILINE)
 VIDEO_CHANNELS = 24
 AUDIO_CHANNELS = 32
 AUDIO_STEREO = 2
 INFOTEXT = "H3 Continuation"
 LATENT_INFOTEXT = "H3 Continuation latent"
+LATENT_END_INFOTEXT = "H3 Continuation end latent"
 
 
 def parse_direction(value) -> str:
-    """Normalize a continuation direction label to 'Forward' or 'Backward'."""
+    """Normalize a continuation direction label to 'Forward', 'Backward', or 'Bridge'."""
     if value is None or value == "":
         return DIRECTION_FORWARD
     raw = str(value).strip().lower()
@@ -58,7 +61,9 @@ def parse_direction(value) -> str:
         return DIRECTION_FORWARD
     if raw == "backward":
         return DIRECTION_BACKWARD
-    raise H3Error(f"H3 Continuation direction must be Forward or Backward; got {value!r}.")
+    if raw == "bridge":
+        return DIRECTION_BRIDGE
+    raise H3Error(f"H3 Continuation direction must be Forward, Backward, or Bridge; got {value!r}.")
 
 
 def overlap_label(frames: int) -> str:
@@ -252,6 +257,28 @@ def pack_guide_latents(guide_latents: dict, shapes) -> dict:
     return packed
 
 
+def pack_guide_latents_list(guide_latents: dict | list[dict] | tuple[dict, ...] | None, shapes) -> list[dict]:
+    """Validate one or more clean-latent guides for Generation.keyframes (single, forward, backward, or bridge)."""
+    if guide_latents is None:
+        return []
+    items = [guide_latents] if isinstance(guide_latents, dict) else list(guide_latents)
+    if not items:
+        return []
+    packed = [pack_guide_latents(item, shapes) for item in items]
+    if len(packed) > 1:
+        indices = [g["resolved_frame_index"] for g in packed]
+        if len(indices) != len(set(indices)):
+            raise H3Error("Clean-latent continuation guides cannot anchor at the same frame index.")
+        total_lat_t = sum(int(g["latent"].shape[2]) for g in packed)
+        if total_lat_t >= shapes.video[2]:
+            combined_f = sum(pixel_frames(int(g["latent"].shape[2])) for g in packed)
+            raise H3Error(
+                f"Combined continuation overlaps ({combined_f} frames) "
+                f"must leave room inside the target clip ({pixel_frames(shapes.video[2])} frames)."
+            )
+    return packed
+
+
 def parse_window_prompts(base_prompt: str, extra_prompts: str | None, windows: int) -> list[str]:
     """Return exactly `windows` prompts: Window 1 is base_prompt; later windows come from extra_prompts
     split on lines containing only '---' (repeating the last provided prompt if fewer blocks are given)."""
@@ -297,6 +324,7 @@ def resolve_inline_prompts(settings: "ContinuationSettings", main_prompt: str | 
         stitch_previous=settings.stitch_previous,
         window_prompts="\n\n---\n\n".join(blocks[1:]),
         direction=settings.direction,
+        continue_to=settings.continue_to,
     )
     return updated, blocks[0], True
 
@@ -341,7 +369,8 @@ class ContinuationState:
     total_frames: int = 0
 
 
-def resolve_previous_video(state: ContinuationState, allowed_roots=()) -> tuple[Path | None, str]:
+def resolve_previous_video(state: ContinuationState, allowed_roots=(),
+                           label: str = "previous video") -> tuple[Path | None, str]:
     """Validate previous_video metadata from a checkpoint before passing it to FFmpeg.
 
     Restricts the target to an existing `.mp4` file inside the checkpoint's parent directory or one of
@@ -350,17 +379,18 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=()) -> tuple[
     raw = (state.previous_video or "").strip()
     if not raw:
         return None, ""
+    cap_label = label[:1].upper() + label[1:]
     if raw.replace("/", "\\").startswith("\\\\"):
-        return None, f"Skipped stitching previous video (network path blocked): {raw}"
+        return None, f"Skipped stitching {label} (network path blocked)."
     candidate = Path(raw)
     if not candidate.is_absolute():
         candidate = state.path.parent / candidate
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
-        return None, f"Previous video not found for stitching: {candidate.name}"
+        return None, f"{cap_label} not found for stitching: {candidate.name}"
     if not resolved.is_file() or resolved.suffix.lower() != ".mp4":
-        return None, f"Skipped stitching previous video (not an .mp4 file): {resolved.name}"
+        return None, f"Skipped stitching {label} (not an .mp4 file): {resolved.name}"
     roots = [state.path.parent.resolve()]
     for root in allowed_roots:
         if root:
@@ -369,7 +399,7 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=()) -> tuple[
             except OSError:
                 continue
     if not any(resolved.is_relative_to(root) for root in roots):
-        return None, f"Skipped stitching previous video outside checkpoint/output directory: {resolved.name}"
+        return None, f"Skipped stitching {label} outside checkpoint/output directory: {resolved.name}"
     return resolved, ""
 
 
@@ -610,22 +640,29 @@ class ContinuationSettings:
     stitch_previous: bool = True
     window_prompts: str = ""
     direction: str = DIRECTION_FORWARD
+    continue_to: str = ""
 
     @property
     def is_backward(self) -> bool:
         return self.direction == DIRECTION_BACKWARD
 
     @property
+    def is_bridge(self) -> bool:
+        return self.direction == DIRECTION_BRIDGE
+
+    @property
     def active(self) -> bool:
-        return bool(self.save_latent or self.continue_from or self.windows > 1)
+        return bool(self.save_latent or self.continue_from or self.continue_to or self.windows > 1)
 
     def label(self) -> str:
         parts = []
         if self.windows > 1:
             parts.append(f"{self.windows} windows")
-        if self.continue_from:
+        if self.is_bridge and self.continue_from and self.continue_to:
+            parts.append("bridged")
+        elif self.continue_from:
             parts.append("resumed backward" if self.is_backward else "resumed")
-        if self.windows > 1 or self.continue_from:
+        if self.windows > 1 or self.continue_from or self.continue_to:
             parts.append(f"overlap {self.overlap_frames}f")
             if self.crossfade_frames:
                 parts.append(f"fade {self.crossfade_frames}f")
@@ -637,7 +674,7 @@ class ContinuationSettings:
 def parse_settings(values) -> ContinuationSettings:
     """Build ContinuationSettings from the panel slice (defaults cleanly when API omits them)."""
     (save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
-     window_prompts, direction) = (list(values) + [None] * 8)[:8]
+     window_prompts, direction, continue_to) = (list(values) + [None] * 9)[:9]
     continue_from = extract_file_path(continue_from)
     win = 1 if windows in (None, "") else integer(windows, "Continuation windows")
     if not 1 <= win <= MAX_WINDOWS:
@@ -648,7 +685,8 @@ def parse_settings(values) -> ContinuationSettings:
         raise H3Error("H3 Continuation crossfade frames must be 0 or greater.")
     fade_f = min(fade_f, overlap_f)
     direction_norm = parse_direction(direction)
-    save = bool(save_latent) or win > 1 or bool(continue_from)
+    continue_to = extract_file_path(continue_to) if direction_norm == DIRECTION_BRIDGE else ""
+    save = bool(save_latent) or win > 1 or bool(continue_from) or bool(continue_to)
     return ContinuationSettings(
         save_latent=save,
         continue_from=continue_from,
@@ -658,6 +696,7 @@ def parse_settings(values) -> ContinuationSettings:
         stitch_previous=stitch_previous is not False,
         window_prompts=str(window_prompts or ""),
         direction=direction_norm,
+        continue_to=continue_to,
     )
 
 
@@ -668,6 +707,32 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
         return
     if request.output != "Video":
         raise H3Error("H3 Continuation is for Video output only: turn off Continuation or switch Output to Video.")
+    if settings.is_bridge:
+        if not settings.continue_from or not settings.continue_to:
+            raise H3Error("H3 Bridge continuation requires both a Start latent and an End latent (.h3cont.safetensors).")
+        if request.frames <= 2 * settings.overlap_frames:
+            raise H3Error(
+                f"H3 Frames ({request.frames}) must be greater than twice the Continuation overlap "
+                f"({2 * settings.overlap_frames}) in Bridge mode."
+            )
+        if settings.windows > 1 and has_soundtrack:
+            raise H3Error(
+                "H3 Continuation with multiple windows generates fresh audio per window; set Soundtrack to Generated."
+            )
+        if is_img2img and request.mode == "fl2va":
+            raise H3Error(
+                "H3 Bridge continuation cannot also use an img2img first frame. Switch to txt2img "
+                "(or use Ref2VA if you want reference pictures)."
+            )
+        if request.last_frame:
+            raise H3Error(
+                "H3 Bridge continuation pins the end of the clip from the End latent; clear Last frame."
+            )
+        if has_guide:
+            raise H3Error(
+                "H3 Continuation from a latent cannot be combined with the Guide accordion. Clear Guide video/audio."
+            )
+        return
     if settings.continue_from or settings.windows > 1:
         if request.frames <= settings.overlap_frames:
             raise H3Error(
@@ -693,12 +758,15 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
             )
 
 
-def plan_infotext(settings: ContinuationSettings, source: ContinuationState | None = None) -> dict:
+def plan_infotext(settings: ContinuationSettings, source: ContinuationState | None = None,
+                  end_source: ContinuationState | None = None) -> dict:
     if not settings.active:
         return {}
     params = {INFOTEXT: settings.label()}
     if source is not None:
         params[LATENT_INFOTEXT] = source.path.name
+    if end_source is not None:
+        params[LATENT_END_INFOTEXT] = end_source.path.name
     return params
 
 
@@ -715,16 +783,52 @@ def summarize_checkpoint(path: str | Path) -> str:
             f"{state.width}x{state.height}, {audio}.")
 
 
+def summarize_bridge_checkpoints(start_path: str | Path, end_path: str | Path) -> str:
+    """Short human-readable status summary for Start + End bridge checkpoints, flagging mismatches."""
+    lines = []
+    start_state = None
+    end_state = None
+    if start_path:
+        try:
+            start_state = load_checkpoint(start_path)
+            s_audio = "with audio" if start_state.audio_latent is not None else "silent"
+            lines.append(f"Start `{start_state.path.name}`: {start_state.frames} frames "
+                         f"({start_state.frames / FPS:.2f} s), {start_state.width}x{start_state.height}, {s_audio}.")
+        except H3Error as exc:
+            lines.append(f"Invalid Start latent: {html.escape(str(exc))}")
+    else:
+        lines.append("Start latent: not loaded.")
+    if end_path:
+        try:
+            end_state = load_checkpoint(end_path)
+            e_audio = "with audio" if end_state.audio_latent is not None else "silent"
+            lines.append(f"End `{end_state.path.name}`: {end_state.frames} frames "
+                         f"({end_state.frames / FPS:.2f} s), {end_state.width}x{end_state.height}, {e_audio}.")
+        except H3Error as exc:
+            lines.append(f"Invalid End latent: {html.escape(str(exc))}")
+    else:
+        lines.append("End latent: not loaded.")
+    if start_state is not None and end_state is not None:
+        if (start_state.width, start_state.height) != (end_state.width, end_state.height):
+            lines.append(f"**Warning:** size mismatch ({start_state.width}x{start_state.height} vs "
+                         f"{end_state.width}x{end_state.height}).")
+        if (start_state.audio_latent is not None) != (end_state.audio_latent is not None):
+            lines.append("**Warning:** audio mismatch (one clip has audio and the other is silent).")
+    return "  \n".join(lines)
+
+
 def metadata_sidecar_text(previous_video: str, segment_frames: int, total_frames: int, window_index: int,
-                          direction: str = DIRECTION_FORWARD) -> dict:
+                          direction: str = DIRECTION_FORWARD, end_video: str = "") -> dict:
     entry = {
         "previous_video": str(previous_video or ""),
         "segment_frames": int(segment_frames),
         "total_frames": int(total_frames),
         "window_index": int(window_index),
     }
-    if direction == DIRECTION_BACKWARD:
-        entry["direction"] = DIRECTION_BACKWARD
+    if direction in (DIRECTION_BACKWARD, DIRECTION_BRIDGE):
+        entry["direction"] = direction
+    if end_video:
+        entry["end_video"] = str(end_video)
     return {"continuation": entry}
 
 
@@ -739,10 +843,25 @@ def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
     if not settings.active:
         if settings.is_backward:
             return "load a .h3cont.safetensors file to extend backward"
+        if settings.is_bridge:
+            return "load both Start and End .h3cont.safetensors files to bridge"
         return ""
+    fade_note = f", fade {settings.crossfade_frames}f" if settings.crossfade_frames else ", hard cut"
+    if settings.is_bridge:
+        if not settings.continue_from or not settings.continue_to:
+            return "load both Start and End .h3cont.safetensors files to bridge"
+        if base_frames <= 2 * settings.overlap_frames:
+            return (f"Frames ({base_frames}) must be greater than twice the overlap "
+                    f"({2 * settings.overlap_frames}) for Bridge.")
+        if settings.windows > 1:
+            added = settings.windows * (base_frames - settings.overlap_frames) - settings.overlap_frames
+            return (f"bridge +{added} frames (+{added / FPS:.2f} s) across {settings.windows} windows, "
+                    f"{settings.overlap_frames}f overlap each side{fade_note} (latent auto-saved)")
+        added = base_frames - 2 * settings.overlap_frames
+        return (f"bridge +{added} frames (+{added / FPS:.2f} s) between {settings.overlap_frames}f "
+                f"start/end overlaps{fade_note} (latent auto-saved)")
     if (settings.windows > 1 or settings.continue_from) and base_frames <= settings.overlap_frames:
         return f"Frames ({base_frames}) must be greater than overlap ({settings.overlap_frames})."
-    fade_note = f", fade {settings.crossfade_frames}f" if settings.crossfade_frames else ", hard cut"
     if settings.continue_from and settings.is_backward:
         if settings.windows > 1:
             added = settings.windows * (base_frames - settings.overlap_frames)

@@ -218,8 +218,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.reference_audios: list[torch.Tensor] = []
         # a guide anchored at a frame (references.Guide), in either mode; set by the script for every generation
         self.guide = None
-        # a raw clean-latent guide dict for overlapping continuation (extend.py), bypassing VAE re-encoding
-        self.guide_latents: dict | None = None
+        # raw clean-latent guide dict(s) for overlapping continuation (extend.py), bypassing VAE re-encoding
+        self.guide_latents: dict | list[dict] | None = None
         # when True, decode_first_stage keeps the raw unpacked video/audio latents on generation for continuation
         self.capture_latents = False
         # the panel's Controls (control.ControlInput) for this generation, and the last Fun ControlNet loaded,
@@ -266,8 +266,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         """Called by the script for every generation: a references.Guide, or None."""
         self.guide = guide
 
-    def set_guide_latents(self, guide_latents: dict | None) -> None:
-        """Called by the script for clean-latent continuation: a raw latent dict anchored at frame 0, or None."""
+    def set_guide_latents(self, guide_latents: dict | list[dict] | None) -> None:
+        """Called by the script for clean-latent continuation: raw latent dict(s) (forward, backward, or bridge), or None."""
         self.guide_latents = guide_latents
 
     def set_capture_latents(self, enabled: bool) -> None:
@@ -406,8 +406,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         if self.guide is not None:
             keyframes.append(self._encode_guide(self.guide, shapes))
         if self.guide_latents is not None:
-            from ..extend import pack_guide_latents
-            keyframes.append(pack_guide_latents(self.guide_latents, shapes))
+            from ..extend import pack_guide_latents_list
+            keyframes.extend(pack_guide_latents_list(self.guide_latents, shapes))
         # each reference on its own grid (ComfyUI MiniMaxH3ReferenceToVideo's ref_blocks)
         refs = [{"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": latent}
                 for image, latent in zip(self.references, self._encode_images(self.references))]

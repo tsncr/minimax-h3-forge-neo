@@ -216,7 +216,7 @@ class Panel(MediaFields):
                                                      info="Auto-on while chaining or resuming.",
                                                      elem_id=f"{self.tab}_h3_cont_save")
                         self.cont_stitch = gr.Checkbox(value=True, label="Stitch with previous MP4",
-                                                       info="Combines videos when resuming (appends forward or prepends backward).",
+                                                       info="Combines videos when resuming or bridging (Forward, Backward, or Start + Bridge + End).",
                                                        visible=False,
                                                        elem_id=f"{self.tab}_h3_cont_stitch")
                         start_hidden(self.cont_stitch)
@@ -224,12 +224,17 @@ class Panel(MediaFields):
                         choices=list(extend.DIRECTION_CHOICES),
                         value=extend.DIRECTION_FORWARD,
                         label="Direction",
-                        info="Backward pins the saved clip's start to the end of this clip to generate earlier frames.",
+                        info="Backward pins the saved clip's start to the end. Bridge pins Start and End latents and fills the middle.",
                         elem_id=f"{self.tab}_h3_cont_direction",
                     )
                     self.cont_from = gr.File(file_types=[".safetensors"],
                                              label="Continue from latent (.h3cont.safetensors)",
                                              elem_id=f"{self.tab}_h3_cont_from")
+                    self.cont_to = gr.File(file_types=[".safetensors"],
+                                           label="Bridge to end latent (.h3cont.safetensors)",
+                                           visible=False,
+                                           elem_id=f"{self.tab}_h3_cont_to")
+                    start_hidden(self.cont_to)
                     self.cont_status = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_status")
             # after the generation, frame by frame with Forge's upscalers; the original video is kept
             with gr.Accordion("Upscale", open=False, elem_id=f"{self.tab}_h3_upscale"):
@@ -256,7 +261,7 @@ class Panel(MediaFields):
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
                 self.cont_save, self.cont_from, self.cont_windows, self.cont_overlap, self.cont_crossfade,
-                self.cont_stitch, self.cont_prompts, self.cont_direction]
+                self.cont_stitch, self.cont_prompts, self.cont_direction, self.cont_to]
 
     @property
     def frame_infotext_fields(self):
@@ -443,10 +448,20 @@ class Panel(MediaFields):
                                   output_update, gr.update(visible=active and current == H3_IMAGE),
                                   gr.update(visible=video_active), gr.update(visible=video_active)]
 
-        def update_cont_status(file_obj):
-            path = extend.extract_file_path(file_obj)
-            has_file = bool(path)
-            return extend.summarize_checkpoint(path), gr.update(visible=has_file)
+        def update_cont_status(start_obj, end_obj, direction):
+            start_path = extend.extract_file_path(start_obj)
+            end_path = extend.extract_file_path(end_obj)
+            try:
+                is_bridge = extend.parse_direction(direction) == extend.DIRECTION_BRIDGE
+            except H3Error as exc:
+                return html.escape(str(exc)), gr.update(visible=False), gr.update(visible=False)
+            has_file = bool(start_path or (is_bridge and end_path))
+            status = (
+                extend.summarize_bridge_checkpoints(start_path, end_path)
+                if is_bridge
+                else extend.summarize_checkpoint(start_path)
+            )
+            return status, gr.update(visible=has_file), gr.update(visible=is_bridge)
 
         def update_cont_overlap(overlap, crossfade):
             try:
@@ -466,14 +481,14 @@ class Panel(MediaFields):
                 show = False
             return gr.update(visible=show)
 
-        def update_cont_plan(frames, save_latent, file_obj, windows, overlap, crossfade, direction):
+        def update_cont_plan(frames, save_latent, file_obj, windows, overlap, crossfade, direction, end_obj):
             try:
                 frame_count = int(frames)
             except (TypeError, ValueError):
                 return ""
             try:
                 settings = extend.parse_settings([save_latent, file_obj, windows, overlap, crossfade, True, "",
-                                                  direction])
+                                                  direction, end_obj])
                 text = extend.format_plan(frame_count, settings)
                 return f"**Plan:** {text}" if text else ""
             except H3Error as exc:
@@ -500,14 +515,17 @@ class Panel(MediaFields):
         for component in (native[0], self.last_frame, self.ref_media, self.guide_video, self.guide_audio,
                           self.control_video, self.control_mask):
             component.change(**described)
-        self.cont_from.change(update_cont_status, inputs=[self.cont_from],
-                              outputs=[self.cont_status, self.cont_stitch], queue=False, show_progress=False)
+        cont_status_inputs = [self.cont_from, self.cont_to, self.cont_direction]
+        cont_status_outputs = [self.cont_status, self.cont_stitch, self.cont_to]
+        for component in cont_status_inputs:
+            component.change(update_cont_status, inputs=cont_status_inputs,
+                             outputs=cont_status_outputs, queue=False, show_progress=False)
         self.cont_overlap.change(update_cont_overlap, inputs=[self.cont_overlap, self.cont_crossfade],
                                  outputs=[self.cont_crossfade], queue=False, show_progress=False)
         self.cont_windows.change(update_cont_prompts_visibility, inputs=[self.cont_windows],
                                  outputs=[self.cont_prompts], queue=False, show_progress=False)
         cont_plan_inputs = [native[0], self.cont_save, self.cont_from, self.cont_windows,
-                            self.cont_overlap, self.cont_crossfade, self.cont_direction]
+                            self.cont_overlap, self.cont_crossfade, self.cont_direction, self.cont_to]
         for component in cont_plan_inputs:
             component.change(update_cont_plan, inputs=cont_plan_inputs, outputs=[self.cont_plan],
                              queue=False, show_progress=False)
@@ -516,7 +534,7 @@ class Panel(MediaFields):
                          inputs=[native[0], self.output], outputs=[duration], queue=False, show_progress=False)
         (gr.context.Context.root_block.load(update, inputs=inputs, outputs=outputs, queue=False, show_progress=False)
          .then(**described)
-         .then(update_cont_status, inputs=[self.cont_from], outputs=[self.cont_status, self.cont_stitch],
+         .then(update_cont_status, inputs=cont_status_inputs, outputs=cont_status_outputs,
                queue=False, show_progress=False)
          .then(update_cont_overlap, inputs=[self.cont_overlap, self.cont_crossfade],
                outputs=[self.cont_crossfade], queue=False, show_progress=False)

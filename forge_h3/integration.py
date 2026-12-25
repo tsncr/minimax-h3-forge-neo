@@ -39,7 +39,7 @@ PANEL_FRAMES = slice(28, 30)
 # then the Better sound box (native/better_sound.py)
 PANEL_BETTER_SOUND = 30
 # then the Continuation (experimental) controls (extend.py)
-PANEL_CONTINUATION = slice(31, 39)
+PANEL_CONTINUATION = slice(31, 40)
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -392,7 +392,9 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     p.h3_guide = None
     p.h3_continuation = None
     p.h3_continuation_source = None
+    p.h3_continuation_end_source = None
     p.h3_continuation_tail = None
+    p.h3_continuation_end_head = None
     p.h3_continuation_sample_call = None
     p.h3_detail = p.h3_detail_files = p.h3_draft = None
     info = select_h3(p)
@@ -506,7 +508,48 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
                     for entry in p.all_prompts
                 ]
         p.h3_continuation = continuation
-        if continuation.continue_from:
+        if continuation.is_bridge:
+            start_source = extend.load_checkpoint(continuation.continue_from)
+            end_source = extend.load_checkpoint(continuation.continue_to)
+            if (start_source.width, start_source.height) != (request.width, request.height):
+                raise H3Error(
+                    f"Start continuation latent size is {start_source.width}x{start_source.height}, but this generation is "
+                    f"{request.width}x{request.height}. Match Width and Height to bridge cleanly."
+                )
+            if (end_source.width, end_source.height) != (request.width, request.height):
+                raise H3Error(
+                    f"End continuation latent size is {end_source.width}x{end_source.height}, but this generation is "
+                    f"{request.width}x{request.height}. Match Width and Height to bridge cleanly."
+                )
+            if continuation.stitch_previous:
+                start_audio = start_source.audio_latent is not None
+                end_audio = end_source.audio_latent is not None
+                if start_audio != end_audio:
+                    raise H3Error(
+                        "Cannot stitch Bridge clips with mismatched audio (one latent has audio and the other is silent). "
+                        "Uncheck 'Stitch with previous MP4' to export the standalone bridge clip."
+                    )
+                if start_audio != bool(request.include_audio):
+                    expected = "on" if start_audio else "off"
+                    raise H3Error(
+                        f"Cannot stitch Bridge clips: checkpoints are {'with audio' if start_audio else 'silent'}, "
+                        f"so turn 'Include generated audio' {expected} (or uncheck 'Stitch with previous MP4')."
+                    )
+            start_tail = extend.slice_tail(
+                start_source.video_latent, start_source.audio_latent, continuation.overlap_frames
+            )
+            end_head = extend.slice_head(
+                end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, request.frames
+            )
+            p.h3_continuation_source = start_source
+            p.h3_continuation_end_source = end_source
+            if continuation.windows == 1:
+                p.h3_continuation_tail = [start_tail, end_head]
+                p.h3_continuation_end_head = None
+            else:
+                p.h3_continuation_tail = [start_tail]
+                p.h3_continuation_end_head = end_head
+        elif continuation.continue_from:
             source = extend.load_checkpoint(continuation.continue_from)
             if (source.width, source.height) != (request.width, request.height):
                 raise H3Error(
@@ -658,7 +701,8 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     if continuation is not None and (cont_tail is not None or continuation.windows > 1):
         p.clear_prompt_cache()
     if continuation is not None:
-        p.extra_generation_params.update(extend.plan_infotext(continuation, cont_source))
+        end_source = getattr(p, "h3_continuation_end_source", None)
+        p.extra_generation_params.update(extend.plan_infotext(continuation, cont_source, end_source))
     controls = getattr(p, "h3_controls", [])
     engine.set_control(controls)
     if controls:
@@ -1233,6 +1277,7 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
     cur_uc = orig_uc
     cont_source = getattr(p, "h3_continuation_source", None)
     is_backward = bool(continuation.is_backward and cont_source is not None)
+    deferred_end_head = getattr(p, "h3_continuation_end_head", None)
     base_window_index = cont_source.window_index if cont_source is not None else 0
     orig_guide = getattr(engine, "guide", None)
 
@@ -1261,7 +1306,11 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
                 engine.first_frame = deferred_first if is_last else None
                 engine.last_frame = None
             else:
-                guide_latents = extend.slice_tail(last_video_latent, last_audio_latent, continuation.overlap_frames)
+                tail_guide = extend.slice_tail(last_video_latent, last_audio_latent, continuation.overlap_frames)
+                if continuation.is_bridge and is_last and deferred_end_head is not None:
+                    guide_latents = [tail_guide, deferred_end_head]
+                else:
+                    guide_latents = tail_guide
                 engine.first_frame = None
                 engine.last_frame = deferred_last if is_last else None
             # Clear any Window 1 Guide so it does not re-pin over subsequent continuation overlaps.
@@ -1323,7 +1372,7 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
                 else:
                     call_kwargs[kw] = val
 
-            direction_tag = " backward" if is_backward else ""
+            direction_tag = " bridge" if continuation.is_bridge else (" backward" if is_backward else "")
             print(f"[MiniMax H3] Continuation{direction_tag} window {idx + 1}/{continuation.windows}: "
                   f"seed {win_seed}, overlap {continuation.overlap_frames}f")
             patches.begin_sampling()
@@ -1355,8 +1404,13 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
             last_audio_latent = gen.audio_latent
             completed += 1
             if last_video_latent is not None:
+                trailing_ov = (
+                    continuation.overlap_frames
+                    if (continuation.is_bridge and is_last and deferred_end_head is not None)
+                    else 0
+                )
                 running_total = prev_total_frames + max(
-                    0, len(acc_frames) - (continuation.overlap_frames if cont_source else 0)
+                    0, len(acc_frames) - (continuation.overlap_frames if cont_source else 0) - trailing_ov
                 )
                 extend.save_checkpoint(
                     checkpoint_path, last_video_latent, last_audio_latent,
@@ -1370,6 +1424,7 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
         p.rng = orig_rng
         p.h3_continuation_deferred_last = None
         p.h3_continuation_deferred_first = None
+        p.h3_continuation_end_head = None
         if orig_guide is not None:
             if hasattr(engine, "set_guide"):
                 engine.set_guide(orig_guide)
@@ -1444,12 +1499,16 @@ def postprocess(p, processed):
         p.h3_continuation_sample_call = None
         p.h3_continuation_deferred_last = None
         p.h3_continuation_deferred_first = None
+        p.h3_continuation_end_source = None
+        p.h3_continuation_end_head = None
         engine.release_generation()
 
 
 def _export_and_stitch_continuation(output, frames, audio, continuation, prev_video_path,
-                                    prev_total_frames, infotext, cancelled, processed):
-    """Trim overlap, export the new segment, and optionally stitch with the validated previous MP4."""
+                                    prev_total_frames, infotext, cancelled, processed,
+                                    end_video_path: str = "", end_total_frames: int = 0,
+                                    bridge_completed: bool = True):
+    """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
     import secrets
 
     from modules import shared
@@ -1458,7 +1517,116 @@ def _export_and_stitch_continuation(output, frames, audio, continuation, prev_vi
     blend = max(0, min(continuation.crossfade_frames, overlap))
     overlap_samples = extend.overlap_audio_samples(overlap)
     blend_samples = round(blend / FPS * SAMPLE_RATE)
+    is_bridge = bool(continuation.is_bridge and bridge_completed)
     is_backward = continuation.is_backward
+
+    if is_bridge:
+        if len(frames) <= 2 * overlap:
+            raise H3Error(
+                f"Bridge video ({len(frames)} frames) is not longer than twice the {overlap}-frame overlap."
+            )
+        export_frames = frames[overlap:len(frames) - overlap]
+        export_audio = audio
+        if audio is not None:
+            if audio.shape[1] <= 2 * overlap_samples:
+                raise H3Error(
+                    f"Bridge audio ({audio.shape[1]} samples) is not longer than twice the {overlap}-frame overlap "
+                    f"({2 * overlap_samples} samples)."
+                )
+            export_audio = audio[:, overlap_samples:audio.shape[1] - overlap_samples]
+
+        output_path = export_video(export_frames, export_audio, output,
+                                   ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                                   infotext=infotext, cancelled=cancelled)
+        final_video_path = output_path
+        total_frames = len(export_frames)
+        stitched_prev = ""
+
+        if continuation.stitch_previous and (prev_video_path or end_video_path):
+            stitched_target = Path(output_path).with_name(Path(output_path).stem + "-stitched.mp4")
+            fade = blend / FPS
+            can_xfade_start = bool(
+                prev_video_path and blend > 0 and prev_total_frames / FPS > fade and len(export_frames) / FPS > fade
+            )
+            can_xfade_end = bool(
+                end_video_path and blend > 0 and end_total_frames / FPS > fade and len(export_frames) / FPS > fade
+            )
+            b_start = blend if can_xfade_start else 0
+            b_end = blend if can_xfade_end else 0
+            bs_start = blend_samples if can_xfade_start else 0
+            bs_end = blend_samples if can_xfade_end else 0
+            if blend > 0 and ((prev_video_path and not can_xfade_start) or (end_video_path and not can_xfade_end)):
+                processed.comments += "H3 bridge stitch skipped crossfade on a short seam; used clean cut instead.\n"
+
+            blend_tmp = None
+            mid_tmp = None
+            try:
+                if b_start > 0 or b_end > 0:
+                    blend_frames = frames[overlap - b_start:len(frames) - overlap + b_end]
+                    blend_audio = None
+                    if audio is not None:
+                        start_s = overlap_samples - bs_start
+                        end_s = audio.shape[1] - overlap_samples + bs_end
+                        if start_s < 0 or end_s <= start_s:
+                            raise H3Error("Bridge audio is too short to crossfade across the overlap seams.")
+                        blend_audio = audio[:, start_s:end_s]
+                    blend_tmp = Path(output_path).with_name(
+                        f".{Path(output_path).stem}-{secrets.token_hex(4)}-bridge-blend.mp4"
+                    )
+                    export_video(blend_frames, blend_audio, blend_tmp,
+                                 ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                                 infotext=infotext, cancelled=cancelled)
+                    bridge_in = blend_tmp
+                else:
+                    bridge_in = output_path
+
+                if prev_video_path and end_video_path:
+                    mid_tmp = Path(output_path).with_name(
+                        f".{Path(output_path).stem}-{secrets.token_hex(4)}-bridge-mid.mp4"
+                    )
+                    stitch_videos(
+                        prev_video_path, bridge_in, mid_tmp,
+                        crossfade_frames=b_start, first_frames=prev_total_frames,
+                        ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                        infotext=infotext, cancelled=cancelled,
+                    )
+                    final_video_path = stitch_videos(
+                        mid_tmp, end_video_path, stitched_target,
+                        crossfade_frames=b_end, first_frames=prev_total_frames + len(export_frames) + b_end,
+                        ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                        infotext=infotext, cancelled=cancelled,
+                    )
+                    total_frames = prev_total_frames + len(export_frames) + end_total_frames
+                    stitched_prev = prev_video_path
+                elif prev_video_path:
+                    final_video_path = stitch_videos(
+                        prev_video_path, bridge_in, stitched_target,
+                        crossfade_frames=b_start, first_frames=prev_total_frames,
+                        ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                        infotext=infotext, cancelled=cancelled,
+                    )
+                    total_frames = prev_total_frames + len(export_frames)
+                    stitched_prev = prev_video_path
+                else:
+                    final_video_path = stitch_videos(
+                        bridge_in, end_video_path, stitched_target,
+                        crossfade_frames=b_end, first_frames=len(export_frames) + b_end,
+                        ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+                        infotext=infotext, cancelled=cancelled,
+                    )
+                    total_frames = len(export_frames) + end_total_frames
+                    stitched_prev = ""
+            finally:
+                for tmp_path in (blend_tmp, mid_tmp):
+                    if tmp_path is not None and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+            processed.comments += f"H3 stitched bridge continuation saved to {final_video_path}\n"
+
+        return output_path, final_video_path, export_frames, export_audio, total_frames, stitched_prev
+
     if len(frames) <= overlap:
         raise H3Error(f"Continuation video ({len(frames)} frames) is not longer than the {overlap}-frame overlap.")
     if is_backward:
@@ -1554,6 +1722,7 @@ def _write_video(p, processed, request, generation):
     target = video_target(p, generation.seed)
     continuation = getattr(p, "h3_continuation", None)
     cont_source = getattr(p, "h3_continuation_source", None)
+    end_source = getattr(p, "h3_continuation_end_source", None)
     last_video_latent = getattr(generation, "video_latent", None)
     last_audio_latent = getattr(generation, "audio_latent", None)
     last_seed = generation.seed
@@ -1572,12 +1741,34 @@ def _write_video(p, processed, request, generation):
             processed.comments += prev_note + "\n"
             print(f"[MiniMax H3] {prev_note}")
 
+    end_video_path = ""
+    end_total_frames = 0
+    if continuation is not None and end_source is not None:
+        resolved_end, end_note = extend.resolve_previous_video(
+            end_source, allowed_roots=[target.parent], label="end video"
+        )
+        if resolved_end is not None:
+            end_video_path = str(resolved_end)
+            end_total_frames = end_source.total_frames or end_source.frames
+        elif end_note:
+            processed.comments += end_note + "\n"
+            print(f"[MiniMax H3] {end_note}")
+
     if continuation is not None and continuation.windows > 1:
         (frames, audio, last_video_latent, last_audio_latent,
          completed_windows, last_seed, was_interrupted) = _run_continuation_windows(
             p, request, continuation, p.sd_model, frames, audio, last_video_latent, last_audio_latent,
             checkpoint_path, prev_video_path=prev_video_path, prev_total_frames=prev_total_frames,
         )
+
+    bridge_completed = bool(
+        continuation is not None
+        and continuation.is_bridge
+        and end_source is not None
+        and not (was_interrupted and completed_windows < continuation.windows)
+    )
+    if continuation is not None and continuation.is_bridge and not bridge_completed and was_interrupted:
+        processed.comments += "H3 bridge interrupted before final window; exported partial progress without End clip.\n"
 
     # When stopped cleanly between windows, finish exporting the already-completed windows instead of discarding them.
     export_cancelled = (lambda: False) if was_interrupted else (lambda: shared.state.interrupted)
@@ -1587,6 +1778,8 @@ def _write_video(p, processed, request, generation):
             _export_and_stitch_continuation(
                 target, frames, audio, continuation, prev_video_path,
                 prev_total_frames, infotext, export_cancelled, processed,
+                end_video_path=end_video_path, end_total_frames=end_total_frames,
+                bridge_completed=bridge_completed,
             )
         )
     else:
@@ -1598,12 +1791,31 @@ def _write_video(p, processed, request, generation):
         final_video_path = output
         total_frames = len(export_frames)
 
+    stitched_end = (
+        end_video_path
+        if (bridge_completed and continuation.stitch_previous and end_video_path)
+        else ""
+    )
     window_index = (cont_source.window_index if cont_source is not None else 0) + completed_windows
-    if continuation is not None and continuation.save_latent and last_video_latent is not None:
+    saved_window_index = (
+        window_index + (end_source.window_index or 1)
+        if (stitched_end and end_source is not None)
+        else window_index
+    )
+    if stitched_end and end_source is not None:
+        saved_latent = extend.save_checkpoint(
+            checkpoint_path, end_source.video_latent, end_source.audio_latent,
+            frames=end_source.frames, width=end_source.width, height=end_source.height,
+            seed=end_source.seed, previous_video=final_video_path,
+            window_index=saved_window_index,
+            total_frames=total_frames,
+        )
+        processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
+    elif continuation is not None and continuation.save_latent and last_video_latent is not None:
         saved_latent = extend.save_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
             frames=request.frames, width=request.width, height=request.height,
-            seed=last_seed, previous_video=final_video_path, window_index=window_index,
+            seed=last_seed, previous_video=final_video_path, window_index=saved_window_index,
             total_frames=total_frames,
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
@@ -1615,10 +1827,14 @@ def _write_video(p, processed, request, generation):
                    references=request.references, infotext=infotext)
     if continuation is not None and continuation.active:
         sidecar["last_seed"] = last_seed
-        side_dir = (extend.DIRECTION_BACKWARD
-                    if continuation.is_backward and cont_source is not None else extend.DIRECTION_FORWARD)
-        sidecar.update(extend.metadata_sidecar_text(stitched_prev, len(export_frames), total_frames, window_index,
-                                                    direction=side_dir))
+        if bridge_completed:
+            side_dir = extend.DIRECTION_BRIDGE
+        elif continuation.is_backward and cont_source is not None:
+            side_dir = extend.DIRECTION_BACKWARD
+        else:
+            side_dir = extend.DIRECTION_FORWARD
+        sidecar.update(extend.metadata_sidecar_text(stitched_prev, len(export_frames), total_frames,
+                                                    saved_window_index, direction=side_dir, end_video=stitched_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
     Path(output).with_suffix(".json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")

@@ -947,5 +947,535 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
             }])
 
 
+class BridgeModeTests(unittest.TestCase):
+    def test_direction_settings_and_stale_end_path_ignored(self):
+        self.assertEqual(extend.parse_direction("bridge"), extend.DIRECTION_BRIDGE)
+        self.assertEqual(extend.parse_direction("  BRIDGE "), extend.DIRECTION_BRIDGE)
+        with self.assertRaises(H3Error):
+            extend.parse_direction("sideways")
+
+        # 8-item legacy tuple still defaults continue_to to ""
+        legacy = extend.parse_settings([False, "/tmp/a.h3cont.safetensors", 1, "22 frames (0.92 s)", 6, True, "", "Forward"])
+        self.assertEqual(legacy.continue_to, "")
+        self.assertFalse(legacy.is_bridge)
+
+        # Switching away from Bridge ignores a stale hidden cont_to file path
+        fwd = extend.parse_settings([
+            False, "/tmp/a.h3cont.safetensors", 1, "22 frames (0.92 s)", 6, True, "",
+            "Forward", "/tmp/b.h3cont.safetensors",
+        ])
+        self.assertEqual(fwd.continue_to, "")
+        self.assertFalse(fwd.is_bridge)
+
+        bridge = extend.parse_settings([
+            False, "/tmp/a.h3cont.safetensors", 1, "5 frames (0.21 s)", 2, True, "",
+            "Bridge", "/tmp/b.h3cont.safetensors",
+        ])
+        self.assertTrue(bridge.is_bridge)
+        self.assertTrue(bridge.active)
+        self.assertTrue(bridge.save_latent)
+        self.assertEqual(bridge.continue_from, "/tmp/a.h3cont.safetensors")
+        self.assertEqual(bridge.continue_to, "/tmp/b.h3cont.safetensors")
+        self.assertIn("bridged", bridge.label())
+
+        # resolve_inline_prompts keeps continue_to intact
+        resolved, first, split = extend.resolve_inline_prompts(bridge, "Mid one\n---\nMid two")
+        self.assertTrue(split)
+        self.assertEqual(first, "Mid one")
+        self.assertEqual(resolved.windows, 2)
+        self.assertEqual(resolved.continue_to, "/tmp/b.h3cont.safetensors")
+
+    def test_validate_request_bridge_rules(self):
+        req_fl2va = GenerationRequest(width=128, height=128, frames=124, mode="fl2va")
+        req_ref = GenerationRequest(width=128, height=128, frames=124, mode="ref2va", references=1)
+        req_last = GenerationRequest(width=128, height=128, frames=124, mode="fl2va", last_frame=True)
+        req_short = GenerationRequest(width=128, height=128, frames=39, mode="fl2va")
+
+        bridge = extend.ContinuationSettings(
+            save_latent=True, continue_from="a.h3cont.safetensors", continue_to="b.h3cont.safetensors",
+            windows=1, overlap_frames=22, crossfade_frames=6, direction=extend.DIRECTION_BRIDGE,
+        )
+        extend.validate_request(bridge, req_fl2va, is_img2img=False, has_guide=False)
+        extend.validate_request(bridge, req_ref, is_img2img=True, has_guide=False)
+
+        with self.assertRaises(H3Error):
+            extend.validate_request(bridge, req_fl2va, is_img2img=True, has_guide=False)
+        with self.assertRaises(H3Error):
+            extend.validate_request(bridge, req_last, is_img2img=False, has_guide=False)
+        with self.assertRaises(H3Error):
+            extend.validate_request(bridge, req_fl2va, is_img2img=False, has_guide=True)
+        with self.assertRaises(H3Error):
+            extend.validate_request(bridge, req_short, is_img2img=False, has_guide=False)
+
+        missing_end = extend.ContinuationSettings(
+            save_latent=True, continue_from="a.h3cont.safetensors", continue_to="",
+            direction=extend.DIRECTION_BRIDGE,
+        )
+        with self.assertRaises(H3Error):
+            extend.validate_request(missing_end, req_fl2va, is_img2img=False, has_guide=False)
+
+        missing_start = extend.ContinuationSettings(
+            save_latent=True, continue_from="", continue_to="b.h3cont.safetensors",
+            direction=extend.DIRECTION_BRIDGE,
+        )
+        with self.assertRaises(H3Error):
+            extend.validate_request(missing_start, req_fl2va, is_img2img=False, has_guide=False)
+
+    def test_pack_guide_latents_list_and_packed_layout_bridge_with_refs(self):
+        shapes = _stream_shapes(124, 128, 128, audio=True)
+        vid_a = torch.randn(*shapes.video)
+        aud_a = torch.randn(*shapes.audio)
+        vid_b = torch.randn(*shapes.video)
+        aud_b = torch.randn(*shapes.audio)
+
+        start_tail = extend.slice_tail(vid_a, aud_a, 22)
+        end_head = extend.slice_head(vid_b, aud_b, 22, 124)
+        self.assertEqual(start_tail["resolved_frame_index"], 0)
+        self.assertEqual(end_head["resolved_frame_index"], 102)
+
+        self.assertEqual(extend.pack_guide_latents_list(None, shapes), [])
+        packed_single = extend.pack_guide_latents_list(start_tail, shapes)
+        self.assertEqual(len(packed_single), 1)
+
+        packed = extend.pack_guide_latents_list([start_tail, end_head], shapes)
+        self.assertEqual([g["resolved_frame_index"] for g in packed], [0, 102])
+        self.assertEqual(tuple(packed[0]["latent"].shape), (1, 24, 7, 8, 8))
+        self.assertEqual(tuple(packed[1]["latent"].shape), (1, 24, 7, 8, 8))
+
+        # Two cond video/audio segments + Ref2VA ref image + target video/audio in PackedLayout
+        refs = [{"kind": "image", "latent_h": 8, "latent_w": 8, "latent": torch.randn(1, 24, 1, 8, 8)}]
+        layout = PackedLayout(16, 37, 8, 8, 207, keyframes=packed, refs=refs)
+        kinds = [kind for _, _, kind in layout.segments]
+        self.assertEqual(kinds.count("cond"), 2)
+        self.assertEqual(kinds.count("cond_audio"), 2)
+        self.assertEqual(kinds.count("ref_img"), 1)
+        self.assertEqual(int((~layout.img_update).sum()), (7 + 7 + 1) * 4 * 4)
+        self.assertEqual(int((~layout.audio_update).sum()), (37 + 37) * 2)
+
+        # Reject duplicate anchor index
+        with self.assertRaises(H3Error):
+            extend.pack_guide_latents_list([start_tail, start_tail], shapes)
+
+        # Reject overlapping start + end spans whose sum >= target latent length
+        big_start = extend.slice_tail(vid_a, aud_a, 22)
+        big_end = extend.slice_head(vid_b, aud_b, 22, 39)
+        with self.assertRaises(H3Error):
+            extend.pack_guide_latents_list([big_start, big_end], _stream_shapes(39, 128, 128, audio=True))
+
+    def test_format_plan_infotext_sidecar_and_bridge_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = Path(tmp) / "a.h3cont.safetensors"
+            b_path = Path(tmp) / "b.h3cont.safetensors"
+            c_path = Path(tmp) / "c.h3cont.safetensors"
+            extend.save_checkpoint(a_path, torch.zeros(1, 24, 7, 8, 8), torch.zeros(1, 32, 2, 37),
+                                   frames=22, width=128, height=128)
+            extend.save_checkpoint(b_path, torch.zeros(1, 24, 7, 8, 8), None,
+                                   frames=22, width=128, height=128)
+            extend.save_checkpoint(c_path, torch.zeros(1, 24, 7, 10, 8), torch.zeros(1, 32, 2, 37),
+                                   frames=22, width=128, height=160)
+
+            summary_ok = extend.summarize_bridge_checkpoints(a_path, a_path)
+            self.assertIn("Start `a.h3cont.safetensors`", summary_ok)
+            self.assertIn("End `a.h3cont.safetensors`", summary_ok)
+            self.assertNotIn("Warning", summary_ok)
+
+            summary_missing = extend.summarize_bridge_checkpoints(a_path, "")
+            self.assertIn("End latent: not loaded.", summary_missing)
+
+            summary_aud = extend.summarize_bridge_checkpoints(a_path, b_path)
+            self.assertIn("audio mismatch", summary_aud)
+
+            summary_dim = extend.summarize_bridge_checkpoints(a_path, c_path)
+            self.assertIn("size mismatch", summary_dim)
+
+            state_a = extend.load_checkpoint(a_path)
+            state_b = extend.load_checkpoint(b_path)
+            bridge = extend.ContinuationSettings(
+                save_latent=True, continue_from=str(a_path), continue_to=str(b_path),
+                windows=1, overlap_frames=22, crossfade_frames=6, direction=extend.DIRECTION_BRIDGE,
+            )
+            info = extend.plan_infotext(bridge, state_a, state_b)
+            self.assertEqual(info[extend.LATENT_INFOTEXT], "a.h3cont.safetensors")
+            self.assertEqual(info[extend.LATENT_END_INFOTEXT], "b.h3cont.safetensors")
+
+            plan = extend.format_plan(124, bridge)
+            self.assertIn("bridge +80 frames", plan)
+            self.assertIn("start/end overlaps", plan)
+
+            bridge_2w = extend.ContinuationSettings(
+                save_latent=True, continue_from=str(a_path), continue_to=str(b_path),
+                windows=2, overlap_frames=22, crossfade_frames=6, direction=extend.DIRECTION_BRIDGE,
+            )
+            # 2 * (124 - 22) - 22 = 182
+            self.assertIn("bridge +182 frames", extend.format_plan(124, bridge_2w))
+
+            idle_bridge = extend.ContinuationSettings(direction=extend.DIRECTION_BRIDGE)
+            self.assertIn("load both Start and End", extend.format_plan(124, idle_bridge))
+            self.assertIn("twice the overlap", extend.format_plan(39, bridge))
+
+            side = extend.metadata_sidecar_text(
+                "a.mp4", 80, 328, 3, direction=extend.DIRECTION_BRIDGE, end_video="b.mp4"
+            )
+            self.assertEqual(side["continuation"]["direction"], extend.DIRECTION_BRIDGE)
+            self.assertEqual(side["continuation"]["end_video"], "b.mp4")
+
+    def test_export_and_stitch_bridge_two_pass_and_fallbacks(self):
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip_a = root / "clip_a.mp4"
+            clip_b = root / "clip_b.mp4"
+            clip_a.write_bytes(b"a")
+            clip_b.write_bytes(b"b")
+            out_target = root / "bridge.mp4"
+            settings = extend.ContinuationSettings(
+                save_latent=True, continue_from="a.h3cont.safetensors", continue_to="b.h3cont.safetensors",
+                overlap_frames=22, crossfade_frames=6, stitch_previous=True, direction=extend.DIRECTION_BRIDGE,
+            )
+            frames = np.zeros((124, 32, 32, 3), dtype=np.uint8)
+            frames[:22] = 10
+            frames[22:102] = 128
+            frames[102:] = 240
+            audio_len = round(124 / 24 * 32000)
+            audio = np.full((2, audio_len), 0.25, dtype=np.float32)
+
+            exported_calls = []
+            stitched_calls = []
+
+            def fake_export(f, a, target, **kw):
+                exported_calls.append((f.copy(), None if a is None else a.copy(), Path(target)))
+                Path(target).write_bytes(b"mp4")
+                return str(target)
+
+            def fake_stitch(first_in, second_in, target, **kw):
+                stitched_calls.append((Path(first_in), Path(second_in), Path(target), kw))
+                Path(target).write_bytes(b"stitched")
+                return str(target)
+
+            fake_shared = types.SimpleNamespace(opts=types.SimpleNamespace(h3_ffmpeg_path=""))
+            processed = SimpleNamespace(comments="")
+
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                output_path, final_path, exp_f, exp_a, total_f, stitched_prev = (
+                    integration._export_and_stitch_continuation(
+                        out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False, processed,
+                        end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
+                    )
+                )
+
+            self.assertEqual(output_path, str(out_target))
+            self.assertTrue(final_path.endswith("bridge-stitched.mp4"))
+            self.assertEqual(stitched_prev, str(clip_a))
+            # Standalone trimmed middle = 124 - 2*22 = 80 frames; total = 124 + 80 + 124 = 328
+            self.assertEqual(exp_f.shape[0], 80)
+            self.assertTrue(np.all(exp_f == 128))
+            self.assertEqual(exp_a.shape[1], audio_len - 2 * extend.overlap_audio_samples(22))
+            self.assertEqual(total_f, 328)
+            # blend_tmp = 6 + 80 + 6 = 92 frames
+            self.assertEqual(len(exported_calls), 2)
+            self.assertEqual(exported_calls[1][0].shape[0], 92)
+            self.assertTrue(np.all(exported_calls[1][0][:6] == 10))
+            self.assertTrue(np.all(exported_calls[1][0][6:86] == 128))
+            self.assertTrue(np.all(exported_calls[1][0][86:] == 240))
+            # Two-pass stitch: (clip_a + blend_tmp) -> mid_tmp; (mid_tmp + clip_b) -> stitched_target
+            self.assertEqual(len(stitched_calls), 2)
+            self.assertEqual(stitched_calls[0][0], clip_a)
+            self.assertIn("-bridge-blend.mp4", stitched_calls[0][1].name)
+            self.assertIn("-bridge-mid.mp4", stitched_calls[0][2].name)
+            self.assertEqual(stitched_calls[0][3]["crossfade_frames"], 6)
+            self.assertEqual(stitched_calls[0][3]["first_frames"], 124)
+            self.assertEqual(stitched_calls[1][0], stitched_calls[0][2])
+            self.assertEqual(stitched_calls[1][1], clip_b)
+            self.assertEqual(stitched_calls[1][3]["crossfade_frames"], 6)
+            self.assertEqual(stitched_calls[1][3]["first_frames"], 124 + 80 + 6)
+            # Temp files cleaned up
+            self.assertFalse(exported_calls[1][2].exists())
+            self.assertFalse(stitched_calls[0][2].exists())
+
+            # Only End clip present
+            exported_calls.clear()
+            stitched_calls.clear()
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                _, _, _, _, total_end_only, prev_end_only = integration._export_and_stitch_continuation(
+                    out_target, frames, audio, settings, "", 0, "", lambda: False, SimpleNamespace(comments=""),
+                    end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
+                )
+            self.assertEqual(total_end_only, 204)
+            self.assertEqual(prev_end_only, "")
+            self.assertEqual(len(stitched_calls), 1)
+            self.assertEqual(stitched_calls[0][1], clip_b)
+            self.assertEqual(stitched_calls[0][3]["first_frames"], 80 + 6)
+            self.assertEqual(exported_calls[1][0].shape[0], 86)
+
+            # Interrupted before final window (bridge_completed=False) trims only Start overlap
+            exported_calls.clear()
+            stitched_calls.clear()
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                _, _, exp_part, _, total_part, _ = integration._export_and_stitch_continuation(
+                    out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False,
+                    SimpleNamespace(comments=""),
+                    end_video_path=str(clip_b), end_total_frames=124, bridge_completed=False,
+                )
+            self.assertEqual(exp_part.shape[0], 102)
+            self.assertEqual(total_part, 226)
+            self.assertEqual(len(stitched_calls), 1)
+            self.assertEqual(stitched_calls[0][0], clip_a)
+
+    def test_multi_window_bridge_attaches_deferred_end_head_on_final_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "bridge.h3cont.safetensors"
+            shapes = _stream_shapes(22, 128, 128, audio=True)
+            seen_guides = []
+
+            class FakeEngine:
+                def __init__(self):
+                    self.first_frame = None
+                    self.last_frame = None
+                    self.guide = None
+                    self.guide_latents = None
+                    self.capture_latents = False
+                    self.generation = _Generation(shapes=shapes, seed=50, audio_scale=4.0)
+
+                def set_guide(self, g):
+                    self.guide = g
+
+                def set_guide_latents(self, gl):
+                    self.guide_latents = gl
+
+                def set_capture_latents(self, enabled):
+                    self.capture_latents = enabled
+
+                def get_learned_conditioning(self, prompts):
+                    return [torch.zeros(4, 8)]
+
+                def prepare(self, frames, width, height, seed):
+                    seen_guides.append(self.guide_latents)
+                    self.generation = _Generation(shapes=shapes, seed=seed, audio_scale=4.0)
+                    return (1, 1, shapes.video_size + shapes.audio[1] * shapes.audio[2] * shapes.audio[3])
+
+                def decode_first_stage(self, samples):
+                    self.generation.frames = torch.full((22, 3, 128, 128), 0.5)
+                    self.generation.waveform = torch.zeros((2, round(22 / 24 * 32000)))
+                    self.generation.video_latent = torch.randn(*shapes.video)
+                    self.generation.audio_latent = torch.randn(*shapes.audio)
+
+            end_head = extend.slice_head(torch.randn(*shapes.video), torch.randn(*shapes.audio), 5, 22)
+            engine = FakeEngine()
+            settings = extend.ContinuationSettings(
+                save_latent=True, continue_from="a.h3cont.safetensors", continue_to="b.h3cont.safetensors",
+                windows=3, overlap_frames=5, crossfade_frames=2, direction=extend.DIRECTION_BRIDGE,
+                window_prompts="Mid 2\n---\nMid 3",
+            )
+            request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va")
+            fake_p = SimpleNamespace(
+                prompt="Mid 1", negative_prompt="", seeds=[50], steps=4, cfg_scale=1.0, rng=None,
+                h3_continuation_deferred_last=None,
+                h3_continuation_deferred_first=None,
+                h3_continuation_end_head=end_head,
+                h3_continuation_sample_call={
+                    "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
+                    "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
+                    "kwargs": {},
+                },
+            )
+            fake_rng = SimpleNamespace(ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.zeros(1, *shape)))
+            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
+            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
+            with mock.patch.dict("sys.modules", {
+                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
+                "forge_h3.native.patches": fake_patches,
+            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+                _, _, _, _, completed, _, was_interrupted = integration._run_continuation_windows(
+                    fake_p, request, settings, engine,
+                    np.zeros((22, 128, 128, 3), dtype=np.uint8),
+                    np.zeros((2, round(22 / 24 * 32000)), dtype=np.float32),
+                    torch.randn(*shapes.video), torch.randn(*shapes.audio), ckpt,
+                )
+
+            self.assertFalse(was_interrupted)
+            self.assertEqual(completed, 3)
+            # Window 2 gets only tail_guide (dict); Window 3 (final) gets [tail_guide, end_head]
+            self.assertIsInstance(seen_guides[0], dict)
+            self.assertEqual(seen_guides[0]["resolved_frame_index"], 0)
+            self.assertIsInstance(seen_guides[1], list)
+            self.assertEqual([g["resolved_frame_index"] for g in seen_guides[1]], [0, 17])
+            self.assertIsNone(fake_p.h3_continuation_end_head)
+
+    def test_audit_fixes_overlap_error_cleanup_and_asymmetric_xfade(self):
+        import sys
+        import types
+
+        # Exact summed overlap frame count (22 + 22 = 44, not 39)
+        shapes_39 = _stream_shapes(39, 128, 128, audio=True)
+        vid = torch.zeros(1, 24, 37, 8, 8)
+        aud = torch.zeros(1, 32, 2, 207)
+        s_tail = extend.slice_tail(vid, aud, 22)
+        e_head = extend.slice_head(vid, aud, 22, 39)
+        with self.assertRaises(H3Error) as ctx:
+            extend.pack_guide_latents_list([s_tail, e_head], shapes_39)
+        self.assertIn("44 frames", str(ctx.exception))
+
+        # resolve_previous_video uses custom label="end video"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = extend.ContinuationState(
+                path=Path(tmp) / "end.h3cont.safetensors",
+                video_latent=torch.zeros(1, 24, 7, 8, 8),
+                audio_latent=None, frames=22, width=128, height=128,
+                previous_video=str(Path(tmp) / "missing_end.mp4"),
+            )
+            resolved, note = extend.resolve_previous_video(state, label="end video")
+            self.assertIsNone(resolved)
+            self.assertIn("End video not found", note)
+
+            # Asymmetric crossfade (short Start clip skips start fade, keeps end fade) + temp cleanup on exception
+            root = Path(tmp)
+            clip_a = root / "a.mp4"
+            clip_b = root / "b.mp4"
+            clip_a.write_bytes(b"a")
+            clip_b.write_bytes(b"b")
+            out_target = root / "bridge.mp4"
+            settings = extend.ContinuationSettings(
+                save_latent=True, continue_from="a.h3cont.safetensors", continue_to="b.h3cont.safetensors",
+                overlap_frames=22, crossfade_frames=6, stitch_previous=True, direction=extend.DIRECTION_BRIDGE,
+            )
+            frames = np.zeros((124, 32, 32, 3), dtype=np.uint8)
+            audio = np.zeros((2, round(124 / 24 * 32000)), dtype=np.float32)
+            created_tmps = []
+            stitched = []
+
+            def fake_export(f, a, target, **kw):
+                created_tmps.append((f.shape[0], Path(target)))
+                Path(target).write_bytes(b"mp4")
+                return str(target)
+
+            def fake_stitch(first_in, second_in, target, **kw):
+                stitched.append((Path(first_in), Path(second_in), Path(target), kw))
+                Path(target).write_bytes(b"stitched")
+                return str(target)
+
+            fake_shared = types.SimpleNamespace(opts=types.SimpleNamespace(h3_ffmpeg_path=""))
+            proc = SimpleNamespace(comments="")
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                integration._export_and_stitch_continuation(
+                    out_target, frames, audio, settings, str(clip_a), 4, "", lambda: False, proc,
+                    end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
+                )
+            # Start clip (4f) <= fade (6f), so start fade=0 and end fade=6 -> blend_tmp = 80 + 6 = 86 frames
+            self.assertEqual(created_tmps[1][0], 86)
+            self.assertEqual(stitched[0][3]["crossfade_frames"], 0)
+            self.assertEqual(stitched[1][3]["crossfade_frames"], 6)
+            self.assertEqual(stitched[1][3]["first_frames"], 4 + 80 + 6)
+            self.assertIn("skipped crossfade", proc.comments)
+            self.assertFalse(created_tmps[1][1].exists())
+            self.assertFalse(stitched[0][2].exists())
+
+            # Temp files cleaned up even when Pass 2 stitch raises
+            created_tmps.clear()
+            stitched.clear()
+
+            def boom_on_second(first_in, second_in, target, **kw):
+                stitched.append(Path(target))
+                if len(stitched) == 1:
+                    Path(target).write_bytes(b"mid")
+                    return str(target)
+                raise H3Error("simulated ffmpeg failure")
+
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=boom_on_second):
+                with self.assertRaises(H3Error):
+                    integration._export_and_stitch_continuation(
+                        out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False,
+                        SimpleNamespace(comments=""),
+                        end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
+                    )
+            self.assertFalse(created_tmps[1][1].exists())
+            self.assertFalse(stitched[0].exists())
+
+    def test_write_video_bridge_checkpoint_and_sidecar_window_index_match(self):
+        import json
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip_a = root / "clip_a.mp4"
+            clip_b = root / "clip_b.mp4"
+            clip_a.write_bytes(b"a")
+            clip_b.write_bytes(b"b")
+            target = root / "bridge.mp4"
+            vid_a = torch.zeros(1, 24, 37, 8, 8)
+            vid_b = torch.ones(1, 24, 37, 8, 8)
+            aud_a = torch.zeros(1, 32, 2, 207)
+            aud_b = torch.ones(1, 32, 2, 207)
+            src_a = extend.ContinuationState(
+                path=root / "a.h3cont.safetensors", video_latent=vid_a, audio_latent=aud_a,
+                frames=124, width=128, height=128, seed=1, previous_video=str(clip_a),
+                window_index=1, total_frames=124,
+            )
+            src_b = extend.ContinuationState(
+                path=root / "b.h3cont.safetensors", video_latent=vid_b, audio_latent=aud_b,
+                frames=124, width=128, height=128, seed=9, previous_video=str(clip_b),
+                window_index=2, total_frames=124,
+            )
+            settings = extend.ContinuationSettings(
+                save_latent=True, continue_from=str(src_a.path), continue_to=str(src_b.path),
+                windows=1, overlap_frames=22, crossfade_frames=6, stitch_previous=True,
+                direction=extend.DIRECTION_BRIDGE,
+            )
+            request = GenerationRequest(width=128, height=128, frames=124, mode="fl2va", include_audio=True)
+            gen = _Generation(shapes=_stream_shapes(124, 128, 128, audio=True), seed=5, audio_scale=4.0)
+            gen.frames = torch.zeros((124, 3, 128, 128))
+            gen.waveform = torch.zeros((2, round(124 / 24 * 32000)))
+            gen.video_latent = torch.full((1, 24, 37, 8, 8), 0.5)
+            gen.audio_latent = torch.full((1, 32, 2, 207), 0.5)
+            fake_p = SimpleNamespace(
+                prompt="bridge", negative_prompt="", h3_continuation=settings,
+                h3_continuation_source=src_a, h3_continuation_end_source=src_b,
+                steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0,
+            )
+            processed = SimpleNamespace(infotexts=[""], info="", comments="", video_path="")
+            fake_shared = types.SimpleNamespace(
+                opts=types.SimpleNamespace(h3_ffmpeg_path=""),
+                state=types.SimpleNamespace(interrupted=False),
+            )
+
+            def fake_export(f, a, out, **kw):
+                Path(out).write_bytes(b"mp4")
+                return str(out)
+
+            def fake_stitch(first_in, second_in, out, **kw):
+                Path(out).write_bytes(b"stitched")
+                return str(out)
+
+            with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
+                    mock.patch.object(integration, "video_target", return_value=target), \
+                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
+                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                integration._write_video(fake_p, processed, request, gen)
+
+            ckpt = extend.load_checkpoint(extend.continuation_path_for(target))
+            sidecar = json.loads(target.with_suffix(".json").read_text(encoding="utf-8"))
+            # Saved latent is Clip B (all ones) so future Forward continues from the true end!
+            self.assertTrue(torch.equal(ckpt.video_latent, vid_b))
+            self.assertEqual(ckpt.window_index, 4)  # 1 (src_a) + 1 (bridge) + 2 (src_b)
+            self.assertEqual(sidecar["continuation"]["window_index"], ckpt.window_index)
+            self.assertEqual(sidecar["continuation"]["direction"], extend.DIRECTION_BRIDGE)
+            self.assertEqual(sidecar["continuation"]["end_video"], str(clip_b.resolve()))
+            self.assertEqual(ckpt.total_frames, 328)
+            self.assertEqual(sidecar["continuation"]["total_frames"], 328)
+
+
 if __name__ == "__main__":
     unittest.main()
