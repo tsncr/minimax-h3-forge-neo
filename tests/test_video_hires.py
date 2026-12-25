@@ -10,7 +10,7 @@ try:
 except ImportError:
     torch = None
 
-from forge_h3 import video_hires
+from forge_h3 import extend, video_hires
 from forge_h3.contracts import GenerationRequest, H3Error
 
 
@@ -71,14 +71,67 @@ class VideoHiresMathTests(unittest.TestCase):
 @unittest.skipIf(torch is None, "needs torch")
 class VideoHiresRuntimeTests(unittest.TestCase):
     def test_downsample_guide_latents_preserves_audio(self):
-        guide = {
-            "video_latent": torch.randn(1, 24, 7, 40, 68),
-            "audio_latent": torch.randn(1, 32, 2, 40),
-            "frame_index": 0,
-        }
-        down = video_hires.downsample_guide_latents(guide, 20, 34)
-        self.assertEqual(tuple(down["video_latent"].shape), (1, 24, 7, 20, 34))
-        self.assertTrue(torch.equal(down["audio_latent"], guide["audio_latent"]))
+        # Match the 1024x640 -> 608x384 2-stage continuation failure case (124f = 37 lat frames, 22f overlap = 7 lat frames).
+        full_video = torch.randn(1, 24, 37, 40, 64)
+        full_audio = torch.randn(1, 32, 2, 207)
+        tail = extend.slice_tail(full_video, full_audio, 22)
+        head = extend.slice_head(full_video, full_audio, 22, 124)
+        draft_shapes = types.SimpleNamespace(video=(1, 24, 37, 24, 38), audio=(1, 32, 2, 207))
+        full_shapes = types.SimpleNamespace(video=(1, 24, 37, 40, 64), audio=(1, 32, 2, 207))
+
+        # Single dict (forward continuation).
+        down = video_hires.downsample_guide_latents(tail, 24, 38)
+        self.assertEqual(tuple(down["latent"].shape), (1, 24, 7, 24, 38))
+        self.assertTrue(torch.equal(down["audio_latent"], tail["audio_latent"]))
+        packed_single = extend.pack_guide_latents_list(down, draft_shapes)
+        self.assertEqual(len(packed_single), 1)
+        self.assertEqual(tuple(packed_single[0]["latent"].shape), (1, 24, 7, 24, 38))
+
+        # List and tuple (bridge continuation [tail, head]).
+        for container in ([tail, head], (tail, head)):
+            down_pair = video_hires.downsample_guide_latents(container, 24, 38)
+            self.assertEqual(len(down_pair), 2)
+            for entry in down_pair:
+                self.assertEqual(tuple(entry["latent"].shape), (1, 24, 7, 24, 38))
+            packed_pair = extend.pack_guide_latents_list(down_pair, draft_shapes)
+            self.assertEqual([g["resolved_frame_index"] for g in packed_pair], [0, 102])
+
+        # prepare_stage1_state -> restore_full_res_state preserves exact full-res guide latents for Stage 2.
+        engine = types.SimpleNamespace(
+            first_frame=None,
+            last_frame=None,
+            references=[],
+            guide_latents=[tail, head],
+        )
+        p = types.SimpleNamespace(width=1024, height=640)
+        saved = video_hires.prepare_stage1_state(engine, p, 608, 384)
+        self.assertEqual(len(extend.pack_guide_latents_list(engine.guide_latents, draft_shapes)), 2)
+        video_hires.restore_full_res_state(engine, saved)
+        packed_full = extend.pack_guide_latents_list(engine.guide_latents, full_shapes)
+        self.assertEqual(len(packed_full), 2)
+        self.assertTrue(torch.equal(packed_full[0]["latent"], tail["latent"]))
+        self.assertTrue(torch.equal(packed_full[1]["latent"], head["latent"]))
+
+    def test_decode_first_stage_runs_stage2_hook_outside_inference_mode(self):
+        import forge_stubs
+
+        fake_ck = types.ModuleType("comfy_kitchen")
+        with patch.dict(sys.modules, {**forge_stubs.engine_modules(), "comfy_kitchen": fake_ck}):
+            from forge_h3.native.engine import MiniMaxH3Engine
+
+        engine = object.__new__(MiniMaxH3Engine)
+        engine.forge_objects = types.SimpleNamespace(vae=types.SimpleNamespace(device=torch.device("cpu")))
+        seen = {}
+
+        def fake_hook(_eng, _x):
+            seen["inference_mode"] = torch.is_inference_mode_enabled()
+            return None
+
+        engine.stage2_hook = fake_hook
+        out = engine.decode_first_stage(torch.zeros(1, 1, 16))
+        self.assertEqual(seen.get("inference_mode"), False)
+        self.assertIsNone(engine.stage2_hook)
+        self.assertEqual(tuple(out.shape), (1, 3, 1, 1))
 
     def test_stage2_schedule_override_monotonic(self):
         sigmas = video_hires.build_stage2_sigmas(video_hires.REFINER_CURRENT, 3, 0.55)

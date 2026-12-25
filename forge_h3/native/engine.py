@@ -635,7 +635,6 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                           "with --fp32-vae.")
         return pixels[0].float().movedim(-1, 0)[:, None]
 
-    @torch.inference_mode()
     def decode_first_stage(self, x: torch.Tensor):
         hook = getattr(self, "stage2_hook", None)
         if hook is not None:
@@ -643,54 +642,55 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             x = hook(self, x)
             if x is None:
                 return torch.zeros((1, 3, 1, 1), device=self.forge_objects.vae.device)
-        generation = self.generation
-        if generation is None or x.shape[-1] != math.prod(generation.shapes.video[1:]) + math.prod(generation.shapes.audio[1:]):
-            raise RuntimeError("[MiniMax H3] the latent does not belong to the current H3 generation")
-        if not finite(x[:1]):
-            raise H3Error("H3 sampling produced NaN or Inf values: the video would come out black or as noise. Try "
-                          "another sampler, scheduler or attention option.")
-        video, audio = generation.shapes.unpack(x[:1].float())
-        # the sampler carries the audio scaled onto the video schedule (ComfyUI MiniMaxH3.process_latent_out)
-        pinned = getattr(generation, "pinned_audio", None)
-        audio = pinned.to(device=audio.device, dtype=torch.float32) if pinned is not None else audio / generation.audio_scale
-        capture = bool(getattr(self, "capture_latents", False))
-        if capture:
-            generation.video_latent = video.detach().cpu().float()
-            generation.audio_latent = None
-
-        video_vae = self.forge_objects.vae
-        if self.steppe is not None and generation.shapes.video[2] == 1:
-            frames = self._steppe_decode(video)
-        else:
-            if isinstance(video_vae.first_stage_model, sol_vae.SolVideoVAE):
-                # Sol-H3-VAE decodes the whole clip at once, not in 256-pixel tiles
-                memory_management.load_models_gpu([video_vae.patcher], memory_required=max(
-                    still_decode_memory(generation.shapes),
-                    video_vae.first_stage_model.decode_memory(generation.shapes.video, video_vae.vae_dtype)))
-            elif generation.shapes.video[2] == 1:
-                # a still decodes at once: room for its activations too (aoleg's fork, 8d405a3)
-                memory_management.load_models_gpu([video_vae.patcher],
-                                                  memory_required=still_decode_memory(generation.shapes))
-            else:
-                memory_management.load_model_gpu(video_vae.patcher)
-            pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
-            if not finite(pixels):
-                advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
-                raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
-            frames = pixels[0].float()
-        if generation.shapes.video[2] == 1:
-            # on the VAE's device: a 16 MP still is two small matrix products there
-            frames = self.still_frames(frames)
-        generation.frames = frames.cpu().movedim(1, 0)
-
-        # a single-frame still has no soundtrack to write
-        if generation.shapes.video[2] > 1 and self.audio_vae is not None:
-            if getattr(self, "better_sound", False):
-                audio = self._redo_sound(frames, audio)
+        with torch.inference_mode():
+            generation = self.generation
+            if generation is None or x.shape[-1] != math.prod(generation.shapes.video[1:]) + math.prod(generation.shapes.audio[1:]):
+                raise RuntimeError("[MiniMax H3] the latent does not belong to the current H3 generation")
+            if not finite(x[:1]):
+                raise H3Error("H3 sampling produced NaN or Inf values: the video would come out black or as noise. Try "
+                              "another sampler, scheduler or attention option.")
+            video, audio = generation.shapes.unpack(x[:1].float())
+            # the sampler carries the audio scaled onto the video schedule (ComfyUI MiniMaxH3.process_latent_out)
+            pinned = getattr(generation, "pinned_audio", None)
+            audio = pinned.to(device=audio.device, dtype=torch.float32) if pinned is not None else audio / generation.audio_scale
+            capture = bool(getattr(self, "capture_latents", False))
             if capture:
-                generation.audio_latent = audio.detach().cpu().float()
-            memory_management.load_model_gpu(self.audio_vae.patcher)
-            waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
-            generation.waveform = waveform[0].float().cpu()
+                generation.video_latent = video.detach().cpu().float()
+                generation.audio_latent = None
 
-        return generation.frames[:1].mul(2.0).sub(1.0)
+            video_vae = self.forge_objects.vae
+            if self.steppe is not None and generation.shapes.video[2] == 1:
+                frames = self._steppe_decode(video)
+            else:
+                if isinstance(video_vae.first_stage_model, sol_vae.SolVideoVAE):
+                    # Sol-H3-VAE decodes the whole clip at once, not in 256-pixel tiles
+                    memory_management.load_models_gpu([video_vae.patcher], memory_required=max(
+                        still_decode_memory(generation.shapes),
+                        video_vae.first_stage_model.decode_memory(generation.shapes.video, video_vae.vae_dtype)))
+                elif generation.shapes.video[2] == 1:
+                    # a still decodes at once: room for its activations too (aoleg's fork, 8d405a3)
+                    memory_management.load_models_gpu([video_vae.patcher],
+                                                      memory_required=still_decode_memory(generation.shapes))
+                else:
+                    memory_management.load_model_gpu(video_vae.patcher)
+                pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
+                if not finite(pixels):
+                    advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
+                    raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
+                frames = pixels[0].float()
+            if generation.shapes.video[2] == 1:
+                # on the VAE's device: a 16 MP still is two small matrix products there
+                frames = self.still_frames(frames)
+            generation.frames = frames.cpu().movedim(1, 0)
+
+            # a single-frame still has no soundtrack to write
+            if generation.shapes.video[2] > 1 and self.audio_vae is not None:
+                if getattr(self, "better_sound", False):
+                    audio = self._redo_sound(frames, audio)
+                if capture:
+                    generation.audio_latent = audio.detach().cpu().float()
+                memory_management.load_model_gpu(self.audio_vae.patcher)
+                waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
+                generation.waveform = waveform[0].float().cpu()
+
+            return generation.frames[:1].mul(2.0).sub(1.0)

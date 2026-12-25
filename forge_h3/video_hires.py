@@ -185,16 +185,16 @@ def downsample_guide_latents(guide_latents, target_h_lat: int, target_w_lat: int
 
     def _resize_one(entry: dict) -> dict:
         out = dict(entry)
-        video = entry.get("video_latent")
+        video = entry.get("latent")
         if video is not None and (video.shape[-2] != target_h_lat or video.shape[-1] != target_w_lat):
             v = video.float()
             resized = F.interpolate(
                 v, size=(v.shape[2], target_h_lat, target_w_lat), mode="trilinear", align_corners=False
             )
-            out["video_latent"] = resized.to(dtype=video.dtype, device=video.device)
+            out["latent"] = resized.to(dtype=video.dtype, device=video.device)
         return out
 
-    if isinstance(guide_latents, list):
+    if isinstance(guide_latents, (list, tuple)):
         return [_resize_one(item) for item in guide_latents]
     return _resize_one(guide_latents)
 
