@@ -15,7 +15,15 @@ from fractions import Fraction
 from pathlib import Path
 from zipfile import ZipFile
 
-from . import blank_reference, detail, extend, frame_line, keyframes, references
+from . import (
+    blank_reference,
+    detail,
+    extend,
+    frame_line,
+    infotext,
+    keyframes,
+    references,
+)
 from . import upscale as upscale_module
 from .contracts import (
     AUDIO_SHIFT,
@@ -1718,6 +1726,51 @@ def wrap_ui_save(original):
 
     save_files._h3_wrapped = True
     return save_files
+
+
+def wrap_image_data(original):
+    """Wrap modules.images.image_data so dropped H3 MP4/JSON files yield Forge infotext."""
+    if getattr(original, "_h3_wrapped", False):
+        return original
+
+    @functools.wraps(original)
+    def image_data(data):
+        try:
+            extracted = infotext.extract_h3_infotext(data)
+        except Exception:
+            extracted = None
+        if extracted:
+            return extracted, None
+        return original(data)
+
+    image_data._h3_wrapped = True
+    return image_data
+
+
+def _h3_video_currently_active() -> bool:
+    """True when the selected checkpoint/modules run an H3 video model (not SD/Flux/Krea2 or still-only H3)."""
+    try:
+        from modules import shared
+
+        opts = shared.opts
+        info = checkpoint_info(getattr(opts, "sd_model_checkpoint", ""))
+        if info is None:
+            return False
+        item = inspect_model(info.filename)
+        if item is None or item.role != "dit" or item.variant == "image":
+            return False
+        components = resolve_components(
+            info.filename,
+            module_paths(getattr(opts, "forge_additional_modules", ())),
+        )
+        return components.variant not in STILL_VARIANTS
+    except Exception:
+        return False
+
+
+def on_infotext_pasted(_infotext_str, params):
+    """Map 'H3 Frames' into Forge's 'Batch size' (Frames) field only while an H3 video model is active."""
+    infotext.apply_h3_pasted_params(params, h3_video_active=_h3_video_currently_active())
 
 
 def video_target(p, seed):

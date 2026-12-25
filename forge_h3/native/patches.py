@@ -510,6 +510,20 @@ def hook_ui_save() -> None:
         ui_common.save_files = integration.wrap_ui_save(original)
 
 
+def hook_image_data() -> None:
+    """Wrap modules.images.image_data so dropped H3 MP4/JSON files yield Forge infotext."""
+    try:
+        from modules import images
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not hook image_data for H3 metadata drop: {e}")
+        return
+    original = getattr(images, "image_data", None)
+    if original is not None:
+        from .. import integration
+
+        images.image_data = integration.wrap_image_data(original)
+
+
 def apply() -> None:
     global _applied
     if _applied:
@@ -572,6 +586,10 @@ def apply() -> None:
         hook_ui_save()
     except Exception as e:
         logger.warning(f"[MiniMax H3] could not hook manual Save for H3 videos: {e}")
+    try:
+        hook_image_data()
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not hook image_data for H3 metadata drop: {e}")
 
     _applied = True
     print(f"[MiniMax H3] native backend enabled (torch {torch.__version__}, {os.path.basename(model.CONFIG_DIR)})")

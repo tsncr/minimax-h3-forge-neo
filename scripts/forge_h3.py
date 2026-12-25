@@ -55,8 +55,8 @@ class Script(scripts.Script):
 
     def ui(self, is_img2img):
         self.panel = ui.Panel(is_img2img)
-        self.infotext_fields = ([(self.panel.audio_shift, "H3 Audio shift")] + self.panel.infotext_fields
-                                + self.panel.frame_infotext_fields)
+        self.infotext_fields = (self.panel.infotext_fields + self.panel.frame_infotext_fields
+                                + self.panel.video_infotext_fields)
         return self.panel.inputs
 
     def before_process(self, p, output="Video", include_audio=True, audio_shift=3.0, *media):
@@ -153,6 +153,8 @@ if REFORGE:
 else:
     if ENABLED:
         script_callbacks.on_before_ui(patches.hook_ui_save)
+        script_callbacks.on_before_ui(patches.hook_image_data)
+        script_callbacks.on_infotext_pasted(integration.on_infotext_pasted)
     script_callbacks.on_before_ui(ui.reset)
     script_callbacks.on_after_component(ui.capture)
     script_callbacks.on_ui_tabs(ui.bind_all)

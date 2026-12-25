@@ -6,7 +6,7 @@ import time
 
 import gradio as gr
 
-from . import blank_reference, extend, frame_line
+from . import blank_reference, extend, frame_line, infotext
 from .contracts import (
     BETTER_SOUND_INFOTEXT,
     DEFAULT_FRAMES,
@@ -267,6 +267,17 @@ class Panel(MediaFields):
     def frame_infotext_fields(self):
         """The frame instruction box, from the infotext of a generation with a first or last frame."""
         return [(self.instruction, frame_line.pasted)]
+
+    @property
+    def video_infotext_fields(self):
+        """H3 video controls restored by Forge's paste button (↙️) without changing Panel.infotext_fields."""
+        return [
+            (self.audio_shift, infotext.pasted_audio_shift),
+            (self.output, infotext.pasted_output),
+            (self.audio, infotext.pasted_audio),
+            (self.upscaler, lambda d: infotext.pasted_upscaler(d, upscaler_names())),
+            (self.upscale_by, lambda d: infotext.pasted_upscale_by(d, MAX_UPSCALE)),
+        ]
 
     @property
     def infotext_fields(self):
