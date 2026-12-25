@@ -71,7 +71,10 @@ class AccelFields:
             gr.Markdown(
                 "**2-Stage Latent Upscale** keeps **Width × Height** as the final output resolution, "
                 "drafts at a smaller grid (`0.5x` or `0.6x`), upscales in 3D latent space "
-                "(auto-downloads 0.69 GB upscaler once), and runs a short Euler refine pass."
+                "(auto-downloads 0.69 GB upscaler once), and runs a short Euler refine pass. "
+                "With an 8-step PDD Acc LoRA, Stage 2 automatically snaps to the last N trained PDD blocks "
+                "(2 steps = balanced `0.80 → 0.63`, 1 = subtle, 3 = strong; Refine strength is used for "
+                "non-PDD models / Regenerate 2K)."
             )
             with gr.Row():
                 self.hires_refiner = gr.Dropdown(

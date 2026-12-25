@@ -29,7 +29,7 @@ REFINER_CURRENT = "Current model / LoRA"
 REFINER_REGEN_2K = "Open-H3 Regenerate 2K LoRA"
 REFINER_CHOICES = (REFINER_CURRENT, REFINER_REGEN_2K)
 
-DEFAULT_STEPS = 3
+DEFAULT_STEPS = 2
 DEFAULT_STRENGTH_CURRENT = 0.55
 DEFAULT_STRENGTH_REGEN_2K = 0.75
 MIN_DRAFT_SIDE = 256
@@ -125,17 +125,36 @@ def _interpolate_curve(curve: tuple[float, ...], steps: int, start_sigma: float)
     return tuple(out)
 
 
+def pdd_block_count(pdd_heads: int) -> int:
+    """Return trained PDD step count (8 for a 32-head bank of 4-step blocks), or 0 for non-PDD models."""
+    heads = int(pdd_heads or 0)
+    if heads <= 1:
+        return 0
+    if heads >= 16 and heads % 4 == 0:
+        return heads // 4
+    return heads
+
+
 def build_stage2_sigmas(
     refiner: str,
     steps: int,
     strength: float,
     video_shift: float = 12.0,
+    *,
+    pdd_heads: int = 1,
 ) -> tuple[float, ...]:
     """Build strictly decreasing Stage-2 video sigmas (without trailing 0.0)."""
     n = max(MIN_STEPS, min(MAX_STEPS, int(steps)))
     start = max(MIN_STRENGTH, min(MAX_STRENGTH, float(strength)))
     if refiner == REFINER_REGEN_2K:
         sigmas = _interpolate_curve(VIDEO_REGEN_SIGMAS, n, start)
+    elif (total_blocks := pdd_block_count(pdd_heads)):
+        shift = float(video_shift) if video_shift and video_shift > 0 else 12.0
+        k = max(1, min(n, total_blocks - 1))
+        return tuple(
+            float(time_shift_sigma((k - i) / total_blocks, 1.0, shift))
+            for i in range(k)
+        )
     else:
         shift = float(video_shift) if video_shift and video_shift > 0 else 12.0
         t_start = float(time_shift_sigma(start, shift, 1.0))
@@ -375,7 +394,13 @@ def make_stage2_hook(
         prev_shift_v, prev_shift_a = engine.video_shift, engine.audio_shift
         try:
             restore_full_res_state(engine, saved_state)
-            if base_unet is not None:
+            if settings.refiner == REFINER_REGEN_2K:
+                orig_unet = getattr(getattr(engine, "forge_objects_original", None), "unet", None)
+                if orig_unet is not None:
+                    engine.forge_objects.unet = orig_unet
+                elif base_unet is not None:
+                    engine.forge_objects.unet = base_unet
+            elif base_unet is not None:
                 engine.forge_objects.unet = base_unet
             shape = engine.prepare(request.frames, final_w, final_h, seed)
             if settings.keep_audio and draft_audio.numel():
@@ -393,7 +418,11 @@ def make_stage2_hook(
             audio_scaled = (draft_audio * engine.generation.audio_scale).to(upscaled_video.dtype)
             packed_init = engine.generation.shapes.pack(upscaled_video, audio_scaled)
 
-            sigmas = build_stage2_sigmas(settings.refiner, settings.steps, settings.strength, engine.video_shift)
+            pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+            sigmas = build_stage2_sigmas(
+                settings.refiner, settings.steps, settings.strength, engine.video_shift, pdd_heads=pdd_heads
+            )
+            s2_steps = len(sigmas)
             if cond_override is not None:
                 cur_c, cur_uc, image_cond = cond_override
             else:
@@ -405,8 +434,10 @@ def make_stage2_hook(
             p_s2 = copy.copy(p)
             p_s2.width = final_w
             p_s2.height = final_h
-            p_s2.steps = settings.steps
-            p_s2.denoising_strength = 1.0
+            p_s2.steps = s2_steps
+            p_s2.denoising_strength = 0.99
+            if settings.refiner == REFINER_REGEN_2K:
+                p_s2.cfg_scale = 1.0
             p_s2.sampler_name = "Euler"
             p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
             p_s2.seeds = [seed]
@@ -424,8 +455,12 @@ def make_stage2_hook(
             p_s2.init_latent = packed_dev
 
             sampler = sd_samplers.create_sampler("Euler", engine)
+            if settings.refiner == REFINER_CURRENT and pdd_block_count(pdd_heads):
+                prefix = f"[MiniMax H3] 2-Stage refine (PDD {pdd_heads}-head, last {s2_steps} trained blocks):"
+            else:
+                prefix = "[MiniMax H3] 2-Stage refine:"
             print(
-                f"[MiniMax H3] 2-Stage refine: {settings.steps} Euler steps at {final_w}x{final_h}, "
+                f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
                 f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
                 + (" (audio pinned)" if settings.keep_audio else "")
             )
@@ -433,7 +468,7 @@ def make_stage2_hook(
             try:
                 refined = sampler.sample_img2img(
                     p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                    steps=settings.steps, image_conditioning=image_cond,
+                    steps=s2_steps, image_conditioning=image_cond,
                 )
             finally:
                 patches.end_sampling()

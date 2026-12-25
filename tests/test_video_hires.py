@@ -39,6 +39,37 @@ class VideoHiresMathTests(unittest.TestCase):
         self.assertAlmostEqual(regen[0], 0.75, places=5)
         self.assertTrue(all(a > b > 0 for a, b in zip(regen, regen[1:])))
 
+    def test_stage2_sigmas_pdd_snaps_to_exact_trained_blocks(self):
+        from forge_h3.native.layout import time_shift_sigma
+
+        expected_tail = {
+            1: (0.6316,),
+            2: (0.8, 0.6316),
+            3: (0.8780, 0.8, 0.6316),
+            4: (0.9231, 0.8780, 0.8, 0.6316),
+        }
+        for k, expected in expected_tail.items():
+            sigmas = video_hires.build_stage2_sigmas(
+                video_hires.REFINER_CURRENT, k, 0.55, video_shift=12.0, pdd_heads=32
+            )
+            self.assertEqual(len(sigmas), k)
+            for got, exp in zip(sigmas, expected):
+                self.assertAlmostEqual(got, exp, places=3)
+            full = list(sigmas) + [0.0]
+            for s0, s1 in zip(full[:-1], full[1:]):
+                start = round(float(1.0 - time_shift_sigma(s0, 12.0, 1.0)) * 32)
+                stop = round(float(1.0 - time_shift_sigma(s1, 12.0, 1.0)) * 32)
+                self.assertEqual(start % 4, 0)
+                self.assertEqual(stop - start, 4)
+
+        # Clamps cleanly to total_blocks - 1 (7 blocks for 32-head 8-step PDD).
+        clamped = video_hires.build_stage2_sigmas(
+            video_hires.REFINER_CURRENT, 10, 0.55, video_shift=12.0, pdd_heads=32
+        )
+        self.assertEqual(len(clamped), 7)
+        self.assertEqual(video_hires.pdd_block_count(1), 0)
+        self.assertEqual(video_hires.pdd_block_count(32), 8)
+
     def test_estimate_draft_tokens_matches_latent_frames_formula(self):
         # 124 frames -> 37 latent frames; 1088x640 -> 68x40 latents -> 34x20 = 680 tok/lat-frame
         tok_full = video_hires.estimate_draft_tokens(124, 1088, 640)
@@ -265,7 +296,7 @@ class VideoHiresRuntimeTests(unittest.TestCase):
             refined = hook(engine, stage1_out)
 
         self.assertEqual(calls, {"upscale": 1, "sample_img2img": 1, "attn": 1, "reserve": 1})
-        self.assertEqual(fake_sampler.seen_denoise, 1.0)
+        self.assertEqual(fake_sampler.seen_denoise, 0.99)
         self.assertEqual(fake_sampler.seen_steps, 3)
         self.assertEqual(fake_sampler.seen_cond, ("c", "uc"))
         self.assertEqual(tuple(engine.first_frame.shape[1:3]), (512, 512))
@@ -287,6 +318,158 @@ class VideoHiresRuntimeTests(unittest.TestCase):
             },
         ):
             self.assertIsNone(hook(engine, stage1_out))
+
+    def test_stage2_schedule_override_exact_with_denoise_099(self):
+        import math
+
+        denoise = 0.99
+        for req_steps in range(1, 7):
+            tail_sigmas = video_hires.build_stage2_sigmas(
+                video_hires.REFINER_CURRENT, req_steps, 0.55, video_shift=12.0, pdd_heads=32
+            )
+            override = video_hires.stage2_schedule_override(tail_sigmas)
+            expected = torch.tensor(list(tail_sigmas) + [0.0], dtype=torch.float32)
+
+            # Simulate Forge setup_img2img_steps for both img2img_fix_steps=True and False.
+            for fix_steps in (True, False):
+                if fix_steps:
+                    requested_steps = int(req_steps / min(denoise, 0.999))
+                    t_enc = req_steps - 1
+                else:
+                    requested_steps = req_steps
+                    t_enc = int(min(math.floor(req_steps * denoise), req_steps - 1))
+                sigmas = override(requested_steps)
+                active = sigmas[requested_steps - t_enc - 1:]
+                torch.testing.assert_close(active, expected, rtol=1e-6, atol=1e-6)
+
+    def test_make_stage2_hook_pdd_and_regen2k_strips_stage1_lora(self):
+        fake_ck = types.ModuleType("comfy_kitchen")
+        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+            from forge_h3.native.streams import Generation, StreamShapes
+
+        draft_shapes = StreamShapes(video=(1, 24, 7, 16, 16), audio=(1, 32, 2, 20))
+        full_shapes = StreamShapes(video=(1, 24, 7, 32, 32), audio=(1, 32, 2, 20))
+
+        original_unet = object()
+        stage1_pdd_unet = object()
+        seen_lora_base = []
+
+        class FakeEngine:
+            def __init__(self):
+                self.first_frame = None
+                self.last_frame = None
+                self.references = []
+                self.guide_latents = None
+                self.forge_objects_original = types.SimpleNamespace(unet=original_unet)
+                self.forge_objects = types.SimpleNamespace(unet=stage1_pdd_unet)
+                self.video_shift = 12.0
+                self.audio_shift = 3.0
+                self.generation = Generation(shapes=draft_shapes, seed=7, audio_scale=4.0)
+
+            def pdd_heads(self):
+                return 32 if self.forge_objects.unet is stage1_pdd_unet else 1
+
+            def prepare(self, _frames, _w, _h, seed):
+                self.generation = Generation(shapes=full_shapes, seed=seed, audio_scale=4.0)
+                return (1, 1, full_shapes.video_size + 32 * 2 * 20)
+
+            def set_flow_shifts(self, v, a):
+                self.video_shift, self.audio_shift = v, a
+
+        class FakeSampler:
+            def sample_img2img(self, p_s2, packed_dev, noise, c, uc, steps=None, image_conditioning=None):
+                self.seen_steps = steps
+                self.seen_cfg = getattr(p_s2, "cfg_scale", None)
+                self.seen_sigmas = p_s2.sampler_noise_scheduler_override(steps)
+                return packed_dev
+
+        fake_modules = types.ModuleType("modules")
+        fake_modules.shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
+        fake_modules.rng = types.SimpleNamespace(
+            ImageRNG=lambda shape, *_a, **_kw: types.SimpleNamespace(next=lambda: torch.zeros(shape))
+        )
+        fake_patches = types.SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+        stage1_out = torch.randn(1, 1, draft_shapes.video_size + 32 * 2 * 20)
+        req = GenerationRequest(width=512, height=512, frames=22, output="Video")
+
+        # 1) REFINER_CURRENT with PDD 32-head LoRA keeps base_unet and snaps to exact (0.8, 0.6316) blocks.
+        engine = FakeEngine()
+        sampler_pdd = FakeSampler()
+        fake_modules.sd_samplers = types.SimpleNamespace(create_sampler=lambda _name, _eng: sampler_pdd)
+        p = types.SimpleNamespace(
+            width=512, height=512, steps=8, cfg_scale=2.0, subseeds=None, subseed_strength=0.0,
+            seed_resize_from_h=-1, seed_resize_from_w=-1,
+            h3_continuation_sample_call={"kind": "sample", "args": (None, None, "c", "uc"), "kwargs": {}},
+        )
+        saved = video_hires.prepare_stage1_state(engine, p, 256, 256)
+        settings_pdd = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_HALF, refiner=video_hires.REFINER_CURRENT, steps=2, strength=0.55
+        )
+        hook_pdd = video_hires.make_stage2_hook(
+            p, req, settings_pdd, draft_w=256, draft_h=256, upscaler_path="u.safetensors",
+            regen_lora=None, seed=7, saved_state=saved,
+            setup_attention_fn=lambda _p: None, reserve_video_fn=lambda _p: None,
+            base_unet=stage1_pdd_unet,
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "modules": fake_modules,
+                "modules.shared": fake_modules.shared,
+                "modules.rng": fake_modules.rng,
+                "modules.sd_samplers": fake_modules.sd_samplers,
+                "forge_h3.native.patches": fake_patches,
+            },
+        ), patch.object(
+            video_hires.detail, "upscale_latent",
+            side_effect=lambda lat, h, w, _p: torch.zeros(lat.shape[0], lat.shape[1], lat.shape[2], h, w),
+        ):
+            hook_pdd(engine, stage1_out)
+
+        self.assertEqual(sampler_pdd.seen_steps, 2)
+        self.assertAlmostEqual(float(sampler_pdd.seen_sigmas[0]), 0.8, places=4)
+        self.assertAlmostEqual(float(sampler_pdd.seen_sigmas[1]), 0.6316, places=3)
+        self.assertEqual(float(sampler_pdd.seen_sigmas[2]), 0.0)
+        self.assertIs(engine.forge_objects.unet, stage1_pdd_unet)
+
+        # 2) REFINER_REGEN_2K resets to forge_objects_original.unet before applying Regen 2K LoRA and sets cfg_scale=1.0.
+        engine2 = FakeEngine()
+        sampler_r2k = FakeSampler()
+        fake_modules.sd_samplers = types.SimpleNamespace(create_sampler=lambda _name, _eng: sampler_r2k)
+        saved2 = video_hires.prepare_stage1_state(engine2, p, 256, 256)
+        settings_r2k = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_HALF, refiner=video_hires.REFINER_REGEN_2K, steps=3, strength=0.75
+        )
+        hook_r2k = video_hires.make_stage2_hook(
+            p, req, settings_r2k, draft_w=256, draft_h=256, upscaler_path="u.safetensors",
+            regen_lora="regen.safetensors", seed=7, saved_state=saved2,
+            setup_attention_fn=lambda _p: None, reserve_video_fn=lambda _p: None,
+            base_unet=stage1_pdd_unet,
+        )
+
+        def fake_apply_lora(eng, _path):
+            seen_lora_base.append(eng.forge_objects.unet)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "modules": fake_modules,
+                "modules.shared": fake_modules.shared,
+                "modules.rng": fake_modules.rng,
+                "modules.sd_samplers": fake_modules.sd_samplers,
+                "forge_h3.native.patches": fake_patches,
+            },
+        ), patch.object(
+            video_hires.detail, "upscale_latent",
+            side_effect=lambda lat, h, w, _p: torch.zeros(lat.shape[0], lat.shape[1], lat.shape[2], h, w),
+        ), patch.object(video_hires.detail, "apply_lora", side_effect=fake_apply_lora):
+            hook_r2k(engine2, stage1_out)
+
+        self.assertEqual(seen_lora_base, [original_unet])
+        self.assertEqual(sampler_r2k.seen_cfg, 1.0)
+        self.assertEqual(sampler_r2k.seen_steps, 3)
+        self.assertAlmostEqual(float(sampler_r2k.seen_sigmas[0]), 0.75, places=4)
+        self.assertIs(engine2.forge_objects.unet, stage1_pdd_unet)
 
 
 if __name__ == "__main__":
