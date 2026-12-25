@@ -364,6 +364,10 @@ class AccelInfotextTests(unittest.TestCase):
         self.assertIsNone(infotext.pasted_attention_mode({"H3 Frames": "1", "H3 Output": "Still image"}))
         self.assertIsNone(infotext.pasted_attention_mode({}))
         self.assertIsNone(infotext.pasted_attention_mode({"H3 Attention": "Unknown"}))
+        self.assertEqual(
+            infotext.pasted_hires_scale({"H3 2-Stage": "From latent, 2 steps @ 0.55 (current)"}),
+            "Off",
+        )
 
 
 if __name__ == "__main__":

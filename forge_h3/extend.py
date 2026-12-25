@@ -9,6 +9,7 @@ All helpers here are plain Python / NumPy / PyTorch (no Forge imports), so CPU t
 """
 
 import html
+import json
 import os
 import re
 import secrets
@@ -35,6 +36,8 @@ def pixel_frames(latents: int) -> int:
 
 FORMAT_TAG = "forge_h3_continuation_v1"
 SUFFIX = ".h3cont.safetensors"
+FULL_SUFFIX = ".h3full.safetensors"
+ALL_LATENT_SUFFIXES = (SUFFIX, FULL_SUFFIX)
 DEFAULT_OVERLAP_FRAMES = 22
 DEFAULT_CROSSFADE_FRAMES = 6
 MAX_WINDOWS = 12
@@ -355,6 +358,12 @@ def continuation_path_for(video_path: str | Path) -> Path:
     return target.with_name(target.stem + SUFFIX)
 
 
+def full_latent_path_for(video_path: str | Path) -> Path:
+    """Sidecar path for the full stitched multi-window latent checkpoint next to an exported MP4."""
+    target = Path(video_path)
+    return target.with_name(target.stem + FULL_SUFFIX)
+
+
 def extract_file_path(file_obj) -> str:
     """Normalize a Gradio File value (dict, PathLike, FileData/file-like, or str) into a path string."""
     if isinstance(file_obj, os.PathLike):
@@ -379,6 +388,41 @@ def _parse_meta_int(meta: dict, key: str, default: int, source_name: str) -> int
         raise H3Error(f"{source_name} has invalid metadata field '{key}': {raw!r}.") from None
 
 
+def _parse_window_specs(raw: str | None) -> tuple[dict, ...]:
+    """Safely parse optional window_specs JSON metadata from a checkpoint header."""
+    if not raw:
+        return ()
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(data, list):
+        return ()
+    parsed: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            return ()
+        try:
+            start_lat = int(item["start_lat"])
+            end_lat = int(item["end_lat"])
+            frames = int(item["frames"])
+            overlap = int(item.get("overlap_frames", 0))
+            seed = int(item.get("seed", 0))
+        except (KeyError, TypeError, ValueError):
+            return ()
+        if start_lat < 0 or end_lat <= start_lat or frames <= 0 or overlap < 0:
+            return ()
+        parsed.append({
+            "start_lat": start_lat,
+            "end_lat": end_lat,
+            "frames": frames,
+            "overlap_frames": overlap,
+            "prompt": str(item.get("prompt") or ""),
+            "seed": seed,
+        })
+    return tuple(parsed)
+
+
 @dataclass
 class ContinuationState:
     """A loaded clean-latent continuation checkpoint."""
@@ -392,6 +436,8 @@ class ContinuationState:
     previous_video: str = ""
     window_index: int = 0
     total_frames: int = 0
+    is_full: bool = False
+    window_specs: tuple[dict, ...] = ()
 
 
 def resolve_previous_video(state: ContinuationState, allowed_roots=(),
@@ -432,7 +478,8 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
 
 def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: torch.Tensor | None = None, *,
                     frames: int, width: int, height: int, seed: int = 0, previous_video: str = "",
-                    window_index: int = 0, total_frames: int = 0) -> str:
+                    window_index: int = 0, total_frames: int = 0, is_full: bool = False,
+                    window_specs: list[dict] | tuple[dict, ...] | None = None) -> str:
     """Atomically write exact float32 video/audio latents via safetensors (no pickle)."""
     from safetensors.torch import save_file
 
@@ -452,7 +499,10 @@ def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: 
         "previous_video": str(previous_video or ""),
         "window_index": str(int(window_index)),
         "total_frames": str(int(total_frames or frames)),
+        "full_clip": "1" if is_full else "0",
     }
+    if window_specs:
+        metadata["window_specs"] = json.dumps(list(window_specs), ensure_ascii=False)
     target = Path(path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
@@ -481,6 +531,8 @@ class CheckpointSummary:
     previous_video: str = ""
     window_index: int = 0
     total_frames: int = 0
+    is_full: bool = False
+    window_specs: tuple[dict, ...] = ()
 
 
 def _read_checkpoint(path: str | Path, *, load_tensors: bool):
@@ -540,6 +592,8 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
             seed = _parse_meta_int(meta, "seed", 0, source.name)
             previous_video = str(meta.get("previous_video") or "")
             window_index = _parse_meta_int(meta, "window_index", 0, source.name)
+            is_full = meta.get("full_clip") == "1" or source.name.lower().endswith(FULL_SUFFIX.lower())
+            window_specs = _parse_window_specs(meta.get("window_specs"))
 
             if not load_tensors:
                 return CheckpointSummary(
@@ -552,6 +606,8 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
                     previous_video=previous_video,
                     window_index=window_index,
                     total_frames=total_frames,
+                    is_full=is_full,
+                    window_specs=window_specs,
                 )
             video = reader.get_tensor("video_latent").float()
             audio = reader.get_tensor("audio_latent").float() if has_audio else None
@@ -573,6 +629,8 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
         previous_video=previous_video,
         window_index=window_index,
         total_frames=total_frames,
+        is_full=is_full,
+        window_specs=window_specs,
     )
 
 
@@ -713,6 +771,149 @@ def prepend_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.
     return frames, audio
 
 
+def _latent_blend_weights(count: int, device: torch.device, ndim: int) -> torch.Tensor:
+    # Interior ramp endpoints stay strictly inside (0, 1) so every blended frame contributes.
+    alpha = torch.arange(1, count + 1, dtype=torch.float32, device=device) / float(count + 1)
+    shape = [1] * ndim
+    shape[2 if ndim == 5 else 3] = count
+    return alpha.view(shape)
+
+
+def blend_video_latent_append(accumulated: torch.Tensor, next_latent: torch.Tensor,
+                              overlap_frames: int) -> torch.Tensor:
+    """Append next_latent [1, 24, T, H, W] onto accumulated, keeping 5K + 2 phase alignment."""
+    acc = validate_video_latent(accumulated, "Accumulated video latent").detach().cpu().float()
+    nxt = validate_video_latent(next_latent, "Next video latent").detach().cpu().float()
+    if acc.shape[3:] != nxt.shape[3:]:
+        raise H3Error(
+            f"Cannot stitch video latents with mismatched spatial sizes: {tuple(acc.shape[3:])} vs {tuple(nxt.shape[3:])}."
+        )
+    ov_lat = overlap_latent_t(overlap_frames)
+    check_phase_alignment(acc.shape[2], ov_lat)
+    if nxt.shape[2] <= ov_lat:
+        raise H3Error(f"Next video latent ({nxt.shape[2]} frames) must exceed overlap ({ov_lat} frames).")
+    blend_lat = min(2, ov_lat)
+    alpha = _latent_blend_weights(blend_lat, acc.device, 5)
+    mixed = acc[:, :, -blend_lat:] * (1.0 - alpha) + nxt[:, :, ov_lat - blend_lat:ov_lat] * alpha
+    return torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
+
+
+def blend_audio_latent_append(accumulated: torch.Tensor | None, next_audio: torch.Tensor | None,
+                              overlap_frames: int) -> torch.Tensor | None:
+    """Append stereo audio latent [1, 32, 2, T] onto accumulated with a short linear seam blend."""
+    if accumulated is None or next_audio is None:
+        return None
+    acc = validate_audio_latent(accumulated, "Accumulated audio latent").detach().cpu().float()
+    nxt = validate_audio_latent(next_audio, "Next audio latent").detach().cpu().float()
+    ov_at = overlap_audio_t(overlap_frames)
+    if nxt.shape[-1] <= ov_at:
+        raise H3Error(f"Next audio latent ({nxt.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
+    blend_at = min(ov_at, acc.shape[-1], 8)
+    if blend_at <= 0:
+        return torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
+    alpha = _latent_blend_weights(blend_at, acc.device, 4)
+    mixed = acc[..., -blend_at:] * (1.0 - alpha) + nxt[..., ov_at - blend_at:ov_at] * alpha
+    return torch.cat([acc[..., :-blend_at], mixed, nxt[..., ov_at:]], dim=-1).contiguous()
+
+
+def blend_video_latent_prepend(prev_latent: torch.Tensor, accumulated: torch.Tensor,
+                               overlap_frames: int) -> torch.Tensor:
+    """Prepend prev_latent [1, 24, T, H, W] before accumulated, keeping 5K + 2 phase alignment."""
+    prev = validate_video_latent(prev_latent, "Previous video latent").detach().cpu().float()
+    acc = validate_video_latent(accumulated, "Accumulated video latent").detach().cpu().float()
+    if prev.shape[3:] != acc.shape[3:]:
+        raise H3Error(
+            f"Cannot stitch video latents with mismatched spatial sizes: {tuple(prev.shape[3:])} vs {tuple(acc.shape[3:])}."
+        )
+    ov_lat = overlap_latent_t(overlap_frames)
+    check_phase_alignment(prev.shape[2], ov_lat)
+    if acc.shape[2] <= ov_lat:
+        raise H3Error(f"Accumulated video latent ({acc.shape[2]} frames) must exceed overlap ({ov_lat} frames).")
+    ov_start = prev.shape[2] - ov_lat
+    blend_lat = min(2, ov_lat)
+    alpha = _latent_blend_weights(blend_lat, prev.device, 5)
+    mixed = prev[:, :, ov_start:ov_start + blend_lat] * (1.0 - alpha) + acc[:, :, :blend_lat] * alpha
+    return torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
+
+
+def blend_audio_latent_prepend(prev_audio: torch.Tensor | None, accumulated: torch.Tensor | None,
+                               overlap_frames: int) -> torch.Tensor | None:
+    """Prepend stereo audio latent [1, 32, 2, T] before accumulated with a short linear seam blend."""
+    if prev_audio is None or accumulated is None:
+        return None
+    prev = validate_audio_latent(prev_audio, "Previous audio latent").detach().cpu().float()
+    acc = validate_audio_latent(accumulated, "Accumulated audio latent").detach().cpu().float()
+    ov_at = overlap_audio_t(overlap_frames)
+    if prev.shape[-1] <= ov_at:
+        raise H3Error(f"Previous audio latent ({prev.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
+    ov_start = prev.shape[-1] - ov_at
+    blend_at = min(ov_at, acc.shape[-1], 8)
+    if blend_at <= 0:
+        return torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
+    alpha = _latent_blend_weights(blend_at, prev.device, 4)
+    mixed = prev[..., ov_start:ov_start + blend_at] * (1.0 - alpha) + acc[..., :blend_at] * alpha
+    return torch.cat([prev[..., :ov_start], mixed, acc[..., blend_at:]], dim=-1).contiguous()
+
+
+def append_latent_window(acc_v: torch.Tensor | None, acc_a: torch.Tensor | None,
+                         next_v: torch.Tensor, next_a: torch.Tensor | None, *,
+                         overlap_frames: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Append a video/audio latent window onto an accumulated full-clip latent."""
+    if acc_v is None:
+        return next_v.detach().cpu().float().contiguous(), (
+            next_a.detach().cpu().float().contiguous() if next_a is not None else None
+        )
+    video = blend_video_latent_append(acc_v, next_v, overlap_frames)
+    audio = blend_audio_latent_append(acc_a, next_a, overlap_frames)
+    return video, audio
+
+
+def prepend_latent_window(acc_v: torch.Tensor | None, acc_a: torch.Tensor | None,
+                          prev_v: torch.Tensor, prev_a: torch.Tensor | None, *,
+                          overlap_frames: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Prepend an earlier video/audio latent window before an accumulated full-clip latent."""
+    if acc_v is None:
+        return prev_v.detach().cpu().float().contiguous(), (
+            prev_a.detach().cpu().float().contiguous() if prev_a is not None else None
+        )
+    video = blend_video_latent_prepend(prev_v, acc_v, overlap_frames)
+    audio = blend_audio_latent_prepend(prev_a, acc_a, overlap_frames)
+    return video, audio
+
+
+def window_spec_entry(start_lat: int, end_lat: int, *, overlap_frames: int = 0,
+                      prompt: str = "", seed: int = 0) -> dict:
+    """Build a serializable window metadata record for .h3full.safetensors."""
+    s_lat = int(start_lat)
+    e_lat = int(end_lat)
+    return {
+        "start_lat": s_lat,
+        "end_lat": e_lat,
+        "frames": pixel_frames(e_lat - s_lat),
+        "overlap_frames": int(overlap_frames),
+        "prompt": str(prompt or ""),
+        "seed": int(seed),
+    }
+
+
+def shift_window_specs(specs, delta_lat: int) -> list[dict]:
+    """Shift window_specs latent bounds by delta_lat when prepending or combining checkpoints."""
+    delta = int(delta_lat)
+    return [
+        {**dict(item), "start_lat": int(item["start_lat"]) + delta, "end_lat": int(item["end_lat"]) + delta}
+        for item in specs
+    ]
+
+
+def source_window_specs(source: ContinuationState) -> list[dict]:
+    """Return validated window_specs covering [0, total_lat), or a single full-span fallback."""
+    total_lat = int(source.video_latent.shape[2])
+    specs = list(source.window_specs or ())
+    if specs and int(specs[0]["start_lat"]) == 0 and int(specs[-1]["end_lat"]) == total_lat:
+        return [dict(item) for item in specs]
+    return [window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
+
+
 @dataclass
 class ContinuationSettings:
     """Validated continuation options from the H3 panel (or API)."""
@@ -725,6 +926,7 @@ class ContinuationSettings:
     window_prompts: str = ""
     direction: str = DIRECTION_FORWARD
     continue_to: str = ""
+    save_full_latent: bool = True
 
     @property
     def is_backward(self) -> bool:
@@ -757,8 +959,9 @@ class ContinuationSettings:
 
 def parse_settings(values) -> ContinuationSettings:
     """Build ContinuationSettings from the panel slice (defaults cleanly when API omits them)."""
+    padded = (list(values) + [None] * 10)[:10]
     (save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
-     window_prompts, direction, continue_to) = (list(values) + [None] * 9)[:9]
+     window_prompts, direction, continue_to, save_full_latent) = padded
     continue_from = extract_file_path(continue_from)
     win = 1 if windows in (None, "") else integer(windows, "Continuation windows")
     if not 1 <= win <= MAX_WINDOWS:
@@ -771,6 +974,7 @@ def parse_settings(values) -> ContinuationSettings:
     direction_norm = parse_direction(direction)
     continue_to = extract_file_path(continue_to) if direction_norm == DIRECTION_BRIDGE else ""
     save = bool(save_latent) or win > 1 or bool(continue_from) or bool(continue_to)
+    save_full = True if save_full_latent is None else bool(save_full_latent)
     return ContinuationSettings(
         save_latent=save,
         continue_from=continue_from,
@@ -781,6 +985,7 @@ def parse_settings(values) -> ContinuationSettings:
         window_prompts=str(window_prompts or ""),
         direction=direction_norm,
         continue_to=continue_to,
+        save_full_latent=save_full,
     )
 
 
@@ -896,7 +1101,8 @@ def _format_anchor_ready(
 
 
 def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end_latent,
-                            windows, overlap, crossfade, stitch_previous, window_prompts="") -> ContinuationSettings:
+                            windows, overlap, crossfade, stitch_previous, window_prompts="",
+                            save_full_latent=True) -> ContinuationSettings:
     """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent)."""
     s_mode = parse_anchor_mode(start_mode)
     e_mode = parse_anchor_mode(end_mode)
@@ -911,7 +1117,7 @@ def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end
         continue_from, continue_to = "", ""
     return parse_settings([
         save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
-        window_prompts, direction, continue_to,
+        window_prompts, direction, continue_to, save_full_latent,
     ])
 
 

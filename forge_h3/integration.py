@@ -5,6 +5,7 @@ Frames control into H3's length, give the sampler the packed video+audio noise, 
 """
 
 import json
+from dataclasses import replace as dc_replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -79,7 +80,9 @@ PANEL_CONTINUATION = slice(31, 40)
 # (start_mode, start_frame, end_mode, start_frame_scale, end_frame_scale)
 PANEL_ANCHORS = slice(40, 45)
 # then 2-Stage Video Latent Upscale and Veda/H3-Sparse Attention controls (ui_accel.py)
-PANEL_ACCEL = slice(45, 56)
+PANEL_ACCEL = slice(45, 57)
+# then Save full stitched latent (.h3full.safetensors) checkbox (ui_continuation.py), default True
+PANEL_CONT_SAVE_FULL = 57
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -269,6 +272,7 @@ def panel_better_sound(values) -> bool:
 
 def panel_continuation(values) -> extend.ContinuationSettings:
     """The panel's Continuation controls; derives direction from Start/End modes when PANEL_ANCHORS is present."""
+    save_full = True if len(values) <= PANEL_CONT_SAVE_FULL else (values[PANEL_CONT_SAVE_FULL] is not False)
     if len(values) > PANEL_CONTINUATION.stop:
         (save_latent, cont_from, windows, overlap, crossfade, stitch_previous,
          window_prompts, _direction, cont_to) = (list(values[PANEL_CONTINUATION]) + [None] * 9)[:9]
@@ -276,19 +280,24 @@ def panel_continuation(values) -> extend.ContinuationSettings:
         return extend.resolve_anchor_settings(
             start_mode, end_mode, save_latent, cont_from, cont_to,
             windows, overlap, crossfade, stitch_previous, window_prompts,
+            save_full_latent=save_full,
         )
-    return extend.parse_settings(values[PANEL_CONTINUATION])
+    raw = (list(values[PANEL_CONTINUATION]) + [None] * 9)[:9]
+    return extend.parse_settings([*raw, save_full])
 
 
 def panel_accel(values) -> dict:
     """Parse PANEL_ACCEL (2-Stage Video Latent Upscale and Veda/H3-Sparse Attention) with safe defaults."""
     raw = list(values[PANEL_ACCEL]) if len(values) > PANEL_ANCHORS.stop else []
     (hires_scale, attention_mode, hires_refiner, hires_steps, hires_strength, hires_keep_audio,
-     veda_sparsity, veda_ref_sparsity, veda_full_steps, veda_full_layers, veda_verbose) = (raw + [None] * 11)[:11]
+     veda_sparsity, veda_ref_sparsity, veda_full_steps, veda_full_layers, veda_verbose,
+     hires_source_latent) = (raw + [None] * 12)[:12]
     attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     if attn not in veda_bridge.ATTN_CHOICES:
         attn = veda_bridge.ATTN_DEFAULT
-    vh = video_hires.parse_settings((hires_scale, hires_refiner, hires_steps, hires_strength, hires_keep_audio))
+    vh = video_hires.parse_settings(
+        (hires_scale, hires_refiner, hires_steps, hires_strength, hires_keep_audio, hires_source_latent)
+    )
     veda_opts = veda_bridge.VedaOptions(
         video_sparsity=str(veda_sparsity or "trained"),
         ref_sparsity=str(veda_ref_sparsity or "trained"),
@@ -492,6 +501,10 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     p.h3_video_hires_draft = None
     p.h3_video_hires_files = None
     p.h3_video_hires_saved = None
+    p.h3_video_hires_source = None
+    p.h3_video_hires_windows = None
+    p.h3_video_hires_prompts = None
+    p.h3_continuation_full_result = None
     p.h3_attention_mode = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     p.h3_veda_options = veda_options
     info = select_h3(p)
@@ -592,8 +605,44 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     if guide:
         p.h3_guide = references.collect_guide(request.guide_index, request.frames, p.width, p.height, guide["video"],
                                               guide["audio"], guide["soundtrack"], ffmpeg)
+    is_from_latent = bool(
+        not still and not image_model and video_hires_settings is not None and video_hires_settings.is_from_latent
+    )
+    if is_from_latent:
+        raw_prompt = getattr(p, "prompt", "")
+        source_state, vh_windows = video_hires.validate_from_latent_request(
+            video_hires_settings,
+            request,
+            has_control=bool(control),
+            has_guide=p.h3_guide is not None,
+            overlap_frames=(continuation.overlap_frames if continuation is not None else extend.DEFAULT_OVERLAP_FRAMES),
+        )
+        request = dc_replace(request, frames=vh_windows[0].frames)
+        if continuation is not None and continuation.windows > 1:
+            print(
+                "[MiniMax H3] From latent ignores the Windows slider and uses the source latent's "
+                f"{len(vh_windows)} planned window(s)."
+            )
+            continuation = dc_replace(continuation, windows=1)
+        vh_prompts = video_hires.resolve_from_latent_prompts(raw_prompt, vh_windows)
+        p.prompt = vh_prompts[0]
+        if getattr(p, "all_prompts", None):
+            p.all_prompts = [vh_prompts[0] for _ in p.all_prompts]
+        regen_lora = None
+        if video_hires_settings.refiner == video_hires.REFINER_REGEN_2K:
+            regen_lora = detail.find_lora(lora_folders())
+            if regen_lora is None:
+                raise detail.missing_lora()
+        upscaler = detail.upscaler_path()
+        p.h3_video_hires = video_hires_settings
+        p.h3_video_hires_source = source_state
+        p.h3_video_hires_windows = vh_windows
+        p.h3_video_hires_prompts = vh_prompts
+        p.h3_video_hires_files = (upscaler, regen_lora)
+        p.h3_video_hires_draft = None
     continuation = continuation_runner.prepare_continuation_request(
-        p, request, continuation, is_img2img=is_img2img, soundtrack=soundtrack
+        p, request, continuation, is_img2img=is_img2img, soundtrack=soundtrack,
+        allow_inline_split=not is_from_latent,
     )
     if control:
         p.h3_controls = [collect_control(control, p.width, p.height, request.frames, ffmpeg)]
@@ -620,7 +669,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     p.h3_soundtrack_choice = soundtrack if p.h3_soundtrack is not None else None
     if image_model and not is_img2img:
         p.h3_detail = detail_plan(p, variant)
-    elif not still and video_hires_settings is not None and video_hires_settings.active:
+    elif not still and video_hires_settings is not None and video_hires_settings.active and not video_hires_settings.is_from_latent:
         draft_dims = video_hires.validate_request(
             video_hires_settings, request,
             has_control=bool(control), has_guide=p.h3_guide is not None,
@@ -748,11 +797,17 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
             # Hold the ending keyframe for the final window before prompt conditioning runs.
             p.h3_continuation_deferred_last = engine.last_frame
             engine.last_frame = None
+    vh = getattr(p, "h3_video_hires", None)
+    vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
+    vh_multi = bool(vh is not None and vh.is_from_latent and len(vh_windows) > 1)
+    if vh_multi and engine.last_frame is not None and p.h3_continuation_deferred_last is None:
+        p.h3_continuation_deferred_last = engine.last_frame
+        engine.last_frame = None
     if hasattr(engine, "set_capture_latents"):
-        engine.set_capture_latents(bool(continuation is not None and continuation.save_latent))
+        engine.set_capture_latents(bool((continuation is not None and continuation.save_latent) or vh_multi))
     if hasattr(engine, "set_guide_latents"):
         engine.set_guide_latents(cont_tail)
-    if continuation is not None and (cont_tail is not None or continuation.windows > 1):
+    if (continuation is not None and (cont_tail is not None or continuation.windows > 1)) or vh_multi:
         p.clear_prompt_cache()
     if continuation is not None:
         end_source = getattr(p, "h3_continuation_end_source", None)
@@ -927,7 +982,23 @@ def before_sampling(p, noise):
     vh_draft = getattr(p, "h3_video_hires_draft", None)
     base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
     p.h3_reserve_low_rank_fn = _reserve_low_rank
-    if vh is not None and vh_draft is not None and request.output == "Video":
+    if vh is not None and vh.is_from_latent and request.output == "Video":
+        vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
+        shape = engine.prepare(vh_windows[0].frames, request.width, request.height, int(p.seeds[0]))
+        upscaler_path, regen_lora = p.h3_video_hires_files
+        video_hires.install_from_latent_sampler(
+            p, request, vh,
+            source_state=p.h3_video_hires_source,
+            win0=vh_windows[0],
+            upscaler_path=upscaler_path,
+            regen_lora=regen_lora,
+            seed=int(p.seeds[0]),
+            setup_attention_fn=_set_sparse_attention,
+            reserve_video_fn=_reserve_video,
+            reserve_low_rank_fn=_reserve_low_rank,
+            base_unet=base_unet,
+        )
+    elif vh is not None and vh_draft is not None and request.output == "Video":
         draft_w, draft_h = vh_draft
         saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
         shape = engine.prepare(request.frames, draft_w, draft_h, int(p.seeds[0]))
@@ -1427,6 +1498,10 @@ def postprocess(p, processed):
         p.h3_continuation_deferred_first = None
         p.h3_continuation_end_source = None
         p.h3_continuation_end_head = None
+        p.h3_continuation_full_result = None
+        p.h3_video_hires_source = None
+        p.h3_video_hires_windows = None
+        p.h3_video_hires_prompts = None
         engine.release_generation()
 
 
@@ -1465,10 +1540,14 @@ def _write_video(p, processed, request, generation):
     end_source = getattr(p, "h3_continuation_end_source", None)
     last_video_latent = getattr(generation, "video_latent", None)
     last_audio_latent = getattr(generation, "audio_latent", None)
+    full_video_latent = None
+    full_audio_latent = None
+    full_window_specs = None
     last_seed = generation.seed
     completed_windows = 1
     was_interrupted = False
     checkpoint_path = extend.continuation_path_for(target)
+    full_checkpoint_path = extend.full_latent_path_for(target)
 
     video_roots = allowed_video_roots(shared.opts, target.parent)
     prev_video_path, prev_total_frames, end_video_path, end_total_frames = (
@@ -1477,12 +1556,43 @@ def _write_video(p, processed, request, generation):
         else ("", 0, "", 0)
     )
 
-    if continuation is not None and continuation.windows > 1:
+    vh = getattr(p, "h3_video_hires", None)
+    vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
+    if vh is not None and vh.is_from_latent and len(vh_windows) > 1:
+        upscaler_path, regen_lora = p.h3_video_hires_files
+        (frames, audio, last_video_latent, last_audio_latent,
+         full_video_latent, full_audio_latent, full_window_specs,
+         completed_windows, last_seed, was_interrupted) = video_hires.run_from_latent_windows(
+            p, request, vh, p.sd_model,
+            source_state=p.h3_video_hires_source,
+            windows=list(vh_windows),
+            prompts=list(getattr(p, "h3_video_hires_prompts", None) or [p.prompt] * len(vh_windows)),
+            first_frames=frames,
+            first_audio=audio,
+            first_video_latent=last_video_latent,
+            first_audio_latent=last_audio_latent,
+            upscaler_path=upscaler_path,
+            regen_lora=regen_lora,
+            crossfade_frames=(continuation.crossfade_frames if continuation is not None else extend.DEFAULT_CROSSFADE_FRAMES),
+            checkpoint_path=checkpoint_path,
+            full_checkpoint_path=full_checkpoint_path,
+            save_latent=bool(continuation is not None and continuation.save_latent),
+            save_full_latent=bool(continuation is None or continuation.save_full_latent),
+            prev_video_path=prev_video_path,
+            prev_total_frames=prev_total_frames,
+            setup_attention_fn=_set_sparse_attention,
+            reserve_video_fn=_reserve_video,
+            reserve_low_rank_fn=_reserve_low_rank,
+        )
+    elif continuation is not None and continuation.windows > 1:
         (frames, audio, last_video_latent, last_audio_latent,
          completed_windows, last_seed, was_interrupted) = _run_continuation_windows(
             p, request, continuation, p.sd_model, frames, audio, last_video_latent, last_audio_latent,
             checkpoint_path, prev_video_path=prev_video_path, prev_total_frames=prev_total_frames,
         )
+        full_res = getattr(p, "h3_continuation_full_result", None)
+        if full_res is not None:
+            full_video_latent, full_audio_latent, full_window_specs = full_res
 
     bridge_completed = bool(
         continuation is not None
@@ -1535,13 +1645,86 @@ def _write_video(p, processed, request, generation):
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
     elif continuation is not None and continuation.save_latent and last_video_latent is not None:
+        saved_frames = extend.pixel_frames(int(last_video_latent.shape[2]))
         saved_latent = extend.save_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
-            frames=request.frames, width=request.width, height=request.height,
+            frames=saved_frames, width=request.width, height=request.height,
             seed=last_seed, previous_video=final_video_path, window_index=saved_window_index,
             total_frames=total_frames,
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
+
+    saved_full_latent = ""
+    if continuation is not None and continuation.save_latent and continuation.save_full_latent:
+        if full_video_latent is not None and full_window_specs:
+            combined_v = full_video_latent
+            combined_a = full_audio_latent
+            combined_specs = [dict(item) for item in full_window_specs]
+        elif last_video_latent is not None:
+            combined_v = last_video_latent
+            combined_a = last_audio_latent
+            combined_specs = [
+                extend.window_spec_entry(
+                    0, int(last_video_latent.shape[2]),
+                    overlap_frames=0, prompt=p.prompt, seed=generation.seed,
+                )
+            ]
+        else:
+            combined_v = combined_a = None
+            combined_specs = []
+        if combined_v is not None:
+            if (
+                cont_source is not None
+                and continuation.stitch_previous
+                and (cont_source.width, cont_source.height) == (request.width, request.height)
+            ):
+                src_specs = extend.source_window_specs(cont_source)
+                ov_lat = extend.overlap_latent_t(continuation.overlap_frames)
+                if continuation.is_backward:
+                    combined_v, combined_a = extend.append_latent_window(
+                        combined_v, combined_a, cont_source.video_latent, cont_source.audio_latent,
+                        overlap_frames=continuation.overlap_frames,
+                    )
+                    delta = int(combined_v.shape[2]) - int(cont_source.video_latent.shape[2])
+                    shifted_src = extend.shift_window_specs(src_specs, delta)
+                    if shifted_src:
+                        shifted_src[0]["overlap_frames"] = continuation.overlap_frames
+                    combined_specs = [*combined_specs, *shifted_src]
+                else:
+                    combined_v, combined_a = extend.prepend_latent_window(
+                        combined_v, combined_a, cont_source.video_latent, cont_source.audio_latent,
+                        overlap_frames=continuation.overlap_frames,
+                    )
+                    delta = int(cont_source.video_latent.shape[2]) - ov_lat
+                    shifted_cur = extend.shift_window_specs(combined_specs, delta)
+                    if shifted_cur:
+                        shifted_cur[0]["overlap_frames"] = continuation.overlap_frames
+                    combined_specs = [*src_specs, *shifted_cur]
+            if (
+                stitched_end
+                and end_source is not None
+                and (end_source.width, end_source.height) == (request.width, request.height)
+            ):
+                end_specs = extend.source_window_specs(end_source)
+                combined_v, combined_a = extend.append_latent_window(
+                    combined_v, combined_a, end_source.video_latent, end_source.audio_latent,
+                    overlap_frames=continuation.overlap_frames,
+                )
+                delta = int(combined_v.shape[2]) - int(end_source.video_latent.shape[2])
+                shifted_end = extend.shift_window_specs(end_specs, delta)
+                if shifted_end:
+                    shifted_end[0]["overlap_frames"] = continuation.overlap_frames
+                combined_specs = [*combined_specs, *shifted_end]
+            if len(combined_specs) > 1 or completed_windows > 1 or bool(stitched_prev) or bool(stitched_end):
+                saved_full_latent = extend.save_checkpoint(
+                    full_checkpoint_path, combined_v, combined_a,
+                    frames=extend.pixel_frames(int(combined_v.shape[2])),
+                    width=request.width, height=request.height,
+                    seed=last_seed, previous_video=final_video_path,
+                    window_index=saved_window_index, total_frames=total_frames,
+                    is_full=True, window_specs=combined_specs,
+                )
+                processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
 
     sidecar = dict(prompt=p.prompt, negative_prompt=p.negative_prompt, seed=generation.seed, width=request.width,
                    height=request.height, frames=total_frames, fps=FPS, steps=p.steps, sampler=p.sampler_name,
@@ -1560,7 +1743,6 @@ def _write_video(p, processed, request, generation):
                                                     saved_window_index, direction=side_dir, end_video=stitched_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
-    vh = getattr(p, "h3_video_hires", None)
     if vh is not None and vh.active:
         sidecar["video_hires"] = vh.label()
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
@@ -1572,6 +1754,8 @@ def _write_video(p, processed, request, generation):
     h3_files = [final_video_path, str(sidecar_path)]
     if saved_latent:
         h3_files.append(saved_latent)
+    if saved_full_latent:
+        h3_files.append(saved_full_latent)
     processed.h3_video_path = final_video_path
     processed.h3_saved_files = h3_files
     processed.comments += f"H3 video saved to {output}\n"

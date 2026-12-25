@@ -137,10 +137,13 @@ class GradioSmoke(unittest.TestCase):
             self.assertEqual(panel.inputs[integration.PANEL_ACCEL], [
                 panel.hires_scale, panel.attention_mode, panel.hires_refiner, panel.hires_steps,
                 panel.hires_strength, panel.hires_keep_audio, panel.veda_sparsity, panel.veda_ref_sparsity,
-                panel.veda_full_steps, panel.veda_full_layers, panel.veda_verbose,
+                panel.veda_full_steps, panel.veda_full_layers, panel.veda_verbose, panel.hires_source_latent,
             ])
-            self.assertEqual(len(panel.inputs), integration.PANEL_ACCEL.stop)
-            self.assertEqual(len(panel.inputs), 56)
+            self.assertIs(panel.inputs[integration.PANEL_CONT_SAVE_FULL], panel.cont_save_full)
+            self.assertTrue(panel.cont_save_full.value)
+            self.assertFalse(panel.hires_source_latent.visible)
+            self.assertEqual(len(panel.inputs), integration.PANEL_CONT_SAVE_FULL + 1)
+            self.assertEqual(len(panel.inputs), 58)
             self.assertIs(sound, panel.better_sound)
             self.assertFalse(panel.better_sound.value)
             self.assertEqual((sound_value({"H3 Better sound": "on"}), sound_value({})), (True, None))

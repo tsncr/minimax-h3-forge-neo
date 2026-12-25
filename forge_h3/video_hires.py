@@ -10,19 +10,22 @@ latent is pinned untouched, and Stage 2 runs a short Euler refine pass at full r
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from . import detail
+from . import detail, extend
 from .contracts import FPS, H3Error
 from .native.layout import time_shift_sigma
 
 SCALE_OFF = "Off"
 SCALE_HALF = "0.5x"
 SCALE_06 = "0.6x"
-SCALE_CHOICES = (SCALE_OFF, SCALE_HALF, SCALE_06)
+SCALE_FROM_LATENT = "From latent"
+SCALE_CHOICES = (SCALE_OFF, SCALE_HALF, SCALE_06, SCALE_FROM_LATENT)
 SCALE_FACTORS = {SCALE_HALF: 0.5, SCALE_06: 0.6}
 
 REFINER_CURRENT = "Current model / LoRA"
@@ -38,6 +41,8 @@ MIN_STEPS = 1
 MAX_STEPS = 12
 MIN_STRENGTH = 0.05
 MAX_STRENGTH = 0.98
+# Safe per-window video token ceiling for Stage-2 refine (~124f @ 1664x1152, ~243f @ 1280x768).
+MAX_REFINE_VIDEO_TOKENS = 72_000
 
 # Wan2GP "H3 Regenerate 2K 2 Phases" curve at video flow shift 12.
 VIDEO_REGEN_SIGMAS = (0.909375, 0.857143, 0.666667)
@@ -55,10 +60,15 @@ class VideoHiresSettings:
     steps: int = DEFAULT_STEPS
     strength: float = DEFAULT_STRENGTH_CURRENT
     keep_audio: bool = True
+    source_latent: str = ""
+
+    @property
+    def is_from_latent(self) -> bool:
+        return self.scale == SCALE_FROM_LATENT
 
     @property
     def active(self) -> bool:
-        return self.scale in SCALE_FACTORS
+        return self.scale in SCALE_FACTORS or self.is_from_latent
 
     def label(self) -> str:
         ref = "regen2k" if self.refiner == REFINER_REGEN_2K else "current"
@@ -70,8 +80,9 @@ def default_strength_for(refiner: str) -> float:
 
 
 def parse_settings(values) -> VideoHiresSettings:
-    """Parse UI/API 2-stage settings tuple `(scale, refiner, steps, strength, keep_audio)`."""
-    scale_raw, refiner_raw, steps_raw, strength_raw, keep_audio_raw = (list(values) + [None] * 5)[:5]
+    """Parse UI/API 2-stage settings `(scale, refiner, steps, strength, keep_audio[, source_latent])`."""
+    padded = (list(values) + [None] * 6)[:6]
+    scale_raw, refiner_raw, steps_raw, strength_raw, keep_audio_raw, source_latent_raw = padded
     scale = str(scale_raw or SCALE_OFF)
     if scale not in SCALE_CHOICES:
         scale = SCALE_OFF
@@ -89,7 +100,15 @@ def parse_settings(values) -> VideoHiresSettings:
         strength = default_s
     strength = max(MIN_STRENGTH, min(MAX_STRENGTH, strength))
     keep_audio = True if keep_audio_raw is None else bool(keep_audio_raw)
-    return VideoHiresSettings(scale=scale, refiner=refiner, steps=steps, strength=strength, keep_audio=keep_audio)
+    source_latent = extend.extract_file_path(source_latent_raw)
+    return VideoHiresSettings(
+        scale=scale,
+        refiner=refiner,
+        steps=steps,
+        strength=strength,
+        keep_audio=keep_audio,
+        source_latent=source_latent,
+    )
 
 
 def draft_size(width: int, height: int, scale_label: str) -> tuple[int, int] | None:
@@ -233,6 +252,213 @@ def estimate_draft_tokens(frames: int, draft_w: int, draft_h: int) -> int:
     return video_tok + audio_tok + 1024
 
 
+@dataclass(frozen=True)
+class LatentUpscaleWindow:
+    """One phase-aligned refine window sliced from a saved .h3cont / .h3full latent."""
+
+    start_lat: int
+    end_lat: int
+    frames: int
+    overlap_frames: int = 0
+    prompt: str = ""
+    seed: int = 0
+
+
+def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int = MAX_REFINE_VIDEO_TOKENS) -> int:
+    """Maximum 5k + 2 latent frame length fitting within token_budget at target_w x target_h."""
+    w = max(32, int(target_w or 0))
+    h = max(32, int(target_h or 0))
+    tokens_per_lat = max(1, (h // 32) * (w // 32))
+    raw_t = max(12, int(token_budget) // tokens_per_lat)
+    k = max(2, (raw_t - 2) // 5)
+    return 5 * k + 2
+
+
+def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frames: int, *,
+                       first_overlap_frames: int = 0, prompt: str = "", seed: int = 0) -> list[LatentUpscaleWindow]:
+    """Split [start_lat, end_lat) into phase-aligned 5k + 2 windows each <= max_lat."""
+    span = end_lat - start_lat
+    if span <= max_lat:
+        return [
+            LatentUpscaleWindow(
+                start_lat=start_lat,
+                end_lat=end_lat,
+                frames=extend.pixel_frames(span),
+                overlap_frames=first_overlap_frames,
+                prompt=prompt,
+                seed=seed,
+            )
+        ]
+    ov_lat = extend.overlap_latent_t(overlap_frames)
+    if ov_lat >= max_lat:
+        ov_lat = 7 if max_lat > 7 else 2
+    stride = max(5, max_lat - ov_lat)
+    stride = max(5, (stride // 5) * 5)
+    chunks: list[LatentUpscaleWindow] = []
+    pos = start_lat
+    chunk_idx = 0
+    while True:
+        chunk_end = min(end_lat, pos + max_lat)
+        length = chunk_end - pos
+        if length < 2 or (length - 2) % 5 != 0:
+            # Clamp back onto 5k + 2 boundary.
+            k = max(2, (length - 2) // 5)
+            chunk_end = pos + 5 * k + 2
+            length = chunk_end - pos
+        chunks.append(
+            LatentUpscaleWindow(
+                start_lat=pos,
+                end_lat=chunk_end,
+                frames=extend.pixel_frames(length),
+                overlap_frames=(
+                    first_overlap_frames
+                    if chunk_idx == 0
+                    else extend.pixel_frames(chunks[-1].end_lat - pos)
+                ),
+                prompt=prompt,
+                seed=seed + chunk_idx,
+            )
+        )
+        if chunk_end >= end_lat:
+            break
+        next_pos = chunk_end - ov_lat
+        if next_pos <= pos:
+            next_pos = pos + 5
+        pos = (next_pos // 5) * 5
+        chunk_idx += 1
+    return chunks
+
+
+def _valid_stored_specs(specs, total_lat: int) -> bool:
+    if not specs:
+        return False
+    if int(specs[0]["start_lat"]) != 0 or int(specs[-1]["end_lat"]) != total_lat:
+        return False
+    prev_end = None
+    for idx, item in enumerate(specs):
+        s_lat = int(item["start_lat"])
+        e_lat = int(item["end_lat"])
+        length = e_lat - s_lat
+        if s_lat % 5 != 0 or length < 2 or (length - 2) % 5 != 0:
+            return False
+        if idx > 0 and prev_end is not None:
+            ov = prev_end - s_lat
+            if ov < 2 or (ov - 2) % 5 != 0:
+                return False
+        prev_end = e_lat
+    return True
+
+
+def plan_latent_upscale_windows(
+    source,
+    target_w: int,
+    target_h: int,
+    *,
+    overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
+    token_budget: int = MAX_REFINE_VIDEO_TOKENS,
+) -> list[LatentUpscaleWindow]:
+    """Plan phase-aligned Stage-2 refine windows for a ContinuationState or CheckpointSummary."""
+    if hasattr(source, "video_latent"):
+        total_lat = int(source.video_latent.shape[2])
+        raw_specs = extend.source_window_specs(source)
+    else:
+        total_lat = extend.latent_frames(int(source.frames))
+        stored = list(getattr(source, "window_specs", ()) or ())
+        if _valid_stored_specs(stored, total_lat):
+            raw_specs = [dict(item) for item in stored]
+        else:
+            raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
+
+    if not _valid_stored_specs(raw_specs, total_lat):
+        raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
+
+    max_lat = max_refine_latent_frames(target_w, target_h, token_budget)
+    planned: list[LatentUpscaleWindow] = []
+    for idx, spec in enumerate(raw_specs):
+        s_lat = int(spec["start_lat"])
+        e_lat = int(spec["end_lat"])
+        if idx == 0:
+            first_ov = 0
+        else:
+            prev_end = int(raw_specs[idx - 1]["end_lat"])
+            first_ov = extend.pixel_frames(prev_end - s_lat)
+        planned.extend(
+            _chunk_latent_span(
+                s_lat,
+                e_lat,
+                max_lat,
+                overlap_frames,
+                first_overlap_frames=first_ov,
+                prompt=str(spec.get("prompt") or ""),
+                seed=int(spec.get("seed", source.seed)),
+            )
+        )
+    return planned
+
+
+def resolve_from_latent_prompts(main_prompt: str, windows: list[LatentUpscaleWindow]) -> list[str]:
+    """Resolve per-window prompts for From latent mode (supports ---, empty restore, and pasted Window 1)."""
+    if not windows:
+        return [main_prompt or ""]
+    inline = extend.split_inline_prompts(main_prompt)
+    if len(inline) > 1:
+        out: list[str] = []
+        for idx in range(len(windows)):
+            out.append(inline[idx] if idx < len(inline) else out[-1])
+        return out
+    stripped = (main_prompt or "").strip()
+    has_stored = any(w.prompt.strip() for w in windows)
+    if not stripped and has_stored:
+        out = []
+        last = ""
+        for w in windows:
+            chosen = w.prompt.strip() or last
+            out.append(chosen)
+            if chosen:
+                last = chosen
+        return out
+    if len(windows) > 1 and windows[0].prompt.strip() and stripped == windows[0].prompt.strip():
+        return [w.prompt.strip() or main_prompt for w in windows]
+    return [main_prompt or ""] * len(windows)
+
+
+def slice_source_audio_latent(audio_latent: torch.Tensor | None, start_lat: int,
+                              win_frames: int) -> torch.Tensor | None:
+    """Slice a window's stereo audio latent aligned to start_lat (mod 5) and win_frames."""
+    if audio_latent is None:
+        return None
+    start_px = (int(start_lat) // 5) * 17
+    start_at = round(start_px / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+    win_at = round(int(win_frames) / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+    if win_at <= 0:
+        return None
+    end_at = min(int(audio_latent.shape[-1]), start_at + win_at)
+    sliced = audio_latent[:, :, :, start_at:end_at].detach().cpu().float()
+    if sliced.shape[-1] == 0:
+        return audio_latent[:, :, :, -1:].detach().cpu().float().repeat(1, 1, 1, win_at).contiguous()
+    if sliced.shape[-1] < win_at:
+        pad = win_at - sliced.shape[-1]
+        sliced = torch.cat([sliced, sliced[..., -1:].expand(-1, -1, -1, pad)], dim=-1)
+    return sliced.contiguous()
+
+
+def _check_anchor_size_for_from_latent(slot_label: str, path: str, target_w: int, target_h: int,
+                                       warnings: list[str]) -> None:
+    if not path:
+        return
+    try:
+        anchor = extend.inspect_checkpoint(path)
+    except H3Error as exc:
+        warnings.append(f"Invalid {slot_label} latent: {exc}")
+        return
+    if target_w > 0 and target_h > 0 and (anchor.width, anchor.height) != (target_w, target_h):
+        warnings.append(
+            f"{slot_label} latent ({anchor.width}×{anchor.height}) must match target size "
+            f"{target_w}×{target_h} to pin a high-res seam; to upscale both windows together, "
+            "load the combined `.h3full.safetensors` with Start anchor: None."
+        )
+
+
 def format_status_line(
     settings: VideoHiresSettings,
     frames: int,
@@ -243,6 +469,10 @@ def format_status_line(
     has_guide: bool = False,
     regen_lora_found: bool | None = None,
     has_start_latent: bool = False,
+    has_end_latent: bool = False,
+    start_latent_path: str = "",
+    end_latent_path: str = "",
+    overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
 ) -> tuple[str, list[str]]:
     """Build compact status summary and warnings for the prompt bar."""
     parts: list[str] = []
@@ -255,6 +485,35 @@ def format_status_line(
         w, h = int(width or 0), int(height or 0)
     except (TypeError, ValueError):
         w, h = 0, 0
+    if settings.is_from_latent:
+        if not settings.source_latent:
+            warnings.append("Select a `.h3full.safetensors` or `.h3cont.safetensors` file to upscale")
+        else:
+            try:
+                summary = extend.inspect_checkpoint(settings.source_latent)
+                planned = plan_latent_upscale_windows(summary, w, h, overlap_frames=overlap_frames)
+                audio_label = "audio" if summary.has_audio else "silent"
+                win_label = "1 window" if len(planned) == 1 else f"{len(planned)} windows"
+                parts.append(
+                    f"Source: {summary.width}×{summary.height}, {summary.frames}f "
+                    f"({summary.frames / FPS:.1f}s, {win_label}, {audio_label}) → "
+                    f"{settings.steps}-step refine @ {w}×{h}"
+                )
+                if w > 0 and h > 0 and (summary.width, summary.height) == (w, h):
+                    parts.append("same size — will refine without spatial upscale")
+            except H3Error as exc:
+                warnings.append(str(exc))
+        if has_control:
+            warnings.append("2-Stage is not compatible with Fun ControlNet")
+        if has_guide:
+            warnings.append("2-Stage is not compatible with Guide video/audio")
+        if has_start_latent:
+            _check_anchor_size_for_from_latent("Start", start_latent_path, w, h, warnings)
+        if has_end_latent:
+            _check_anchor_size_for_from_latent("End", end_latent_path, w, h, warnings)
+        if settings.refiner == REFINER_REGEN_2K and regen_lora_found is False:
+            warnings.append(f"Missing `{detail.LORA_STEM}.safetensors` (6.2 GB) in `models/Lora`")
+        return " · ".join(parts), warnings
     if w > 0 and h > 0:
         parts.append(f"{n_frames}f ({n_frames / FPS:.1f}s) @ {w}×{h}")
     if not settings.active:
@@ -283,7 +542,7 @@ def format_status_line(
 
 def validate_request(settings: VideoHiresSettings, request, *, has_control: bool, has_guide: bool) -> tuple[int, int] | None:
     """Validate 2-stage video settings and return `(draft_w, draft_h)` or None if disabled/no-op."""
-    if not settings.active:
+    if not settings.active or settings.is_from_latent:
         return None
     if request.output != "Video":
         return None
@@ -292,6 +551,28 @@ def validate_request(settings: VideoHiresSettings, request, *, has_control: bool
     if has_guide:
         raise H3Error("2-Stage video upscale is not compatible with Guide video/audio. Set 2-Stage to Off.")
     return draft_size(request.width, request.height, settings.scale)
+
+
+def validate_from_latent_request(
+    settings: VideoHiresSettings,
+    request,
+    *,
+    has_control: bool,
+    has_guide: bool,
+    overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
+) -> tuple[extend.ContinuationState, list[LatentUpscaleWindow]]:
+    """Validate `2-Stage: From latent`, load source checkpoint, and plan refine windows."""
+    if has_control:
+        raise H3Error("2-Stage From latent is not compatible with Fun ControlNet. Set 2-Stage to Off.")
+    if has_guide:
+        raise H3Error("2-Stage From latent is not compatible with Guide video/audio. Set 2-Stage to Off.")
+    if not settings.source_latent:
+        raise H3Error("2-Stage From latent requires a .h3full.safetensors or .h3cont.safetensors file.")
+    source = extend.load_checkpoint(settings.source_latent)
+    planned = plan_latent_upscale_windows(
+        source, request.width, request.height, overlap_frames=overlap_frames
+    )
+    return source, planned
 
 
 def prepare_stage1_state(engine, p, draft_w: int, draft_h: int):
@@ -342,6 +623,157 @@ def _extract_captured_conditioning(call: dict):
     return cur_c, cur_uc, image_cond
 
 
+def _upscale_or_copy(video_latent: torch.Tensor, target_h_lat: int, target_w_lat: int,
+                     upscaler_path: str) -> torch.Tensor:
+    """Upscale video_latent via LatentUpscaler3D, or return a float32 CPU copy if already at target size."""
+    if video_latent.shape[-2] == target_h_lat and video_latent.shape[-1] == target_w_lat:
+        return video_latent.detach().cpu().float().contiguous()
+    return detail.upscale_latent(video_latent, target_h_lat, target_w_lat, upscaler_path)
+
+
+def _select_refine_unet(engine, settings: VideoHiresSettings, base_unet) -> None:
+    if settings.refiner == REFINER_REGEN_2K:
+        orig_unet = getattr(getattr(engine, "forge_objects_original", None), "unet", None)
+        if orig_unet is not None:
+            engine.forge_objects.unet = orig_unet
+        elif base_unet is not None:
+            engine.forge_objects.unet = base_unet
+    elif base_unet is not None:
+        engine.forge_objects.unet = base_unet
+
+
+def _prepare_refine_audio(engine, win_audio: torch.Tensor | None, dtype: torch.dtype,
+                          keep_audio: bool) -> torch.Tensor:
+    audio_shape = engine.generation.shapes.audio
+    if win_audio is None or not win_audio.numel() or len(audio_shape) < 4 or audio_shape[-1] <= 0:
+        return torch.zeros(audio_shape, dtype=dtype)
+    audio = win_audio.detach().cpu().float()
+    expected_t = int(audio_shape[-1])
+    if audio.shape[-1] > expected_t:
+        audio = audio[..., :expected_t]
+    elif audio.shape[-1] < expected_t:
+        pad = expected_t - audio.shape[-1]
+        audio = torch.cat([audio, audio[..., -1:].expand(-1, -1, -1, pad)], dim=-1)
+    if keep_audio:
+        engine.generation.pinned_audio = audio
+    return (audio * engine.generation.audio_scale).to(dtype)
+
+
+def _run_single_stage2_refine(
+    p,
+    engine,
+    settings: VideoHiresSettings,
+    *,
+    upscaled_video: torch.Tensor,
+    win_audio: torch.Tensor | None,
+    frames: int,
+    final_w: int,
+    final_h: int,
+    seed: int,
+    regen_lora: str | None,
+    base_unet,
+    cur_c,
+    cur_uc,
+    image_cond,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn=None,
+    init_dev,
+    init_dtype,
+    prepare_engine: bool = True,
+    shape=None,
+):
+    """Run one Stage-2 Euler refine pass on an upscaled video latent (shared by 2-Stage & From latent)."""
+    from modules import rng, sd_samplers, shared
+
+    from .native import patches
+
+    prev_unet = engine.forge_objects.unet
+    prev_shift_v, prev_shift_a = engine.video_shift, engine.audio_shift
+    try:
+        _select_refine_unet(engine, settings, base_unet)
+        if prepare_engine:
+            shape = engine.prepare(frames, final_w, final_h, seed)
+        else:
+            dm = getattr(getattr(engine.forge_objects.unet, "model", None), "diffusion_model", None)
+            if dm is not None:
+                dm.generation = engine.generation
+            if shape is None:
+                shape = (1, 1, engine.generation.shapes.video_size + (
+                    math.prod(engine.generation.shapes.audio[1:])
+                    if len(engine.generation.shapes.audio) >= 4 else 0
+                ))
+
+        p_s2 = copy.copy(p)
+        if settings.refiner == REFINER_REGEN_2K:
+            p_s2.cfg_scale = 1.0
+
+        audio_scaled = _prepare_refine_audio(engine, win_audio, upscaled_video.dtype, settings.keep_audio)
+        setup_attention_fn(p)
+        if settings.refiner == REFINER_REGEN_2K:
+            if not regen_lora:
+                raise detail.missing_lora()
+            detail.apply_lora(engine, regen_lora)
+        if reserve_low_rank_fn is not None:
+            reserve_low_rank_fn(p_s2)
+        reserve_video_fn(p_s2)
+
+        packed_init = engine.generation.shapes.pack(upscaled_video, audio_scaled)
+        pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+        sigmas = build_stage2_sigmas(
+            settings.refiner, settings.steps, settings.strength, engine.video_shift, pdd_heads=pdd_heads
+        )
+        s2_steps = len(sigmas)
+
+        p_s2.width = final_w
+        p_s2.height = final_h
+        p_s2.steps = s2_steps
+        p_s2.denoising_strength = 0.99
+        p_s2.sampler_name = "Euler"
+        p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
+        p_s2.seeds = [seed]
+        p_s2.rng = rng.ImageRNG(
+            shape, [seed],
+            subseeds=getattr(p, "subseeds", None),
+            subseed_strength=getattr(p, "subseed_strength", 0.0),
+            seed_resize_from_h=getattr(p, "seed_resize_from_h", -1),
+            seed_resize_from_w=getattr(p, "seed_resize_from_w", -1),
+        )
+        stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
+        packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
+        p_s2.init_latent = packed_dev
+
+        sampler = sd_samplers.create_sampler("Euler", engine)
+        if settings.refiner == REFINER_CURRENT and pdd_block_count(pdd_heads):
+            prefix = f"[MiniMax H3] 2-Stage refine (PDD {pdd_heads}-head, last {s2_steps} trained blocks):"
+        else:
+            prefix = "[MiniMax H3] 2-Stage refine:"
+        audio_tag = " (audio pinned)" if (settings.keep_audio and getattr(engine.generation, "pinned_audio", None) is not None) else ""
+        print(
+            f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
+            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}"
+        )
+        patches.begin_sampling()
+        try:
+            refined = sampler.sample_img2img(
+                p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
+                steps=s2_steps, image_conditioning=image_cond,
+            )
+        finally:
+            patches.end_sampling()
+        if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+            return None
+        return refined
+    finally:
+        engine.forge_objects.unet = prev_unet
+        engine.set_flow_shifts(prev_shift_v, prev_shift_a)
+        if engine.generation is not None:
+            veda = getattr(engine.generation, "veda", None)
+            if veda is not None and hasattr(veda, "finish"):
+                veda.finish()
+        # Keep pinned_audio on engine.generation until decode_first_stage finishes reading it.
+
+
 def make_stage2_hook(
     p,
     request,
@@ -362,9 +794,7 @@ def make_stage2_hook(
     """Build the single-shot `engine.stage2_hook(engine, stage1_samples)` callback for Stage 2 refine."""
 
     def hook(engine, stage1_samples):
-        from modules import rng, sd_samplers, shared
-
-        from .native import patches
+        from modules import shared
 
         if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
             restore_full_res_state(engine, saved_state)
@@ -384,105 +814,359 @@ def make_stage2_hook(
             f"[MiniMax H3] 2-Stage upscale: {draft_w}x{draft_h} -> {final_w}x{final_h} "
             f"({draft_video.shape[2]} latent frames)"
         )
-        upscaled_video = detail.upscale_latent(draft_video, target_h_lat, target_w_lat, upscaler_path)
+        upscaled_video = _upscale_or_copy(draft_video, target_h_lat, target_w_lat, upscaler_path)
 
         stage1_veda = getattr(stage1_gen, "veda", None)
         if stage1_veda is not None and hasattr(stage1_veda, "finish"):
             stage1_veda.finish()
 
-        prev_unet = engine.forge_objects.unet
-        prev_shift_v, prev_shift_a = engine.video_shift, engine.audio_shift
-        try:
-            restore_full_res_state(engine, saved_state)
-            if settings.refiner == REFINER_REGEN_2K:
-                orig_unet = getattr(getattr(engine, "forge_objects_original", None), "unet", None)
-                if orig_unet is not None:
-                    engine.forge_objects.unet = orig_unet
-                elif base_unet is not None:
-                    engine.forge_objects.unet = base_unet
-            elif base_unet is not None:
-                engine.forge_objects.unet = base_unet
-            shape = engine.prepare(request.frames, final_w, final_h, seed)
-            if settings.keep_audio and draft_audio.numel():
-                engine.generation.pinned_audio = draft_audio.detach().cpu().float()
+        restore_full_res_state(engine, saved_state)
+        if cond_override is not None:
+            cur_c, cur_uc, image_cond = cond_override
+        else:
+            call = getattr(p, "h3_continuation_sample_call", None)
+            if not call:
+                raise H3Error("2-Stage refine could not capture Forge's conditioning from Stage 1.")
+            cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
 
-            p_s2 = copy.copy(p)
-            if settings.refiner == REFINER_REGEN_2K:
-                p_s2.cfg_scale = 1.0
-
-            setup_attention_fn(p)
-            if settings.refiner == REFINER_REGEN_2K:
-                if not regen_lora:
-                    raise detail.missing_lora()
-                detail.apply_lora(engine, regen_lora)
-            if reserve_low_rank_fn is not None:
-                reserve_low_rank_fn(p_s2)
-            reserve_video_fn(p_s2)
-
-            audio_scaled = (draft_audio * engine.generation.audio_scale).to(upscaled_video.dtype)
-            packed_init = engine.generation.shapes.pack(upscaled_video, audio_scaled)
-
-            pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
-            sigmas = build_stage2_sigmas(
-                settings.refiner, settings.steps, settings.strength, engine.video_shift, pdd_heads=pdd_heads
-            )
-            s2_steps = len(sigmas)
-            if cond_override is not None:
-                cur_c, cur_uc, image_cond = cond_override
-            else:
-                call = getattr(p, "h3_continuation_sample_call", None)
-                if not call:
-                    raise H3Error("2-Stage refine could not capture Forge's conditioning from Stage 1.")
-                cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
-
-            p_s2.width = final_w
-            p_s2.height = final_h
-            p_s2.steps = s2_steps
-            p_s2.denoising_strength = 0.99
-            p_s2.sampler_name = "Euler"
-            p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
-            p_s2.seeds = [seed]
-            p_s2.rng = rng.ImageRNG(
-                shape, [seed],
-                subseeds=getattr(p, "subseeds", None),
-                subseed_strength=getattr(p, "subseed_strength", 0.0),
-                seed_resize_from_h=getattr(p, "seed_resize_from_h", -1),
-                seed_resize_from_w=getattr(p, "seed_resize_from_w", -1),
-            )
-            init_dev = stage1_samples.device
-            init_dtype = stage1_samples.dtype
-            stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
-            packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
-            p_s2.init_latent = packed_dev
-
-            sampler = sd_samplers.create_sampler("Euler", engine)
-            if settings.refiner == REFINER_CURRENT and pdd_block_count(pdd_heads):
-                prefix = f"[MiniMax H3] 2-Stage refine (PDD {pdd_heads}-head, last {s2_steps} trained blocks):"
-            else:
-                prefix = "[MiniMax H3] 2-Stage refine:"
-            print(
-                f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
-                f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
-                + (" (audio pinned)" if settings.keep_audio else "")
-            )
-            patches.begin_sampling()
-            try:
-                refined = sampler.sample_img2img(
-                    p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                    steps=s2_steps, image_conditioning=image_cond,
-                )
-            finally:
-                patches.end_sampling()
-            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
-                return None
-            return refined
-        finally:
-            engine.forge_objects.unet = prev_unet
-            engine.set_flow_shifts(prev_shift_v, prev_shift_a)
-            if engine.generation is not None:
-                veda = getattr(engine.generation, "veda", None)
-                if veda is not None and hasattr(veda, "finish"):
-                    veda.finish()
-            # Note: keep pinned_audio on engine.generation until decode_first_stage finishes reading it.
+        return _run_single_stage2_refine(
+            p,
+            engine,
+            settings,
+            upscaled_video=upscaled_video,
+            win_audio=draft_audio,
+            frames=request.frames,
+            final_w=final_w,
+            final_h=final_h,
+            seed=seed,
+            regen_lora=regen_lora,
+            base_unet=base_unet,
+            cur_c=cur_c,
+            cur_uc=cur_uc,
+            image_cond=image_cond,
+            setup_attention_fn=setup_attention_fn,
+            reserve_video_fn=reserve_video_fn,
+            reserve_low_rank_fn=reserve_low_rank_fn,
+            init_dev=stage1_samples.device,
+            init_dtype=stage1_samples.dtype,
+            prepare_engine=True,
+        )
 
     return hook
+
+
+def install_from_latent_sampler(
+    p,
+    request,
+    settings: VideoHiresSettings,
+    *,
+    source_state: extend.ContinuationState,
+    win0: LatentUpscaleWindow,
+    upscaler_path: str,
+    regen_lora: str | None,
+    seed: int,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn=None,
+    base_unet=None,
+) -> None:
+    """Wrap Forge's sampler for Window 0 so Stage 1 is skipped and Stage 2 refines source_state directly."""
+    sampler = getattr(p, "sampler", None)
+    if sampler is None:
+        raise H3Error("2-Stage From latent could not access Forge's sampler.")
+    originals = {name: getattr(sampler, name) for name in ("sample", "sample_img2img") if hasattr(sampler, name)}
+    if not originals:
+        raise H3Error("2-Stage From latent could not hook Forge's sampler.")
+
+    def _restore_all():
+        for name, orig in originals.items():
+            setattr(sampler, name, orig)
+
+    def _make_wrapper(name):
+        def wrapped(*args, **kwargs):
+            _restore_all()
+            call = {
+                "kind": name, "fn": originals[name], "args": args, "kwargs": kwargs,
+                "sampler": sampler, "restore": None, "restore_map": None,
+            }
+            p.h3_continuation_sample_call = call
+            cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
+            is_img2img = name == "sample_img2img"
+            init_ref = (
+                (args[2] if len(args) > 2 else kwargs.get("noise"))
+                if is_img2img
+                else (args[1] if len(args) > 1 else kwargs.get("x"))
+            )
+            if init_ref is None:
+                init_ref = getattr(p, "modified_noise", None)
+            if init_ref is None:
+                raise H3Error("2-Stage From latent could not read device/dtype from Forge's sampler.")
+            engine = p.sd_model
+            final_w, final_h = request.width, request.height
+            target_h_lat, target_w_lat = final_h // 16, final_w // 16
+            win_video = source_state.video_latent[:, :, win0.start_lat:win0.end_lat]
+            win_audio = slice_source_audio_latent(source_state.audio_latent, win0.start_lat, win0.frames)
+            action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
+            print(
+                f"[MiniMax H3] From latent {action} window 1: "
+                f"{source_state.width}x{source_state.height} -> {final_w}x{final_h} "
+                f"({win_video.shape[2]} latent frames)"
+            )
+            upscaled_video = _upscale_or_copy(win_video, target_h_lat, target_w_lat, upscaler_path)
+            shape = (1, 1, engine.generation.shapes.video_size + (
+                math.prod(engine.generation.shapes.audio[1:])
+                if len(engine.generation.shapes.audio) >= 4 else 0
+            ))
+            refined = _run_single_stage2_refine(
+                p,
+                engine,
+                settings,
+                upscaled_video=upscaled_video,
+                win_audio=win_audio,
+                frames=win0.frames,
+                final_w=final_w,
+                final_h=final_h,
+                seed=seed,
+                regen_lora=regen_lora,
+                base_unet=base_unet,
+                cur_c=cur_c,
+                cur_uc=cur_uc,
+                image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_ref.device,
+                init_dtype=init_ref.dtype,
+                prepare_engine=False,
+                shape=shape,
+            )
+            if refined is None:
+                return torch.zeros_like(init_ref)
+            return refined
+
+        return wrapped
+
+    p.h3_continuation_sample_call = {
+        "kind": None, "fn": None, "args": (), "kwargs": {},
+        "sampler": sampler, "restore": originals.get("sample"), "restore_map": originals,
+    }
+    for name in originals:
+        setattr(sampler, name, _make_wrapper(name))
+
+
+def run_from_latent_windows(
+    p,
+    request,
+    settings: VideoHiresSettings,
+    engine,
+    *,
+    source_state: extend.ContinuationState,
+    windows: list[LatentUpscaleWindow],
+    prompts: list[str],
+    first_frames,
+    first_audio,
+    first_video_latent,
+    first_audio_latent,
+    upscaler_path: str,
+    regen_lora: str | None,
+    crossfade_frames: int,
+    checkpoint_path: str | Path,
+    full_checkpoint_path: str | Path,
+    save_latent: bool,
+    save_full_latent: bool,
+    prev_video_path: str = "",
+    prev_total_frames: int = 0,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn=None,
+):
+    """Refine and chain Windows 2..N of a `2-Stage: From latent` job, pinning each refined high-res tail."""
+    from modules import shared
+
+    from . import continuation_runner
+
+    call = getattr(p, "h3_continuation_sample_call", None)
+    if not call:
+        raise H3Error("2-Stage From latent could not capture conditioning from Window 1.")
+    cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
+    is_img2img = call.get("kind") == "sample_img2img"
+    orig_args = list(call.get("args") or ())
+    orig_kwargs = dict(call.get("kwargs") or {})
+    init_ref = (
+        (orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("noise"))
+        if is_img2img
+        else (orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x"))
+    )
+    if init_ref is None:
+        init_ref = getattr(p, "modified_noise", None)
+    if init_ref is None:
+        raise H3Error("2-Stage From latent could not read device/dtype from Window 1.")
+
+    base_seed = int(engine.generation.seed)
+    acc_frames, acc_audio = first_frames, first_audio
+    last_video_latent, last_audio_latent = first_video_latent, first_audio_latent
+    full_video_latent = first_video_latent.detach().cpu().float().contiguous() if first_video_latent is not None else None
+    full_audio_latent = first_audio_latent.detach().cpu().float().contiguous() if first_audio_latent is not None else None
+    first_lat_t = int(first_video_latent.shape[2]) if first_video_latent is not None else (windows[0].end_lat - windows[0].start_lat)
+    refined_specs = [extend.window_spec_entry(0, first_lat_t, overlap_frames=0, prompt=prompts[0], seed=base_seed)]
+
+    completed = 1
+    was_interrupted = False
+    last_seed = base_seed
+    deferred_last = getattr(p, "h3_continuation_deferred_last", None)
+    deferred_end_head = getattr(p, "h3_continuation_end_head", None)
+    cont_source = getattr(p, "h3_continuation_source", None)
+    continuation = getattr(p, "h3_continuation", None)
+    base_window_index = cont_source.window_index if cont_source is not None else 0
+    prev_prompt = prompts[0]
+    prev_has_first = engine.first_frame is not None
+    prev_has_last = engine.last_frame is not None
+    orig_guide = getattr(engine, "guide", None)
+    base_unet = (
+        engine.forge_objects.unet
+        if getattr(engine, "forge_objects", None) is not None and getattr(engine.forge_objects, "unet", None) is not None
+        else None
+    )
+    final_w, final_h = request.width, request.height
+    target_h_lat, target_w_lat = final_h // 16, final_w // 16
+
+    if save_latent and last_video_latent is not None:
+        extend.save_checkpoint(
+            checkpoint_path, last_video_latent, last_audio_latent,
+            frames=windows[0].frames, width=final_w, height=final_h,
+            seed=base_seed, previous_video=prev_video_path, window_index=base_window_index + 1,
+            total_frames=prev_total_frames + len(acc_frames),
+        )
+
+    try:
+        for idx in range(1, len(windows)):
+            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+                was_interrupted = True
+                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                break
+            win = windows[idx]
+            is_last = idx == len(windows) - 1
+            win_prompt = prompts[idx]
+            win_seed = int(win.seed) if win.seed else (base_seed + idx)
+            if base_unet is not None:
+                engine.forge_objects.unet = base_unet
+
+            tail_guide = extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
+            is_bridge = bool(continuation is not None and continuation.is_bridge and deferred_end_head is not None)
+            guide_latents = [tail_guide, deferred_end_head] if (is_bridge and is_last) else tail_guide
+            engine.first_frame = None
+            engine.last_frame = deferred_last if is_last else None
+            if hasattr(engine, "set_guide"):
+                engine.set_guide(None)
+            else:
+                engine.guide = None
+            engine.set_guide_latents(guide_latents)
+            engine.set_capture_latents(True)
+
+            has_first = engine.first_frame is not None
+            has_last = engine.last_frame is not None
+            images_changed = has_first != prev_has_first or has_last != prev_has_last
+            if win_prompt != prev_prompt or images_changed:
+                cur_c = continuation_runner.encode_window_conditioning(p, engine, win_prompt, negative=False)
+                if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
+                    cur_uc = continuation_runner.encode_window_conditioning(
+                        p, engine, getattr(p, "negative_prompt", ""), negative=True
+                    )
+                prev_prompt, prev_has_first, prev_has_last = win_prompt, has_first, has_last
+
+            win_video = source_state.video_latent[:, :, win.start_lat:win.end_lat]
+            win_audio = slice_source_audio_latent(source_state.audio_latent, win.start_lat, win.frames)
+            action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
+            print(
+                f"[MiniMax H3] From latent {action} window {idx + 1}/{len(windows)}: "
+                f"{source_state.width}x{source_state.height} -> {final_w}x{final_h}, "
+                f"{win.frames}f, overlap {win.overlap_frames}f"
+            )
+            upscaled_video = _upscale_or_copy(win_video, target_h_lat, target_w_lat, upscaler_path)
+            refined = _run_single_stage2_refine(
+                p,
+                engine,
+                settings,
+                upscaled_video=upscaled_video,
+                win_audio=win_audio,
+                frames=win.frames,
+                final_w=final_w,
+                final_h=final_h,
+                seed=win_seed,
+                regen_lora=regen_lora,
+                base_unet=base_unet,
+                cur_c=cur_c,
+                cur_uc=cur_uc,
+                image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_ref.device,
+                init_dtype=init_ref.dtype,
+                prepare_engine=True,
+            )
+            if refined is None or getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+                was_interrupted = True
+                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                break
+            engine.decode_first_stage(refined)
+            gen = engine.generation
+            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False) or gen.frames is None:
+                was_interrupted = True
+                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                break
+            win_frames = continuation_runner.frames_to_uint8(gen.frames)
+            win_audio_np = continuation_runner.waveform_to_numpy(gen.waveform) if request.include_audio else None
+            acc_frames, acc_audio = extend.append_window(
+                acc_frames, acc_audio, win_frames, win_audio_np,
+                overlap_frames=win.overlap_frames,
+                crossfade_frames=crossfade_frames,
+            )
+            last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
+            last_seed = win_seed
+            completed += 1
+            if last_video_latent is not None:
+                full_video_latent, full_audio_latent = extend.append_latent_window(
+                    full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
+                    overlap_frames=win.overlap_frames,
+                )
+                end_lat = int(full_video_latent.shape[2])
+                win_lat_t = int(last_video_latent.shape[2])
+                refined_specs.append(
+                    extend.window_spec_entry(
+                        end_lat - win_lat_t, end_lat,
+                        overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
+                    )
+                )
+                if save_latent:
+                    extend.save_checkpoint(
+                        checkpoint_path, last_video_latent, last_audio_latent,
+                        frames=win.frames, width=final_w, height=final_h,
+                        seed=win_seed, previous_video=prev_video_path,
+                        window_index=base_window_index + completed,
+                        total_frames=prev_total_frames + len(acc_frames),
+                    )
+                if save_latent and save_full_latent and full_video_latent is not None:
+                    extend.save_checkpoint(
+                        full_checkpoint_path, full_video_latent, full_audio_latent,
+                        frames=extend.pixel_frames(int(full_video_latent.shape[2])),
+                        width=final_w, height=final_h,
+                        seed=win_seed, previous_video=prev_video_path,
+                        window_index=base_window_index + completed,
+                        total_frames=prev_total_frames + len(acc_frames),
+                        is_full=True, window_specs=refined_specs,
+                    )
+    finally:
+        if base_unet is not None:
+            engine.forge_objects.unet = base_unet
+        if orig_guide is not None:
+            if hasattr(engine, "set_guide"):
+                engine.set_guide(orig_guide)
+            else:
+                engine.guide = orig_guide
+
+    return (
+        acc_frames, acc_audio, last_video_latent, last_audio_latent,
+        full_video_latent, full_audio_latent, refined_specs,
+        completed, last_seed, was_interrupted,
+    )

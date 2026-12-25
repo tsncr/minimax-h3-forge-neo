@@ -71,7 +71,7 @@ class ContinuationFields:
                     start_hidden(self.start_img2img_note)
                     self.cont_from = gr.File(
                         file_types=[".safetensors"],
-                        label="Start latent (.h3cont.safetensors)",
+                        label="Start latent (.h3cont / .h3full.safetensors)",
                         visible=False, elem_id=f"{self.tab}_h3_cont_from",
                     )
                     start_hidden(self.cont_from)
@@ -94,7 +94,7 @@ class ContinuationFields:
                     start_hidden(self.end_frame_scale)
                     self.cont_to = gr.File(
                         file_types=[".safetensors"],
-                        label="End latent (.h3cont.safetensors)",
+                        label="End latent (.h3cont / .h3full.safetensors)",
                         visible=False, elem_id=f"{self.tab}_h3_cont_to",
                     )
                     start_hidden(self.cont_to)
@@ -110,6 +110,13 @@ class ContinuationFields:
             start_hidden(self.continuation_accordion)
             gr.Markdown("Start/End frames or latents, **Save continuation latent**, and **Stitch with previous MP4** "
                         "live in the H3 bar under the prompt. Tune multi-window chaining and seam blending below.")
+            self.cont_save_full = gr.Checkbox(
+                value=True,
+                label="Save full stitched latent (.h3full.safetensors)",
+                info="For multi-window or stitched continuations, also saves the entire combined clip latent "
+                     "(with per-window prompts) so you can upscale + refine the full clip in a separate step.",
+                elem_id=f"{self.tab}_h3_cont_save_full",
+            )
             with gr.Row():
                 self.cont_windows = gr.Slider(minimum=1, maximum=extend.MAX_WINDOWS, step=1, value=1,
                                               label="Windows", elem_id=f"{self.tab}_h3_cont_windows")

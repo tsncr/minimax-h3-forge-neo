@@ -17,11 +17,12 @@ def _check_checkpoint_size(source, request, prefix: str, *, verb: str = "continu
         )
 
 
-def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, soundtrack):
+def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, soundtrack,
+                                 allow_inline_split: bool = True):
     """Resolve inline '---' prompts, validate continuation settings, and load Start/End latents onto `p`."""
     inline_split = False
     first_prompt = None
-    if request.output == "Video":
+    if request.output == "Video" and allow_inline_split:
         base_cont = continuation if continuation is not None else extend.ContinuationSettings()
         resolved_cont, first_prompt, inline_split = extend.resolve_inline_prompts(base_cont, getattr(p, "prompt", ""))
         if inline_split:
@@ -263,6 +264,23 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
     base_seed = int(engine.generation.seed)
     acc_frames, acc_audio = first_frames, first_audio
     last_video_latent, last_audio_latent = first_video_latent, first_audio_latent
+    full_video_latent = (
+        first_video_latent.detach().cpu().float().contiguous() if first_video_latent is not None else None
+    )
+    full_audio_latent = (
+        first_audio_latent.detach().cpu().float().contiguous() if first_audio_latent is not None else None
+    )
+    first_lat_t = (
+        int(first_video_latent.shape[2]) if first_video_latent is not None else extend.latent_frames(request.frames)
+    )
+    window_specs = [extend.window_spec_entry(0, first_lat_t, overlap_frames=0, prompt=prompts[0], seed=base_seed)]
+    ckpt_path_obj = Path(checkpoint_path)
+    if ckpt_path_obj.name.lower().endswith(extend.SUFFIX.lower()):
+        full_checkpoint_path = extend.full_latent_path_for(
+            ckpt_path_obj.with_name(ckpt_path_obj.name[:-len(extend.SUFFIX)] + ".mp4")
+        )
+    else:
+        full_checkpoint_path = ckpt_path_obj.with_name(ckpt_path_obj.stem + extend.FULL_SUFFIX)
     completed = 1
     was_interrupted = False
     deferred_last = getattr(p, "h3_continuation_deferred_last", None)
@@ -411,6 +429,33 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             completed += 1
             if last_video_latent is not None:
+                if is_backward:
+                    full_video_latent, full_audio_latent = extend.prepend_latent_window(
+                        full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
+                        overlap_frames=continuation.overlap_frames,
+                    )
+                    ov_lat = extend.overlap_latent_t(continuation.overlap_frames)
+                    win_lat_t = int(last_video_latent.shape[2])
+                    shifted = extend.shift_window_specs(window_specs, win_lat_t - ov_lat)
+                    if shifted:
+                        shifted[0]["overlap_frames"] = continuation.overlap_frames
+                    window_specs = [
+                        extend.window_spec_entry(0, win_lat_t, overlap_frames=0, prompt=win_prompt, seed=win_seed),
+                        *shifted,
+                    ]
+                else:
+                    full_video_latent, full_audio_latent = extend.append_latent_window(
+                        full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
+                        overlap_frames=continuation.overlap_frames,
+                    )
+                    end_lat = int(full_video_latent.shape[2])
+                    win_lat_t = int(last_video_latent.shape[2])
+                    window_specs.append(
+                        extend.window_spec_entry(
+                            end_lat - win_lat_t, end_lat,
+                            overlap_frames=continuation.overlap_frames, prompt=win_prompt, seed=win_seed,
+                        )
+                    )
                 trailing_ov = (
                     continuation.overlap_frames
                     if (continuation.is_bridge and is_last and deferred_end_head is not None)
@@ -425,6 +470,14 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                     seed=win_seed, previous_video=prev_video_path, window_index=base_window_index + completed,
                     total_frames=running_total,
                 )
+                if getattr(continuation, "save_full_latent", True) and full_video_latent is not None and completed > 1:
+                    extend.save_checkpoint(
+                        full_checkpoint_path, full_video_latent, full_audio_latent,
+                        frames=extend.pixel_frames(int(full_video_latent.shape[2])),
+                        width=request.width, height=request.height,
+                        seed=win_seed, previous_video=prev_video_path, window_index=base_window_index + completed,
+                        total_frames=running_total, is_full=True, window_specs=window_specs,
+                    )
     finally:
         p.prompt = orig_prompt
         p.seeds = orig_seeds
@@ -439,6 +492,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
         if orig_guide is not None:
             _set_engine_guide(engine, orig_guide)
 
+    p.h3_continuation_full_result = (full_video_latent, full_audio_latent, window_specs)
     return (acc_frames, acc_audio, last_video_latent, last_audio_latent,
             completed, base_seed + completed - 1, was_interrupted)
 

@@ -69,17 +69,21 @@ def allowed_video_roots(opts, *extra) -> list[Path]:
 
 
 def _video_sidecar_suffix(path: Path) -> str:
-    if path.name.lower().endswith(extend.SUFFIX.lower()):
-        return extend.SUFFIX
+    lower = path.name.lower()
+    for suffix in extend.ALL_LATENT_SUFFIXES:
+        if lower.endswith(suffix.lower()):
+            return suffix
     return path.suffix.lower()
 
 
 def _clip_base_stem(path: Path) -> str:
     name = path.name
-    if name.lower().endswith(extend.SUFFIX.lower()):
-        stem = name[: -len(extend.SUFFIX)]
-    else:
-        stem = path.stem
+    lower_name = name.lower()
+    stem = path.stem
+    for suffix in extend.ALL_LATENT_SUFFIXES:
+        if lower_name.endswith(suffix.lower()):
+            stem = name[: -len(suffix)]
+            break
     while True:
         lower = stem.lower()
         if lower.endswith("-upscaled"):
@@ -136,7 +140,7 @@ def _collect_save_sources(primary: Path, raw_files, allowed_roots: list[Path]) -
         return sources
     for item in raw_files:
         resolved = _validate_h3_save_path(
-            item, allowed_roots, allowed_suffixes=(".json", extend.SUFFIX.lower())
+            item, allowed_roots, allowed_suffixes=(".json", *(s.lower() for s in extend.ALL_LATENT_SUFFIXES))
         )
         if resolved is None or resolved in seen_sources:
             continue
@@ -168,7 +172,7 @@ def _resolve_manual_save_dir(opts, data: dict, dest_root: Path) -> Path:
 
 
 def _next_free_save_stem(dest_dir: Path, base_stem: str, do_make_zip: bool) -> str | None:
-    collision_suffixes = (".mp4", ".json", extend.SUFFIX)
+    collision_suffixes = (".mp4", ".json", *extend.ALL_LATENT_SUFFIXES)
     for n in range(501):
         candidate_stem = base_stem if n == 0 else f"{base_stem}-{n}"
         zip_clash = do_make_zip and (dest_dir / f"{candidate_stem}.zip").exists()
@@ -178,7 +182,7 @@ def _next_free_save_stem(dest_dir: Path, base_stem: str, do_make_zip: bool) -> s
 
 
 def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
-    """Copy an H3 MP4 and its .json/.h3cont.safetensors sidecars into the manual save folder (outdir_videos).
+    """Copy an H3 MP4 and its .json/.h3cont/.h3full.safetensors sidecars into the manual save folder (outdir_videos).
 
     Matches Forge Neo's manual Save for images (ui_common.save_files), which always writes to outdir_save
     rather than outdir_samples.
@@ -208,11 +212,12 @@ def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
     created: list[Path] = []
     tmp_zip: Path | None = None
     dest_root_resolved = dest_root.resolve()
+    latent_suffixes = {s.lower() for s in extend.ALL_LATENT_SUFFIXES}
     try:
         for src in sources:
             sfx = _video_sidecar_suffix(src)
-            if sfx.lower() == extend.SUFFIX.lower():
-                dest = (dest_dir / f"{dest_stem}{extend.SUFFIX}").resolve()
+            if sfx.lower() in latent_suffixes:
+                dest = (dest_dir / f"{dest_stem}{sfx}").resolve()
                 try:
                     state = extend.load_checkpoint(src)
                     extend.save_checkpoint(
@@ -220,6 +225,7 @@ def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
                         frames=state.frames, width=state.width, height=state.height,
                         seed=state.seed, previous_video=str(dest_mp4),
                         window_index=state.window_index, total_frames=state.total_frames,
+                        is_full=state.is_full, window_specs=state.window_specs,
                     )
                 except (H3Error, ValueError) as exc:
                     print(f"[MiniMax H3] copying continuation checkpoint unchanged ({exc})")

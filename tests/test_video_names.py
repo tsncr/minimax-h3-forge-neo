@@ -350,6 +350,38 @@ class ManualSaveVideoTests(unittest.TestCase):
         self.assertTrue(saved_update["visible"])
         self.assertEqual([Path(p).name for p in saved_update["value"]], [mp4.name, sidecar.name])
 
+    def test_manual_save_includes_full_latent_and_preserves_metadata(self):
+        import torch
+
+        mp4, sidecar, ckpt = self._make_clip(self.img2img_dir)
+        full_ckpt = self.img2img_dir / f"00000-42-clip{extend.FULL_SUFFIX}"
+        specs = [
+            extend.window_spec_entry(0, 12, overlap_frames=0, prompt="first", seed=1),
+            extend.window_spec_entry(5, 17, overlap_frames=22, prompt="second", seed=2),
+        ]
+        extend.save_checkpoint(
+            full_ckpt, torch.zeros(1, 24, 17, 4, 4), torch.zeros(1, 32, 2, 93),
+            frames=extend.pixel_frames(17), width=64, height=64,
+            seed=2, previous_video=str(mp4), window_index=2,
+            total_frames=extend.pixel_frames(17), is_full=True, window_specs=specs,
+        )
+        update, _ = integration.save_h3_video_files({
+            "h3_video_path": str(mp4),
+            "h3_saved_files": [str(mp4), str(sidecar), str(ckpt), str(full_ckpt)],
+        })
+        saved = [Path(p) for p in update["value"]]
+        self.assertEqual([p.name for p in saved], [
+            "00000-42-clip.mp4",
+            "00000-42-clip.json",
+            f"00000-42-clip{extend.SUFFIX}",
+            f"00000-42-clip{extend.FULL_SUFFIX}",
+        ])
+        reloaded = extend.inspect_checkpoint(saved[3])
+        self.assertTrue(reloaded.is_full)
+        self.assertEqual(len(reloaded.window_specs), 2)
+        self.assertEqual(reloaded.window_specs[1]["prompt"], "second")
+        self.assertEqual(reloaded.previous_video, str(saved[0].resolve()))
+
 
 class RefinerTests(unittest.TestCase):
     def test_h3_drops_a_refiner_left_on(self):

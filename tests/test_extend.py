@@ -1765,5 +1765,67 @@ class UnifiedAnchorBarTests(unittest.TestCase):
                 extend.load_checkpoint(nan_path)
 
 
+class FullLatentTests(unittest.TestCase):
+    def test_full_checkpoint_roundtrip_and_window_specs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"clip{extend.FULL_SUFFIX}"
+            vid = torch.randn(1, 24, 22, 8, 8)
+            aud = torch.randn(1, 32, 2, 122)
+            specs = [
+                extend.window_spec_entry(0, 12, overlap_frames=0, prompt="win one", seed=10),
+                extend.window_spec_entry(5, 22, overlap_frames=22, prompt="win two", seed=11),
+            ]
+            extend.save_checkpoint(
+                path, vid, aud,
+                frames=extend.pixel_frames(22), width=128, height=128,
+                seed=11, previous_video="clip.mp4", window_index=2,
+                total_frames=extend.pixel_frames(22), is_full=True, window_specs=specs,
+            )
+            summary = extend.inspect_checkpoint(path)
+            loaded = extend.load_checkpoint(path)
+            self.assertTrue(summary.is_full)
+            self.assertTrue(loaded.is_full)
+            self.assertEqual(len(summary.window_specs), 2)
+            self.assertEqual(summary.window_specs[0]["prompt"], "win one")
+            self.assertEqual(loaded.window_specs[1]["prompt"], "win two")
+            self.assertEqual(loaded.window_specs[1]["overlap_frames"], 22)
+            # Backwards-compatible with continuation tail/head slicing
+            tail = extend.slice_tail(loaded.video_latent, loaded.audio_latent, 22)
+            head = extend.slice_head(loaded.video_latent, loaded.audio_latent, 22, 39)
+            self.assertEqual(tail["latent"].shape[2], 7)
+            self.assertEqual(head["latent"].shape[2], 7)
+
+    def test_append_and_prepend_latent_windows_keep_phase_alignment(self):
+        v1 = torch.full((1, 24, 17, 6, 8), 1.0)
+        v2 = torch.full((1, 24, 17, 6, 8), 3.0)
+        a1 = torch.full((1, 32, 2, 93), 0.25)
+        a2 = torch.full((1, 32, 2, 93), 0.75)
+
+        app_v, app_a = extend.append_latent_window(v1, a1, v2, a2, overlap_frames=22)
+        self.assertEqual(app_v.shape, (1, 24, 27, 6, 8))  # 17 + 17 - 7 = 27 = 5*5 + 2
+        self.assertEqual((app_v.shape[2] - 2) % 5, 0)
+        self.assertTrue(torch.isfinite(app_v).all())
+        self.assertAlmostEqual(float(app_v[0, 0, 0, 0, 0]), 1.0)
+        self.assertAlmostEqual(float(app_v[0, 0, -1, 0, 0]), 3.0)
+        self.assertEqual(app_a.shape, (1, 32, 2, 93 + 93 - extend.overlap_audio_t(22)))
+        self.assertTrue(torch.isfinite(app_a).all())
+
+        pre_v, pre_a = extend.prepend_latent_window(v2, a2, v1, a1, overlap_frames=22)
+        self.assertEqual(pre_v.shape, (1, 24, 27, 6, 8))
+        self.assertAlmostEqual(float(pre_v[0, 0, 0, 0, 0]), 1.0)
+        self.assertAlmostEqual(float(pre_v[0, 0, -1, 0, 0]), 3.0)
+        self.assertEqual(pre_a.shape, (1, 32, 2, 93 + 93 - extend.overlap_audio_t(22)))
+
+    def test_save_full_latent_default_true_and_override(self):
+        default_s = extend.parse_settings([True, "", 2, 22, 6, True, "", "Forward", ""])
+        self.assertTrue(default_s.save_full_latent)
+        off_s = extend.parse_settings([True, "", 2, 22, 6, True, "", "Forward", "", False])
+        self.assertFalse(off_s.save_full_latent)
+        anchor_off = extend.resolve_anchor_settings(
+            "None", "None", True, "", "", 2, 22, 6, True, "", save_full_latent=False
+        )
+        self.assertFalse(anchor_off.save_full_latent)
+
+
 if __name__ == "__main__":
     unittest.main()

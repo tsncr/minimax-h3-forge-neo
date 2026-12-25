@@ -51,6 +51,13 @@ class AccelFields:
                 elem_id=f"{self.tab}_h3_attention_mode",
                 elem_classes=["h3-seg"],
             )
+        self.hires_source_latent = gr.File(
+            file_types=[".safetensors"],
+            label="Source latent (.h3full.safetensors or .h3cont.safetensors)",
+            visible=False,
+            elem_id=f"{self.tab}_h3_hires_source_latent",
+        )
+        start_hidden(self.hires_source_latent)
         self.accel_status = gr.Markdown(
             "",
             visible=False,
@@ -72,6 +79,9 @@ class AccelFields:
                 "**2-Stage Latent Upscale** keeps **Width × Height** as the final output resolution, "
                 "drafts at a smaller grid (`0.5x` or `0.6x`), upscales in 3D latent space "
                 "(auto-downloads 0.69 GB upscaler once), and runs a short Euler refine pass. "
+                "Choose **`From latent`** to upscale + refine a saved `.h3full.safetensors` or "
+                "`.h3cont.safetensors` clip as a separate step — multi-window and long drafts "
+                "automatically chunk within a safe token budget and chain high-res tails seamlessly. "
                 "With an 8-step PDD Acc LoRA, Stage 2 automatically snaps to the last N trained PDD blocks "
                 "(2 steps = balanced `0.80 → 0.63`, 1 = subtle, 3 = strong; Refine strength is used for "
                 "non-PDD models / Regenerate 2K)."
@@ -153,7 +163,7 @@ class AccelFields:
 
     @property
     def accel_inputs(self):
-        """Exact PANEL_ACCEL slice order (11 inputs, appended after PANEL_ANCHORS)."""
+        """Exact PANEL_ACCEL slice order (12 inputs, appended after PANEL_ANCHORS)."""
         return [
             self.hires_scale,
             self.attention_mode,
@@ -166,6 +176,7 @@ class AccelFields:
             self.veda_full_steps,
             self.veda_full_layers,
             self.veda_verbose,
+            self.hires_source_latent,
         ]
 
     def bind_accel(self, native_frames, components):
@@ -180,6 +191,7 @@ class AccelFields:
             hires_refiner,
             hires_steps,
             hires_strength,
+            hires_source_latent,
             frames,
             width,
             height,
@@ -187,14 +199,23 @@ class AccelFields:
             guide_video,
             guide_audio,
             start_mode,
+            end_mode,
+            cont_from,
+            cont_to,
+            cont_overlap,
         ):
             saved = saved or {}
             mode = saved.get("mode", "fl2va")
             settings = video_hires.parse_settings(
-                (hires_scale, hires_refiner, hires_steps, hires_strength, True)
+                (hires_scale, hires_refiner, hires_steps, hires_strength, True, hires_source_latent)
             )
             lora_found, lora_note = regen_lora_status()
             has_start_latent = str(start_mode or "") == extend.ANCHOR_LATENT
+            has_end_latent = str(end_mode or "") == extend.ANCHOR_LATENT
+            try:
+                ov_frames = extend.parse_overlap_frames(cont_overlap)
+            except Exception:
+                ov_frames = extend.DEFAULT_OVERLAP_FRAMES
             summary, warnings = video_hires.format_status_line(
                 settings,
                 frames,
@@ -204,6 +225,10 @@ class AccelFields:
                 has_guide=bool(guide_video or guide_audio),
                 regen_lora_found=lora_found,
                 has_start_latent=has_start_latent,
+                has_end_latent=has_end_latent,
+                start_latent_path=extend.extract_file_path(cont_from) if has_start_latent else "",
+                end_latent_path=extend.extract_file_path(cont_to) if has_end_latent else "",
+                overlap_frames=ov_frames,
             )
             attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
             if attn == veda_bridge.ATTN_VEDA:
@@ -220,7 +245,11 @@ class AccelFields:
             for warn in warnings:
                 lines.append(f"⚠️ {warn}")
             text = "  \n".join(lines)
-            return gr.update(value=text, visible=bool(text)), gr.update(value=lora_note, visible=bool(lora_note))
+            return (
+                gr.update(value=text, visible=bool(text)),
+                gr.update(value=lora_note, visible=bool(lora_note)),
+                gr.update(visible=settings.is_from_latent),
+            )
 
         def on_refiner_change(refiner):
             return gr.update(value=video_hires.default_strength_for(str(refiner or video_hires.REFINER_CURRENT)))
@@ -232,6 +261,7 @@ class AccelFields:
             self.hires_refiner,
             self.hires_steps,
             self.hires_strength,
+            self.hires_source_latent,
             native_frames,
             width_comp if width_comp is not None else gr.State(0),
             height_comp if height_comp is not None else gr.State(0),
@@ -239,8 +269,12 @@ class AccelFields:
             self.guide_video,
             self.guide_audio,
             self.start_mode,
+            self.end_mode,
+            self.cont_from,
+            self.cont_to,
+            self.cont_overlap,
         ]
-        accel_outputs = [self.accel_status, self.hires_lora_note]
+        accel_outputs = [self.accel_status, self.hires_lora_note, self.hires_source_latent]
         accel_kw = dict(
             fn=update_accel_status,
             inputs=accel_inputs,
@@ -260,11 +294,16 @@ class AccelFields:
             self.attention_mode,
             self.hires_steps,
             self.hires_strength,
+            self.hires_source_latent,
             native_frames,
             self.control_video,
             self.guide_video,
             self.guide_audio,
             self.start_mode,
+            self.end_mode,
+            self.cont_from,
+            self.cont_to,
+            self.cont_overlap,
         ]
         for comp in (width_comp, height_comp):
             if comp is not None:

@@ -351,6 +351,8 @@ def pasted_hires_scale(params: dict) -> str | None:
     if raw not in (None, ""):
         text = str(raw).strip()
         prefix = text.split(",", 1)[0].strip()
+        if prefix == video_hires.SCALE_FROM_LATENT:
+            return video_hires.SCALE_OFF
         if prefix in video_hires.SCALE_CHOICES:
             return prefix
         return None
