@@ -1036,6 +1036,12 @@ def run_from_latent_windows(
             frames=windows[0].frames, width=final_w, height=final_h,
             seed=base_seed, previous_video=prev_video_path, window_index=base_window_index + 1,
             total_frames=prev_total_frames + len(acc_frames),
+            window_specs=[
+                extend.window_spec_entry(
+                    0, int(last_video_latent.shape[2]),
+                    overlap_frames=0, prompt=prompts[0], seed=base_seed,
+                )
+            ],
         )
 
     try:
@@ -1145,6 +1151,12 @@ def run_from_latent_windows(
                         seed=win_seed, previous_video=prev_video_path,
                         window_index=base_window_index + completed,
                         total_frames=prev_total_frames + len(acc_frames),
+                        window_specs=[
+                            extend.window_spec_entry(
+                                0, int(last_video_latent.shape[2]),
+                                overlap_frames=0, prompt=win_prompt, seed=win_seed,
+                            )
+                        ],
                     )
                 if save_latent and save_full_latent and full_video_latent is not None:
                     extend.save_checkpoint(

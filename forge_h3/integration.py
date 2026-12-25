@@ -1642,15 +1642,31 @@ def _write_video(p, processed, request, generation):
             seed=end_source.seed, previous_video=final_video_path,
             window_index=saved_window_index,
             total_frames=total_frames,
+            window_specs=end_source.window_specs or None,
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
     elif continuation is not None and continuation.save_latent and last_video_latent is not None:
+        if full_window_specs:
+            last_prompt = (
+                full_window_specs[0]["prompt"]
+                if (continuation.is_backward and cont_source is not None)
+                else full_window_specs[-1]["prompt"]
+            )
+        else:
+            last_prompt = p.prompt
+        last_specs = [
+            extend.window_spec_entry(
+                0, int(last_video_latent.shape[2]),
+                overlap_frames=0, prompt=last_prompt, seed=last_seed,
+            )
+        ]
         saved_frames = extend.pixel_frames(int(last_video_latent.shape[2]))
         saved_latent = extend.save_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
             frames=saved_frames, width=request.width, height=request.height,
             seed=last_seed, previous_video=final_video_path, window_index=saved_window_index,
             total_frames=total_frames,
+            window_specs=last_specs,
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
 

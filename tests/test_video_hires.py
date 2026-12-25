@@ -754,6 +754,7 @@ class FromLatentTests(unittest.TestCase):
                 self.assertTrue(ckpt.exists())
                 self.assertTrue(full_ckpt.exists())
                 self.assertTrue(extend.inspect_checkpoint(full_ckpt).is_full)
+                self.assertEqual(extend.inspect_checkpoint(ckpt).window_specs[0]["prompt"], "p2")
 
 
 if __name__ == "__main__":

@@ -312,6 +312,12 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             frames=request.frames, width=request.width, height=request.height,
             seed=base_seed, previous_video=prev_video_path, window_index=base_window_index + 1,
             total_frames=prev_total_frames + max(0, len(acc_frames) - (continuation.overlap_frames if cont_source else 0)),
+            window_specs=[
+                extend.window_spec_entry(
+                    0, int(last_video_latent.shape[2]),
+                    overlap_frames=0, prompt=prompts[0], seed=base_seed,
+                )
+            ],
         )
 
     try:
@@ -469,6 +475,12 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                     frames=request.frames, width=request.width, height=request.height,
                     seed=win_seed, previous_video=prev_video_path, window_index=base_window_index + completed,
                     total_frames=running_total,
+                    window_specs=[
+                        extend.window_spec_entry(
+                            0, int(last_video_latent.shape[2]),
+                            overlap_frames=0, prompt=win_prompt, seed=win_seed,
+                        )
+                    ],
                 )
                 if getattr(continuation, "save_full_latent", True) and full_video_latent is not None and completed > 1:
                     extend.save_checkpoint(

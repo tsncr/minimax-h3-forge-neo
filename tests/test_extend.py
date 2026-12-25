@@ -1826,6 +1826,25 @@ class FullLatentTests(unittest.TestCase):
         )
         self.assertFalse(anchor_off.save_full_latent)
 
+    def test_single_window_h3cont_preserves_prompt_for_from_latent(self):
+        from forge_h3 import video_hires
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"single{extend.SUFFIX}"
+            vid = torch.zeros(1, 24, 12, 8, 8)
+            extend.save_checkpoint(
+                path, vid, None,
+                frames=39, width=128, height=128, seed=42,
+                window_specs=[extend.window_spec_entry(0, 12, overlap_frames=0, prompt="single shot prompt", seed=42)],
+            )
+            loaded = extend.load_checkpoint(path)
+            self.assertFalse(loaded.is_full)
+            specs = extend.source_window_specs(loaded)
+            self.assertEqual(len(specs), 1)
+            self.assertEqual(specs[0]["prompt"], "single shot prompt")
+            plan = video_hires.plan_latent_upscale_windows(loaded, 256, 256)
+            self.assertEqual(video_hires.resolve_from_latent_prompts("", plan), ["single shot prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()
