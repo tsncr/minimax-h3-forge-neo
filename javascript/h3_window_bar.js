@@ -7,21 +7,6 @@
     const mounted = new Map();
     let syncQueued = false;
 
-    function isShown(el) {
-        if (!el) return false;
-        if (el.hidden) return false;
-        let cur = el;
-        while (cur && cur.nodeType === 1) {
-            const style = window.getComputedStyle(cur);
-            if (style.display === "none" || style.visibility === "hidden") {
-                return false;
-            }
-            if (cur.hasAttribute("hidden")) return false;
-            cur = cur.parentElement;
-        }
-        return true;
-    }
-
     function countInlineWindows(text) {
         if (!text) return 0;
         const parts = text.split(SEPARATOR_RE).map((s) => s.trim()).filter(Boolean);
@@ -65,6 +50,9 @@
         }
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
         textarea.dispatchEvent(new Event("change", { bubbles: true }));
+        if (typeof window.updateInput === "function") {
+            window.updateInput(textarea);
+        }
         textarea.focus();
         textarea.setSelectionRange(next.length, next.length);
         textarea.scrollTop = textarea.scrollHeight;
@@ -76,17 +64,7 @@
         if (el.classList.contains("hide") || el.classList.contains("hidden")) return false;
         if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return false;
         const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden") return false;
-        return true;
-    }
-
-    function isH3BarVisible(tab, promptBar) {
-        if (promptBar) {
-            return isDirectlyShown(promptBar);
-        }
-        const panel = document.getElementById(`${tab}_h3_panel`);
-        const cont = document.getElementById(`${tab}_h3_continuation`);
-        return isShown(panel) && isDirectlyShown(cont);
+        return style.display !== "none" && style.visibility !== "hidden";
     }
 
     function buildUtilStrip(tab, textarea) {
@@ -139,23 +117,25 @@
         bar.appendChild(spacer);
         bar.appendChild(settingsBtn);
 
-        return { util: bar, countEl, textarea, addBtn };
+        return { util: bar, countEl, textarea, addBtn, lastText: null, lastActive: null };
     }
 
     function updateTab(tab) {
         const entry = mounted.get(tab);
         if (!entry) return;
-        const { util, promptBar, countEl, textarea, addBtn } = entry;
-        const active = isH3BarVisible(tab, promptBar);
-        if (!promptBar) {
-            const wantDisplay = active ? "flex" : "none";
-            if (util.style.display !== wantDisplay) {
-                util.style.display = wantDisplay;
-            }
+        const { promptBar, countEl, textarea, addBtn } = entry;
+        const active = isDirectlyShown(promptBar);
+        if (!active) {
+            entry.lastActive = false;
+            return;
         }
-        if (!active) return;
-
         const text = textarea.value || "";
+        if (entry.lastActive === true && entry.lastText === text) {
+            return;
+        }
+        entry.lastActive = true;
+        entry.lastText = text;
+
         const n = countInlineWindows(text);
         let label = "1 window";
         let stateClass = "h3-win-count";
@@ -180,8 +160,7 @@
         if (countEl.title !== title) {
             countEl.title = title;
         }
-        const canAdd = text.trim().length > 0 && n < MAX_WINDOWS;
-        addBtn.disabled = !canAdd;
+        addBtn.disabled = !(text.trim().length > 0 && n < MAX_WINDOWS);
     }
 
     function mountTabs() {
@@ -190,14 +169,17 @@
             if (!promptWrap) continue;
             const textarea = promptWrap.querySelector("textarea");
             if (!textarea) continue;
+            const promptBar = document.getElementById(`${tab}_h3_prompt_bar`);
+            if (!promptBar) continue;
 
             const promptRow = document.getElementById(`${tab}_prompt_row`);
-            const anchor = (promptRow && promptRow.parentElement) ? promptRow : promptWrap;
-            const promptBar = document.getElementById(`${tab}_h3_prompt_bar`);
+            const hasRow = Boolean(promptRow && promptRow.parentElement);
+            const anchor = hasRow ? promptRow : promptWrap;
+            const wantTarget = hasRow ? "row" : "wrap";
 
-            if (promptBar && promptBar.dataset.h3Relocated !== "1") {
+            if (promptBar.dataset.h3Relocated !== "row" && promptBar.dataset.h3Relocated !== wantTarget) {
                 anchor.insertAdjacentElement("afterend", promptBar);
-                promptBar.dataset.h3Relocated = "1";
+                promptBar.dataset.h3Relocated = wantTarget;
             }
 
             const existing = mounted.get(tab);
@@ -211,13 +193,7 @@
             if (stale) stale.remove();
 
             const parts = buildUtilStrip(tab, textarea);
-            if (promptBar) {
-                promptBar.insertBefore(parts.util, promptBar.firstChild);
-            } else {
-                parts.util.className = "h3-win-bar";
-                parts.util.style.display = "none";
-                anchor.insertAdjacentElement("afterend", parts.util);
-            }
+            promptBar.insertBefore(parts.util, promptBar.firstChild);
 
             if (!textarea.dataset.h3WinBound) {
                 textarea.dataset.h3WinBound = "1";

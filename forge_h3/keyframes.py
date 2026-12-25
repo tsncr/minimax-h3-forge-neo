@@ -73,16 +73,20 @@ def panel_picture(value, label: str = "Last frame"):
         raise H3Error(f"The H3 {label} is not a picture that can be read: {error}") from error
 
 
+def _resize_keyframe(p, image, width: int, height: int):
+    rgb = image.convert("RGB")
+    resize_mode = getattr(p, "resize_mode", None)
+    if resize_mode is None:
+        return ImageOps.fit(rgb, (width, height), Image.Resampling.LANCZOS)
+    from modules import images as forge_images
+    return forge_images.resize_image(resize_mode, rgb, width, height)
+
+
 def first_frame(p, width: int, height: int, chosen=None):
     """The panel's Start frame (txt2img) resized to the output size the same way as last_frame; None without one."""
     if chosen is None:
         return None
-    image = chosen.convert("RGB")
-    resize_mode = getattr(p, "resize_mode", None)
-    if resize_mode is None:
-        return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS)
-    from modules import images as forge_images
-    return forge_images.resize_image(resize_mode, image, width, height)
+    return _resize_keyframe(p, chosen, width, height)
 
 
 def last_frame(p, width: int, height: int, chosen=None):
@@ -99,12 +103,7 @@ def last_frame(p, width: int, height: int, chosen=None):
     if len(images) > 1 and not _warned_extra:
         _warned_extra = True
         print(f"[MiniMax H3] {len(images)} images in {IMAGE_STITCH}: H3 uses the first one as the last frame.")
-    image = images[0].convert("RGB")
-    resize_mode = getattr(p, "resize_mode", None)
-    if resize_mode is None:
-        return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS)
-    from modules import images as forge_images
-    return forge_images.resize_image(resize_mode, image, width, height)
+    return _resize_keyframe(p, images[0], width, height)
 
 
 def to_tensor(image):

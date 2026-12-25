@@ -121,7 +121,7 @@ class GradioSmoke(unittest.TestCase):
             self.assertEqual((panel.blank.value, panel.blank_from.value, panel.blank_to.value), (False, 33, 100))
             self.assertFalse(panel.blank_accordion.visible)
             (box, ticked), (start, start_value), (end, end_value), (sound, sound_value) = panel.infotext_fields
-            # Better sound: the script's last argument, pasted back only when it ran
+            # Better sound: pasted back only when it ran (followed by PANEL_CONTINUATION and PANEL_ANCHORS)
             self.assertEqual(panel.inputs[integration.PANEL_BETTER_SOUND], panel.better_sound)
             self.assertEqual(panel.inputs[integration.PANEL_CONTINUATION], [
                 panel.cont_save, panel.cont_from, panel.cont_windows, panel.cont_overlap,

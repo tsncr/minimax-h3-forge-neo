@@ -20,6 +20,30 @@
         );
     }
 
+    function parseBoxHeader(view, relOffset, absPos, totalLimit) {
+        if (relOffset + 8 > view.byteLength || absPos + 8 > totalLimit) return null;
+        const size = view.getUint32(relOffset, false);
+        const type = readType(view, relOffset + 4);
+        let headerLen = 8;
+        let boxEnd;
+        if (size === 0) {
+            boxEnd = totalLimit;
+        } else if (size === 1) {
+            if (relOffset + 16 > view.byteLength || absPos + 16 > totalLimit) return null;
+            const hi = view.getUint32(relOffset + 8, false);
+            const lo = view.getUint32(relOffset + 12, false);
+            const large = hi * 4294967296 + lo;
+            if (!Number.isSafeInteger(large) || large < 16) return null;
+            headerLen = 16;
+            boxEnd = absPos + large;
+        } else {
+            if (size < 8) return null;
+            boxEnd = absPos + size;
+        }
+        if (boxEnd > totalLimit || boxEnd <= absPos) return null;
+        return { type, dataStart: absPos + headerLen, boxEnd };
+    }
+
     function iterBoxes(view, start, end, budget) {
         const boxes = [];
         let pos = Math.max(0, start);
@@ -30,27 +54,10 @@
                 if (budget.remaining <= 0) break;
                 budget.remaining -= 1;
             }
-            const size = view.getUint32(pos, false);
-            const type = readType(view, pos + 4);
-            let headerLen = 8;
-            let boxEnd;
-            if (size === 0) {
-                boxEnd = limit;
-            } else if (size === 1) {
-                if (pos + 16 > limit) break;
-                const hi = view.getUint32(pos + 8, false);
-                const lo = view.getUint32(pos + 12, false);
-                const large = hi * 4294967296 + lo;
-                if (!Number.isSafeInteger(large) || large < 16) break;
-                headerLen = 16;
-                boxEnd = pos + large;
-            } else {
-                if (size < 8) break;
-                boxEnd = pos + size;
-            }
-            if (boxEnd > limit || boxEnd <= pos) break;
-            boxes.push({ type, dataStart: pos + headerLen, boxEnd });
-            pos = boxEnd;
+            const box = parseBoxHeader(view, pos, pos, limit);
+            if (!box) break;
+            boxes.push(box);
+            pos = box.boxEnd;
             count += 1;
         }
         return boxes;
@@ -142,24 +149,6 @@
         return descFallback || qtFallback;
     }
 
-    function readMp4CommentFromBuffer(input) {
-        const bytes = input instanceof Uint8Array
-            ? input
-            : new Uint8Array(input);
-        if (!bytes.byteLength) return null;
-        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const budget = { remaining: MAX_TOP_BOXES };
-        const top = iterBoxes(view, 0, bytes.byteLength, budget);
-        for (const box of top) {
-            if (box.type !== "moov") continue;
-            const moovSize = box.boxEnd - box.dataStart;
-            if (moovSize <= 0 || moovSize > MAX_MOOV_BYTES) continue;
-            const cmt = parseMoovBytes(bytes.subarray(box.dataStart, box.boxEnd));
-            if (cmt) return cmt;
-        }
-        return null;
-    }
-
     async function readMp4CommentFromFile(file) {
         if (!file || typeof file.slice !== "function" || typeof file.size !== "number") {
             return null;
@@ -169,37 +158,17 @@
         while (pos + 8 <= file.size && count < MAX_TOP_BOXES) {
             const headEnd = Math.min(file.size, pos + 16);
             const headBuf = await file.slice(pos, headEnd).arrayBuffer();
-            if (headBuf.byteLength < 8) return null;
-            const view = new DataView(headBuf);
-            const size = view.getUint32(0, false);
-            const type = readType(view, 4);
-            let headerLen = 8;
-            let boxEnd;
-            if (size === 0) {
-                boxEnd = file.size;
-            } else if (size === 1) {
-                if (headBuf.byteLength < 16) return null;
-                const hi = view.getUint32(8, false);
-                const lo = view.getUint32(12, false);
-                const large = hi * 4294967296 + lo;
-                if (!Number.isSafeInteger(large) || large < 16) return null;
-                headerLen = 16;
-                boxEnd = pos + large;
-            } else {
-                if (size < 8) return null;
-                boxEnd = pos + size;
-            }
-            if (boxEnd > file.size || boxEnd <= pos) return null;
-            const dataStart = pos + headerLen;
-            if (type === "moov") {
-                const moovSize = boxEnd - dataStart;
+            const box = parseBoxHeader(new DataView(headBuf), 0, pos, file.size);
+            if (!box) return null;
+            if (box.type === "moov") {
+                const moovSize = box.boxEnd - box.dataStart;
                 if (moovSize > 0 && moovSize <= MAX_MOOV_BYTES) {
-                    const moovBuf = await file.slice(dataStart, boxEnd).arrayBuffer();
+                    const moovBuf = await file.slice(box.dataStart, box.boxEnd).arrayBuffer();
                     const comment = parseMoovBytes(new Uint8Array(moovBuf));
                     if (comment) return comment;
                 }
             }
-            pos = boxEnd;
+            pos = box.boxEnd;
             count += 1;
         }
         return null;
@@ -336,7 +305,6 @@
 
     globalThis.__h3DropInfotext = {
         readMp4CommentFromFile,
-        readMp4CommentFromBuffer,
         extractJsonInfotext,
         reconstructInfotext,
         looksLikeInfotext,

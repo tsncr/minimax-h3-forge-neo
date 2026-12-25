@@ -1,7 +1,10 @@
 """CPU unit tests for clean-latent overlapping continuation (forge_h3/extend.py and integration hooks)."""
 
+import sys
 import tempfile
+import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -12,6 +15,33 @@ import torch
 from forge_h3 import extend, integration, media
 from forge_h3.contracts import GenerationCancelled, GenerationRequest, H3Error
 from forge_h3.native.layout import PackedLayout
+
+
+@contextmanager
+def _patch_loop_env(fake_shared=None, *, rng_fill: float = 0.0, extra_modules=None, sparse_side_effect=None):
+    fake_rng = SimpleNamespace(
+        ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(
+            next=lambda: torch.full((1, *shape), rng_fill) if rng_fill else torch.zeros(1, *shape)
+        )
+    )
+    if fake_shared is None:
+        fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
+    fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+    extra = dict(extra_modules or {})
+    fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared, **extra)
+    sys_mods = {
+        "modules": fake_modules,
+        "modules.rng": fake_rng,
+        "modules.shared": fake_shared,
+        "forge_h3.native.patches": fake_patches,
+    }
+    for name, mod in extra.items():
+        sys_mods[f"modules.{name}"] = mod
+    sparse_kwargs = {"side_effect": sparse_side_effect} if sparse_side_effect is not None else {}
+    with mock.patch.dict("sys.modules", sys_mods), mock.patch(
+        "forge_h3.integration._set_sparse_attention", **sparse_kwargs
+    ):
+        yield fake_shared
 
 
 def _stream_shapes(frames: int, width: int, height: int, audio: bool = True):
@@ -249,17 +279,7 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                 h3_continuation_deferred_last=deferred_last,
                 h3_continuation_sample_call={"fn": fake_sample, "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}},
             )
-            fake_rng = SimpleNamespace(ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.zeros(1, *shape)))
-            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
-
-            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
-            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
-            with mock.patch.dict("sys.modules", {
-                "modules": fake_modules,
-                "modules.rng": fake_rng,
-                "modules.shared": fake_shared,
-                "forge_h3.native.patches": fake_patches,
-            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+            with _patch_loop_env():
                 frames, audio, vid_lat, aud_lat, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
                     np.zeros((22, 128, 128, 3), dtype=np.uint8),
@@ -429,15 +449,10 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                 get_learned_conditioning=lambda eng, prompts, steps: eng.get_learned_conditioning(prompts),
                 get_multicond_learned_conditioning=lambda eng, prompts, steps: eng.get_learned_conditioning(prompts),
             )
-            fake_rng = SimpleNamespace(ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.zeros(1, *shape)))
-            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
-            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
-            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared, prompt_parser=fake_parser)
-            with mock.patch.dict("sys.modules", {
-                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
-                "modules.prompt_parser": fake_parser,
-                "forge_h3.native.patches": fake_patches,
-            }), mock.patch("forge_h3.integration._set_sparse_attention", side_effect=lambda p_: sparse_calls.append(True)):
+            with _patch_loop_env(
+                extra_modules={"prompt_parser": fake_parser},
+                sparse_side_effect=lambda p_: sparse_calls.append(True),
+            ):
                 _, _, _, _, completed, _, _ = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
                     np.zeros((22, 128, 128, 3), dtype=np.uint8),
@@ -502,13 +517,7 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                 h3_continuation_sample_call={"fn": interrupt_mid_sample,
                                              "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}},
             )
-            fake_rng = SimpleNamespace(ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.zeros(1, *shape)))
-            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
-            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
-            with mock.patch.dict("sys.modules", {
-                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
-                "forge_h3.native.patches": fake_patches,
-            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+            with _patch_loop_env(fake_shared=fake_shared):
                 frames, _, vid_lat, _, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
                     np.zeros((22, 128, 128, 3), dtype=np.uint8),
@@ -745,12 +754,6 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
             extend.validate_request(back, _Req(last_frame=False), is_img2img=False, has_guide=True)
 
     def test_export_and_stitch_backward_order(self):
-        import sys
-        import types
-        from unittest import mock
-
-        from forge_h3 import integration
-
         with tempfile.TemporaryDirectory() as tmp:
             out_target = Path(tmp) / "part_back.mp4"
             later_clip = Path(tmp) / "part_later.mp4"
@@ -916,16 +919,7 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                     "kwargs": {"image_conditioning": "ic1"},
                 },
             )
-            fake_rng = SimpleNamespace(
-                ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.full((1, *shape), 3.0))
-            )
-            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
-            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
-            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
-            with mock.patch.dict("sys.modules", {
-                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
-                "forge_h3.native.patches": fake_patches,
-            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+            with _patch_loop_env(rng_fill=3.0):
                 _, _, _, _, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
                     np.zeros((22, 128, 128, 3), dtype=np.uint8),
@@ -1120,9 +1114,6 @@ class BridgeModeTests(unittest.TestCase):
             self.assertEqual(side["continuation"]["end_video"], "b.mp4")
 
     def test_export_and_stitch_bridge_two_pass_and_fallbacks(self):
-        import sys
-        import types
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             clip_a = root / "clip_a.mp4"
@@ -1286,14 +1277,7 @@ class BridgeModeTests(unittest.TestCase):
                     "kwargs": {},
                 },
             )
-            fake_rng = SimpleNamespace(ImageRNG=lambda shape, seeds, **kw: SimpleNamespace(next=lambda: torch.zeros(1, *shape)))
-            fake_shared = SimpleNamespace(state=SimpleNamespace(interrupted=False, skipped=False))
-            fake_patches = SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
-            fake_modules = SimpleNamespace(rng=fake_rng, shared=fake_shared)
-            with mock.patch.dict("sys.modules", {
-                "modules": fake_modules, "modules.rng": fake_rng, "modules.shared": fake_shared,
-                "forge_h3.native.patches": fake_patches,
-            }), mock.patch("forge_h3.integration._set_sparse_attention"):
+            with _patch_loop_env():
                 _, _, _, _, completed, _, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
                     np.zeros((22, 128, 128, 3), dtype=np.uint8),
@@ -1311,9 +1295,6 @@ class BridgeModeTests(unittest.TestCase):
             self.assertIsNone(fake_p.h3_continuation_end_head)
 
     def test_audit_fixes_overlap_error_cleanup_and_asymmetric_xfade(self):
-        import sys
-        import types
-
         # Exact summed overlap frame count (22 + 22 = 44, not 39)
         shapes_39 = _stream_shapes(39, 128, 128, audio=True)
         vid = torch.zeros(1, 24, 37, 8, 8)
@@ -1405,8 +1386,6 @@ class BridgeModeTests(unittest.TestCase):
 
     def test_write_video_bridge_checkpoint_and_sidecar_window_index_match(self):
         import json
-        import sys
-        import types
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1477,8 +1456,6 @@ class BridgeModeTests(unittest.TestCase):
             self.assertEqual(sidecar["continuation"]["total_frames"], 328)
 
     def test_allowed_video_roots_cross_tab_and_manual_save_resolution(self):
-        import types
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             manual_dir = root / "videos"
@@ -1723,6 +1700,57 @@ class UnifiedAnchorBarTests(unittest.TestCase):
         # Backward latent + txt2img Start frame allowed!
         back = extend.ContinuationSettings(save_latent=True, continue_from="b.h3cont.safetensors", direction="Backward")
         extend.validate_request(back, req_first, is_img2img=False, has_guide=False)
+
+    def test_resolve_previous_video_blocks_null_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "clip.h3cont.safetensors"
+            state = extend.ContinuationState(
+                path=ckpt,
+                video_latent=torch.zeros(1, 24, 7, 8, 8),
+                audio_latent=None,
+                frames=22,
+                width=128,
+                height=128,
+                previous_video="evil\x00.mp4",
+            )
+            resolved, note = extend.resolve_previous_video(state, allowed_roots=[tmp])
+            self.assertIsNone(resolved)
+            self.assertIn("invalid path", note)
+
+    def test_inspect_and_load_checkpoint_parity_and_nan_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shapes = _stream_shapes(22, 128, 128, audio=True)
+            ok_path = Path(tmp) / "ok.h3cont.safetensors"
+            nan_path = Path(tmp) / "nan.h3cont.safetensors"
+            extend.save_checkpoint(
+                ok_path, torch.zeros(*shapes.video), torch.zeros(*shapes.audio),
+                frames=22, width=128, height=128, seed=7, previous_video="ok.mp4", window_index=2, total_frames=44,
+            )
+            summary = extend.inspect_checkpoint(ok_path)
+            loaded = extend.load_checkpoint(ok_path)
+            self.assertEqual(summary.path, loaded.path)
+            self.assertEqual((summary.frames, summary.width, summary.height), (loaded.frames, loaded.width, loaded.height))
+            self.assertEqual((summary.seed, summary.window_index, summary.total_frames), (7, 2, 44))
+            self.assertEqual(summary.previous_video, loaded.previous_video)
+            self.assertTrue(summary.has_audio)
+            self.assertIsNotNone(loaded.audio_latent)
+
+            # save_checkpoint rejects NaN, so write one directly via safetensors to verify load_checkpoint rejects it
+            from safetensors.torch import save_file
+            bad_vid = torch.zeros(*shapes.video)
+            bad_vid[0, 0, 0, 0, 0] = float("nan")
+            save_file(
+                {"video_latent": bad_vid},
+                str(nan_path),
+                metadata={
+                    "format": extend.FORMAT_TAG, "fps": str(extend.FPS), "frames": "22",
+                    "width": "128", "height": "128", "has_audio": "0",
+                },
+            )
+            # Header-only inspect succeeds without deserializing tensors; full load rejects NaN.
+            self.assertFalse(extend.inspect_checkpoint(nan_path).has_audio)
+            with self.assertRaises(H3Error):
+                extend.load_checkpoint(nan_path)
 
 
 if __name__ == "__main__":

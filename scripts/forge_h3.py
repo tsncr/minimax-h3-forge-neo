@@ -152,6 +152,7 @@ if REFORGE:
     script_callbacks.on_script_unloaded(reforge_ui.reset)
 else:
     if ENABLED:
+        # Also called in patches.apply(); idempotent via _h3_wrapped so hooks survive UI reloads.
         script_callbacks.on_before_ui(patches.hook_ui_save)
         script_callbacks.on_before_ui(patches.hook_image_data)
         script_callbacks.on_infotext_pasted(integration.on_infotext_pasted)

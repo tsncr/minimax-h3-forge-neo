@@ -1,5 +1,6 @@
 """Extract and apply MiniMax H3 infotext from MP4 comments and JSON sidecars (no Forge/Gradio imports)."""
 
+import functools
 import json
 import math
 import struct
@@ -302,17 +303,21 @@ def pasted_audio(params: dict) -> bool | None:
     return None
 
 
+def _parse_clamped_float(raw, low: float, high: float) -> float | None:
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return min(high, max(low, value))
+
+
 def pasted_audio_shift(params: dict) -> float | None:
     """Return 'H3 Audio shift' clamped to the UI slider range, defaulting to AUDIO_SHIFT for H3 Video."""
     raw = params.get("H3 Audio shift")
     if raw not in (None, ""):
-        try:
-            value = float(str(raw).strip())
-        except ValueError:
-            return None
-        if not math.isfinite(value):
-            return None
-        return min(SLIDER_AUDIO_SHIFT_MAX, max(SLIDER_AUDIO_SHIFT_MIN, value))
+        return _parse_clamped_float(raw, SLIDER_AUDIO_SHIFT_MIN, SLIDER_AUDIO_SHIFT_MAX)
     if "H3 Frames" in params and not _is_still_params(params):
         return AUDIO_SHIFT
     return None
@@ -335,13 +340,7 @@ def pasted_upscale_by(params: dict, max_scale: float) -> float | None:
     raw = params.get("H3 Upscale by")
     if raw in (None, ""):
         return None
-    try:
-        value = float(str(raw).strip())
-    except ValueError:
-        return None
-    if not math.isfinite(value):
-        return None
-    return min(float(max_scale), max(1.0, value))
+    return _parse_clamped_float(raw, 1.0, float(max_scale))
 
 
 def apply_h3_pasted_params(params: dict, *, h3_video_active: bool) -> None:
@@ -361,3 +360,22 @@ def apply_h3_pasted_params(params: dict, *, h3_video_active: bool) -> None:
     if frames >= 1:
         aligned = min(MAX_FRAMES, align_frames(frames))
         params["Batch size"] = str(aligned)
+
+
+def wrap_image_data(original):
+    """Wrap modules.images.image_data so dropped H3 MP4/JSON files yield Forge infotext."""
+    if getattr(original, "_h3_wrapped", False):
+        return original
+
+    @functools.wraps(original)
+    def image_data(data):
+        try:
+            extracted = extract_h3_infotext(data)
+        except Exception:
+            extracted = None
+        if extracted:
+            return extracted, None
+        return original(data)
+
+    image_data._h3_wrapped = True
+    return image_data

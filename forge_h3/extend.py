@@ -12,7 +12,7 @@ import html
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -134,39 +134,45 @@ def overlap_audio_samples(overlap_frames: int) -> int:
     return round(overlap_frames / FPS * SAMPLE_RATE)
 
 
+def _check_phase_span(span_t: int, source_t: int, anchor_start: int, *, kind: str, mismatch_msg: str) -> None:
+    if span_t < 2 or (span_t - 2) % 5 != 0:
+        raise H3Error(f"Continuation {kind} latent must have 5m + 2 frames for temporal phase alignment; got {span_t}.")
+    if source_t < span_t:
+        raise H3Error(f"Source clip has {source_t} latent frames, fewer than the {span_t}-frame overlap.")
+    period = len(FRAME_PER_TOKEN)
+    for offset in range(span_t):
+        if FRAME_PER_TOKEN[(anchor_start + offset) % period] != FRAME_PER_TOKEN[offset % period]:
+            raise H3Error(mismatch_msg)
+
+
 def check_phase_alignment(source_latent_t: int, tail_latent_t: int) -> None:
     """Verify slicing tail_latent_t from the end of source_latent_t keeps FRAME_PER_TOKEN phase aligned at 0."""
-    if tail_latent_t < 2 or (tail_latent_t - 2) % 5 != 0:
-        raise H3Error(f"Continuation tail latent must have 5m + 2 frames for temporal phase alignment; got {tail_latent_t}.")
-    if source_latent_t < tail_latent_t:
-        raise H3Error(f"Source clip has {source_latent_t} latent frames, fewer than the {tail_latent_t}-frame overlap.")
-    start = source_latent_t - tail_latent_t
-    period = len(FRAME_PER_TOKEN)
-    for offset in range(tail_latent_t):
-        if FRAME_PER_TOKEN[(start + offset) % period] != FRAME_PER_TOKEN[offset % period]:
-            raise H3Error(
-                f"Temporal phase mismatch when slicing {tail_latent_t} latent frames from a {source_latent_t}-frame clip."
-            )
+    _check_phase_span(
+        tail_latent_t,
+        source_latent_t,
+        source_latent_t - tail_latent_t,
+        kind="tail",
+        mismatch_msg=f"Temporal phase mismatch when slicing {tail_latent_t} latent frames from a {source_latent_t}-frame clip.",
+    )
 
 
 def check_head_phase_alignment(source_latent_t: int, head_latent_t: int, target_latent_t: int) -> None:
     """Verify pinning head_latent_t at the end of target_latent_t keeps FRAME_PER_TOKEN phase aligned."""
-    if head_latent_t < 2 or (head_latent_t - 2) % 5 != 0:
-        raise H3Error(f"Continuation head latent must have 5m + 2 frames for temporal phase alignment; got {head_latent_t}.")
-    if source_latent_t < head_latent_t:
-        raise H3Error(f"Source clip has {source_latent_t} latent frames, fewer than the {head_latent_t}-frame overlap.")
+    start = target_latent_t - head_latent_t
+    _check_phase_span(
+        head_latent_t,
+        source_latent_t,
+        start,
+        kind="head",
+        mismatch_msg=(
+            f"Temporal phase mismatch when anchoring {head_latent_t} head latent frames at offset {start} "
+            f"of a {target_latent_t}-frame clip."
+        ),
+    )
     if target_latent_t <= head_latent_t:
         raise H3Error(
             f"Target clip has {target_latent_t} latent frames; must be longer than the {head_latent_t}-frame overlap."
         )
-    start = target_latent_t - head_latent_t
-    period = len(FRAME_PER_TOKEN)
-    for offset in range(head_latent_t):
-        if FRAME_PER_TOKEN[(start + offset) % period] != FRAME_PER_TOKEN[offset % period]:
-            raise H3Error(
-                f"Temporal phase mismatch when anchoring {head_latent_t} head latent frames at offset {start} "
-                f"of a {target_latent_t}-frame clip."
-            )
 
 
 def _ensure_finite(tensor: torch.Tensor, label: str) -> None:
@@ -197,14 +203,14 @@ def validate_audio_latent(audio_latent: torch.Tensor | None, label: str = "Audio
     return audio_latent
 
 
-def slice_tail(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, overlap_frames: int) -> dict:
-    """Slice a phase-aligned clean-latent tail (video + optional audio) to pin at frame 0 of the next window."""
-    validate_video_latent(video_latent, "Source video latent")
-    audio_latent = validate_audio_latent(audio_latent, "Source audio latent")
-    vt = overlap_latent_t(overlap_frames)
-    check_phase_alignment(video_latent.shape[2], vt)
-    tail_video = video_latent[:, :, -vt:, :, :].detach().cpu().float().contiguous()
-    result = {"resolved_frame_index": 0, "latent": tail_video, "overlap_frames": int(overlap_frames)}
+def _slice_overlap(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, overlap_frames: int, *,
+                   from_end: bool, anchor_frame: int, vt: int) -> dict:
+    v_slice = video_latent[:, :, -vt:, :, :] if from_end else video_latent[:, :, :vt, :, :]
+    result = {
+        "resolved_frame_index": anchor_frame,
+        "latent": v_slice.detach().cpu().float().contiguous(),
+        "overlap_frames": int(overlap_frames),
+    }
     if audio_latent is not None:
         at = overlap_audio_t(overlap_frames)
         if audio_latent.shape[-1] < at:
@@ -212,8 +218,18 @@ def slice_tail(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, ov
                 f"Source audio latent has {audio_latent.shape[-1]} steps, fewer than the {at} steps needed "
                 f"for a {overlap_frames}-frame overlap."
             )
-        result["audio_latent"] = audio_latent[:, :, :, -at:].detach().cpu().float().contiguous()
+        a_slice = audio_latent[:, :, :, -at:] if from_end else audio_latent[:, :, :, :at]
+        result["audio_latent"] = a_slice.detach().cpu().float().contiguous()
     return result
+
+
+def slice_tail(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, overlap_frames: int) -> dict:
+    """Slice a phase-aligned clean-latent tail (video + optional audio) to pin at frame 0 of the next window."""
+    validate_video_latent(video_latent, "Source video latent")
+    audio_latent = validate_audio_latent(audio_latent, "Source audio latent")
+    vt = overlap_latent_t(overlap_frames)
+    check_phase_alignment(video_latent.shape[2], vt)
+    return _slice_overlap(video_latent, audio_latent, overlap_frames, from_end=True, anchor_frame=0, vt=vt)
 
 
 def slice_head(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, overlap_frames: int,
@@ -226,18 +242,9 @@ def slice_head(video_latent: torch.Tensor, audio_latent: torch.Tensor | None, ov
     if target_f <= overlap_frames:
         raise H3Error(f"H3 Frames ({target_f}) must be greater than Continuation overlap ({overlap_frames}).")
     check_head_phase_alignment(video_latent.shape[2], vt, latent_frames(target_f))
-    anchor_frame = target_f - int(overlap_frames)
-    head_video = video_latent[:, :, :vt, :, :].detach().cpu().float().contiguous()
-    result = {"resolved_frame_index": anchor_frame, "latent": head_video, "overlap_frames": int(overlap_frames)}
-    if audio_latent is not None:
-        at = overlap_audio_t(overlap_frames)
-        if audio_latent.shape[-1] < at:
-            raise H3Error(
-                f"Source audio latent has {audio_latent.shape[-1]} steps, fewer than the {at} steps needed "
-                f"for a {overlap_frames}-frame overlap."
-            )
-        result["audio_latent"] = audio_latent[:, :, :, :at].detach().cpu().float().contiguous()
-    return result
+    return _slice_overlap(
+        video_latent, audio_latent, overlap_frames, from_end=False, anchor_frame=target_f - int(overlap_frames), vt=vt
+    )
 
 
 def pack_guide_latents(guide_latents: dict, shapes) -> dict:
@@ -333,16 +340,11 @@ def resolve_inline_prompts(settings: "ContinuationSettings", main_prompt: str | 
     if len(blocks) <= 1:
         return settings, raw, False
     eff_windows = min(MAX_WINDOWS, len(blocks)) if settings.windows <= 1 else settings.windows
-    updated = ContinuationSettings(
+    updated = replace(
+        settings,
         save_latent=True,
-        continue_from=settings.continue_from,
         windows=eff_windows,
-        overlap_frames=settings.overlap_frames,
-        crossfade_frames=settings.crossfade_frames,
-        stitch_previous=settings.stitch_previous,
         window_prompts="\n\n---\n\n".join(blocks[1:]),
-        direction=settings.direction,
-        continue_to=settings.continue_to,
     )
     return updated, blocks[0], True
 
@@ -403,6 +405,8 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
     if not raw:
         return None, ""
     cap_label = label[:1].upper() + label[1:]
+    if "\x00" in raw:
+        return None, f"Skipped stitching {label} (invalid path)."
     if raw.replace("/", "\\").startswith("\\\\"):
         return None, f"Skipped stitching {label} (network path blocked)."
     candidate = Path(raw)
@@ -410,7 +414,7 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
         candidate = state.path.parent / candidate
     try:
         resolved = candidate.resolve(strict=True)
-    except OSError:
+    except (OSError, ValueError):
         return None, f"{cap_label} not found for stitching: {candidate.name}"
     if not resolved.is_file() or resolved.suffix.lower() != ".mp4":
         return None, f"Skipped stitching {label} (not an .mp4 file): {resolved.name}"
@@ -419,7 +423,7 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
         if root:
             try:
                 roots.append(Path(root).resolve())
-            except OSError:
+            except (OSError, ValueError):
                 continue
     if not any(resolved.is_relative_to(root) for root in roots):
         return None, f"Skipped stitching {label} outside checkpoint/output directory: {resolved.name}"
@@ -479,8 +483,8 @@ class CheckpointSummary:
     total_frames: int = 0
 
 
-def inspect_checkpoint(path: str | Path) -> CheckpointSummary:
-    """Validate and summarize a continuation checkpoint strictly from its safetensors header."""
+def _read_checkpoint(path: str | Path, *, load_tensors: bool):
+    """Validate a continuation checkpoint in a single safe_open pass; load tensors only when requested."""
     from safetensors import safe_open
 
     try:
@@ -502,98 +506,62 @@ def inspect_checkpoint(path: str | Path) -> CheckpointSummary:
                 raise H3Error(f"{source.name} is missing 'video_latent'.")
             video_shape = tuple(reader.get_slice("video_latent").get_shape())
             has_audio = "audio_latent" in keys
-            if has_audio:
-                audio_shape = tuple(reader.get_slice("audio_latent").get_shape())
-            else:
-                audio_shape = None
+            audio_shape = tuple(reader.get_slice("audio_latent").get_shape()) if has_audio else None
+
+            if len(video_shape) != 5 or video_shape[0] != 1 or video_shape[1] != VIDEO_CHANNELS:
+                raise H3Error(
+                    f"{source.name} video_latent must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {video_shape}."
+                )
+            if video_shape[2] < 2 or (video_shape[2] - 2) % 5 != 0:
+                raise H3Error(f"{source.name} video_latent temporal length must follow 5k + 2; got {video_shape[2]}.")
+            if video_shape[3] <= 0 or video_shape[4] <= 0:
+                raise H3Error(f"{source.name} video_latent spatial size must be positive; got {video_shape}.")
+            if meta.get("has_audio") == "1" and not has_audio:
+                raise H3Error(f"{source.name} declares audio, but 'audio_latent' is missing.")
+            if meta.get("has_audio") == "0" and has_audio:
+                raise H3Error(f"{source.name} declares no audio, but 'audio_latent' is present.")
+            if audio_shape is not None and (
+                len(audio_shape) != 4 or audio_shape[0] != 1
+                or audio_shape[1] != AUDIO_CHANNELS or audio_shape[2] != AUDIO_STEREO or audio_shape[3] <= 0
+            ):
+                raise H3Error(
+                    f"{source.name} audio_latent must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; "
+                    f"got {audio_shape}."
+                )
+            expected_frames = pixel_frames(video_shape[2])
+            frames = _parse_meta_int(meta, "frames", expected_frames, source.name)
+            if frames != expected_frames:
+                raise H3Error(f"{source.name} reports {frames} frames, but its latent holds {expected_frames}.")
+            width = _parse_meta_int(meta, "width", video_shape[4] * SPATIAL, source.name)
+            height = _parse_meta_int(meta, "height", video_shape[3] * SPATIAL, source.name)
+            if width % SPATIAL or height % SPATIAL or (height // SPATIAL, width // SPATIAL) != video_shape[3:]:
+                raise H3Error(f"{source.name} reports {width}x{height}, inconsistent with latent shape {video_shape}.")
+            total_frames = max(frames, _parse_meta_int(meta, "total_frames", frames, source.name))
+            seed = _parse_meta_int(meta, "seed", 0, source.name)
+            previous_video = str(meta.get("previous_video") or "")
+            window_index = _parse_meta_int(meta, "window_index", 0, source.name)
+
+            if not load_tensors:
+                return CheckpointSummary(
+                    path=source,
+                    frames=frames,
+                    width=width,
+                    height=height,
+                    has_audio=has_audio,
+                    seed=seed,
+                    previous_video=previous_video,
+                    window_index=window_index,
+                    total_frames=total_frames,
+                )
+            video = reader.get_tensor("video_latent").float()
+            audio = reader.get_tensor("audio_latent").float() if has_audio else None
     except H3Error:
         raise
     except Exception as exc:
         raise H3Error(f"Could not read continuation latent file {source.name}: {exc}") from None
 
-    if len(video_shape) != 5 or video_shape[0] != 1 or video_shape[1] != VIDEO_CHANNELS:
-        raise H3Error(f"{source.name} video_latent must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {video_shape}.")
-    if video_shape[2] < 2 or (video_shape[2] - 2) % 5 != 0:
-        raise H3Error(f"{source.name} video_latent temporal length must follow 5k + 2; got {video_shape[2]}.")
-    if video_shape[3] <= 0 or video_shape[4] <= 0:
-        raise H3Error(f"{source.name} video_latent spatial size must be positive; got {video_shape}.")
-    if meta.get("has_audio") == "1" and not has_audio:
-        raise H3Error(f"{source.name} declares audio, but 'audio_latent' is missing.")
-    if meta.get("has_audio") == "0" and has_audio:
-        raise H3Error(f"{source.name} declares no audio, but 'audio_latent' is present.")
-    if audio_shape is not None and (
-        len(audio_shape) != 4 or audio_shape[0] != 1
-        or audio_shape[1] != AUDIO_CHANNELS or audio_shape[2] != AUDIO_STEREO or audio_shape[3] <= 0
-    ):
-        raise H3Error(
-            f"{source.name} audio_latent must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; got {audio_shape}."
-        )
-    expected_frames = pixel_frames(video_shape[2])
-    frames = _parse_meta_int(meta, "frames", expected_frames, source.name)
-    if frames != expected_frames:
-        raise H3Error(f"{source.name} reports {frames} frames, but its latent holds {expected_frames}.")
-    width = _parse_meta_int(meta, "width", video_shape[4] * SPATIAL, source.name)
-    height = _parse_meta_int(meta, "height", video_shape[3] * SPATIAL, source.name)
-    if width % SPATIAL or height % SPATIAL or (height // SPATIAL, width // SPATIAL) != video_shape[3:]:
-        raise H3Error(f"{source.name} reports {width}x{height}, inconsistent with latent shape {video_shape}.")
-    total_frames = _parse_meta_int(meta, "total_frames", frames, source.name)
-    return CheckpointSummary(
-        path=source,
-        frames=frames,
-        width=width,
-        height=height,
-        has_audio=has_audio,
-        seed=_parse_meta_int(meta, "seed", 0, source.name),
-        previous_video=str(meta.get("previous_video") or ""),
-        window_index=_parse_meta_int(meta, "window_index", 0, source.name),
-        total_frames=max(frames, total_frames),
-    )
-
-
-def load_checkpoint(path: str | Path) -> ContinuationState:
-    """Load and validate a clean-latent continuation safetensors checkpoint."""
-    from safetensors import safe_open
-    from safetensors.torch import load_file
-
-    try:
-        source = Path(path).expanduser().resolve()
-    except (OSError, ValueError) as exc:
-        raise H3Error(f"Could not resolve continuation latent path: {exc}") from None
-    if not source.is_file():
-        raise H3Error(f"Continuation latent file does not exist: {source.name}")
-    try:
-        with safe_open(str(source), framework="pt", device="cpu") as reader:
-            meta = reader.metadata() or {}
-    except Exception as exc:
-        raise H3Error(f"Could not read continuation latent file {source.name}: {exc}") from None
-    if meta.get("format") != FORMAT_TAG:
-        raise H3Error(f"{source.name} is not an H3 continuation latent file (missing {FORMAT_TAG} header).")
-    fps = _parse_meta_int(meta, "fps", FPS, source.name)
-    if fps != FPS:
-        raise H3Error(f"{source.name} uses {fps} FPS, expected {FPS} FPS.")
-    try:
-        tensors = load_file(str(source), device="cpu")
-    except Exception as exc:
-        raise H3Error(f"Could not load continuation tensors from {source.name}: {exc}") from None
-    if "video_latent" not in tensors:
-        raise H3Error(f"{source.name} is missing 'video_latent'.")
-    video = validate_video_latent(tensors["video_latent"].float(), f"{source.name} video_latent")
-    audio = validate_audio_latent(tensors.get("audio_latent"), f"{source.name} audio_latent")
-    if audio is not None:
-        audio = audio.float()
-    if meta.get("has_audio") == "1" and audio is None:
-        raise H3Error(f"{source.name} declares audio, but 'audio_latent' is missing.")
-    if meta.get("has_audio") == "0" and audio is not None:
-        raise H3Error(f"{source.name} declares no audio, but 'audio_latent' is present.")
-    expected_frames = pixel_frames(video.shape[2])
-    frames = _parse_meta_int(meta, "frames", expected_frames, source.name)
-    if frames != expected_frames:
-        raise H3Error(f"{source.name} reports {frames} frames, but its latent holds {expected_frames}.")
-    width = _parse_meta_int(meta, "width", video.shape[4] * SPATIAL, source.name)
-    height = _parse_meta_int(meta, "height", video.shape[3] * SPATIAL, source.name)
-    if width % SPATIAL or height % SPATIAL or (height // SPATIAL, width // SPATIAL) != tuple(video.shape[3:]):
-        raise H3Error(f"{source.name} reports {width}x{height}, inconsistent with latent shape {tuple(video.shape)}.")
-    total_frames = _parse_meta_int(meta, "total_frames", frames, source.name)
+    video = validate_video_latent(video, f"{source.name} video_latent")
+    audio = validate_audio_latent(audio, f"{source.name} audio_latent")
     return ContinuationState(
         path=source,
         video_latent=video,
@@ -601,11 +569,44 @@ def load_checkpoint(path: str | Path) -> ContinuationState:
         frames=frames,
         width=width,
         height=height,
-        seed=_parse_meta_int(meta, "seed", 0, source.name),
-        previous_video=str(meta.get("previous_video") or ""),
-        window_index=_parse_meta_int(meta, "window_index", 0, source.name),
-        total_frames=max(frames, total_frames),
+        seed=seed,
+        previous_video=previous_video,
+        window_index=window_index,
+        total_frames=total_frames,
     )
+
+
+def inspect_checkpoint(path: str | Path) -> CheckpointSummary:
+    """Validate and summarize a continuation checkpoint strictly from its safetensors header."""
+    return _read_checkpoint(path, load_tensors=False)
+
+
+def load_checkpoint(path: str | Path) -> ContinuationState:
+    """Load and validate a clean-latent continuation safetensors checkpoint."""
+    return _read_checkpoint(path, load_tensors=True)
+
+
+def _mix_video_seam(prev_region: np.ndarray, next_region: np.ndarray) -> np.ndarray:
+    blend = len(prev_region)
+    # Interior linear ramp endpoints stay strictly inside (0, 1) so every blended frame contributes.
+    alpha = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1))[:, None, None, None]
+    return np.clip(
+        np.rint(prev_region.astype(np.float32) * (1.0 - alpha) + next_region.astype(np.float32) * alpha),
+        0,
+        255,
+    ).astype(np.uint8)
+
+
+def _mix_audio_seam(prev_region: np.ndarray, next_region: np.ndarray) -> np.ndarray:
+    blend = prev_region.shape[1]
+    theta = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1)) * (np.pi * 0.5)
+    return np.clip(prev_region * np.cos(theta)[None, :] + next_region * np.sin(theta)[None, :], -1.0, 1.0)
+
+
+def _audio_blend_counts(overlap_frames: int, crossfade_frames: int) -> tuple[int, int]:
+    overlap_samples = overlap_audio_samples(overlap_frames)
+    blend_samples = round(max(0, min(crossfade_frames, overlap_frames)) / FPS * SAMPLE_RATE)
+    return overlap_samples, blend_samples
 
 
 def blend_video_append(accumulated: np.ndarray, next_frames: np.ndarray, overlap_frames: int,
@@ -624,13 +625,8 @@ def blend_video_append(accumulated: np.ndarray, next_frames: np.ndarray, overlap
     tail_new = next_frames[overlap_frames:]
     if blend == 0:
         return np.concatenate([accumulated, tail_new], axis=0)
-    prev_region = accumulated[-blend:].astype(np.float32)
-    next_region = next_frames[overlap_frames - blend:overlap_frames].astype(np.float32)
-    # Interior linear ramp endpoints stay strictly inside (0, 1) so every blended frame contributes.
-    alpha = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1))[:, None, None, None]
-    mixed = np.clip(np.rint(prev_region * (1.0 - alpha) + next_region * alpha), 0, 255).astype(np.uint8)
-    head = accumulated[:-blend]
-    return np.concatenate([head, mixed, tail_new], axis=0)
+    mixed = _mix_video_seam(accumulated[-blend:], next_frames[overlap_frames - blend:overlap_frames])
+    return np.concatenate([accumulated[:-blend], mixed, tail_new], axis=0)
 
 
 def blend_audio_append(accumulated: np.ndarray | None, next_audio: np.ndarray | None, overlap_samples: int,
@@ -648,14 +644,7 @@ def blend_audio_append(accumulated: np.ndarray | None, next_audio: np.ndarray | 
     tail_new = nxt[:, overlap_samples:]
     if blend == 0:
         return np.concatenate([acc, tail_new], axis=1)
-    theta = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1)) * (np.pi * 0.5)
-    fade_out = np.cos(theta)[None, :]
-    fade_in = np.sin(theta)[None, :]
-    mixed = np.clip(
-        acc[:, -blend:] * fade_out + nxt[:, overlap_samples - blend:overlap_samples] * fade_in,
-        -1.0,
-        1.0,
-    )
+    mixed = _mix_audio_seam(acc[:, -blend:], nxt[:, overlap_samples - blend:overlap_samples])
     return np.concatenate([acc[:, :-blend], mixed, tail_new], axis=1)
 
 
@@ -666,8 +655,7 @@ def append_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.n
     if accumulated_frames is None:
         return window_frames, window_audio
     frames = blend_video_append(accumulated_frames, window_frames, overlap_frames, crossfade_frames)
-    overlap_samples = overlap_audio_samples(overlap_frames)
-    blend_samples = round(max(0, min(crossfade_frames, overlap_frames)) / FPS * SAMPLE_RATE)
+    overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
     audio = blend_audio_append(accumulated_audio, window_audio, overlap_samples, blend_samples)
     return frames, audio
 
@@ -689,12 +677,8 @@ def blend_video_prepend(prev_frames: np.ndarray, accumulated: np.ndarray, overla
     blend = max(0, min(int(crossfade_frames), overlap_frames, len(accumulated)))
     if blend == 0:
         return np.concatenate([head_new, accumulated], axis=0)
-    prev_region = prev_frames[ov_start:ov_start + blend].astype(np.float32)
-    next_region = accumulated[:blend].astype(np.float32)
-    alpha = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1))[:, None, None, None]
-    mixed = np.clip(np.rint(prev_region * (1.0 - alpha) + next_region * alpha), 0, 255).astype(np.uint8)
-    tail = accumulated[blend:]
-    return np.concatenate([head_new, mixed, tail], axis=0)
+    mixed = _mix_video_seam(prev_frames[ov_start:ov_start + blend], accumulated[:blend])
+    return np.concatenate([head_new, mixed, accumulated[blend:]], axis=0)
 
 
 def blend_audio_prepend(prev_audio: np.ndarray | None, accumulated: np.ndarray | None, overlap_samples: int,
@@ -713,14 +697,7 @@ def blend_audio_prepend(prev_audio: np.ndarray | None, accumulated: np.ndarray |
     blend = max(0, min(int(crossfade_samples), overlap_samples, acc.shape[1]))
     if blend == 0:
         return np.concatenate([head_new, acc], axis=1)
-    theta = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1)) * (np.pi * 0.5)
-    fade_out = np.cos(theta)[None, :]
-    fade_in = np.sin(theta)[None, :]
-    mixed = np.clip(
-        prev[:, ov_start:ov_start + blend] * fade_out + acc[:, :blend] * fade_in,
-        -1.0,
-        1.0,
-    )
+    mixed = _mix_audio_seam(prev[:, ov_start:ov_start + blend], acc[:, :blend])
     return np.concatenate([head_new, mixed, acc[:, blend:]], axis=1)
 
 
@@ -731,8 +708,7 @@ def prepend_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.
     if accumulated_frames is None:
         return prev_frames, prev_audio
     frames = blend_video_prepend(prev_frames, accumulated_frames, overlap_frames, crossfade_frames)
-    overlap_samples = overlap_audio_samples(overlap_frames)
-    blend_samples = round(max(0, min(crossfade_frames, overlap_frames)) / FPS * SAMPLE_RATE)
+    overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
     audio = blend_audio_prepend(prev_audio, accumulated_audio, overlap_samples, blend_samples)
     return frames, audio
 
@@ -808,27 +784,131 @@ def parse_settings(values) -> ContinuationSettings:
     )
 
 
+def _infer_anchor_direction(s_mode: str, e_mode: str) -> str:
+    if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
+        return DIRECTION_BRIDGE
+    if e_mode == ANCHOR_LATENT:
+        return DIRECTION_BACKWARD
+    return DIRECTION_FORWARD
+
+
+def _inspect_anchor_slot(slot_label: str, path: str, warnings: list[str]) -> CheckpointSummary | None:
+    if not path:
+        return None
+    try:
+        return inspect_checkpoint(path)
+    except H3Error as exc:
+        warnings.append(f"Invalid {slot_label} latent: {html.escape(str(exc))}")
+        return None
+
+
+def _collect_anchor_warnings(
+    *,
+    s_mode: str,
+    e_mode: str,
+    s_path: str,
+    e_path: str,
+    start_sum: CheckpointSummary | None,
+    end_sum: CheckpointSummary | None,
+    direction: str,
+    settings: "ContinuationSettings",
+    f_int: int,
+    w_int: int,
+    h_int: int,
+    include_audio: bool,
+    mode: str,
+    is_img2img: bool,
+    has_guide: bool,
+    has_soundtrack: bool,
+) -> list[str]:
+    warnings: list[str] = []
+    has_latent = bool(start_sum is not None or end_sum is not None)
+    if mode == "ref2va" and ((not is_img2img and s_mode == ANCHOR_FRAME) or e_mode == ANCHOR_FRAME):
+        warnings.append("Ref2VA checkpoints use reference pictures, not FL2VA Start/End frames.")
+    if is_img2img and mode == "fl2va" and s_mode == ANCHOR_LATENT:
+        warnings.append("img2img input image conflicts with Start latent in FL2VA; switch to txt2img (or use Ref2VA).")
+
+    if start_sum is not None and end_sum is not None:
+        if (start_sum.width, start_sum.height) != (end_sum.width, end_sum.height):
+            warnings.append(
+                f"Bridge size mismatch: Start is {start_sum.width}x{start_sum.height}, "
+                f"End is {end_sum.width}x{end_sum.height}."
+            )
+        if start_sum.has_audio != end_sum.has_audio:
+            warnings.append("Bridge audio mismatch: one latent has audio and the other is silent.")
+
+    for slot_label, summary in (("Start", start_sum), ("End", end_sum)):
+        if summary is None:
+            continue
+        if w_int > 0 and h_int > 0 and (summary.width, summary.height) != (w_int, h_int):
+            warnings.append(
+                f"Size mismatch: {slot_label} latent is {summary.width}x{summary.height}, "
+                f"current size is {w_int}x{h_int}."
+            )
+        if summary.has_audio and not include_audio:
+            warnings.append(f"{slot_label} latent has audio, but Include generated audio is off.")
+        elif not summary.has_audio and include_audio:
+            warnings.append(f"{slot_label} latent is silent, while Include generated audio is on.")
+
+    if direction == DIRECTION_BRIDGE and (s_path or e_path) and f_int <= 2 * settings.overlap_frames:
+        warnings.append(
+            f"Frames ({f_int}) must be greater than twice the overlap ({2 * settings.overlap_frames}) in Bridge mode."
+        )
+    elif (has_latent or settings.windows > 1) and f_int <= settings.overlap_frames:
+        warnings.append(
+            f"Frames ({f_int}) must be greater than overlap ({settings.overlap_frames})."
+        )
+
+    if settings.windows > 1 and has_soundtrack:
+        warnings.append("Multiple windows generate fresh audio per window; set Soundtrack to Generated.")
+    if has_guide and has_latent:
+        warnings.append("Clear Guide video/audio — cannot combine Guide with a continuation latent.")
+    return warnings
+
+
+def _format_anchor_ready(
+    s_mode: str,
+    e_mode: str,
+    start_sum: CheckpointSummary | None,
+    end_sum: CheckpointSummary | None,
+    *,
+    is_img2img: bool,
+    plan_text: str,
+    stitch_previous: bool,
+) -> str:
+    start_desc = {
+        ANCHOR_NONE: "Text",
+        ANCHOR_FRAME: "img2img frame" if is_img2img else "Start frame",
+        ANCHOR_LATENT: f"Start latent `{html.escape(start_sum.path.name)}`" if start_sum else "Start latent",
+    }[s_mode]
+    end_desc = {
+        ANCHOR_NONE: "Free end",
+        ANCHOR_FRAME: "Last frame",
+        ANCHOR_LATENT: f"End latent `{html.escape(end_sum.path.name)}`" if end_sum else "End latent",
+    }[e_mode]
+    details = []
+    if plan_text:
+        details.append(plan_text)
+    if start_sum is not None or end_sum is not None:
+        details.append("auto-stitch" if stitch_previous else "no stitch")
+    suffix = f": {', '.join(details)}" if details else ""
+    return f"✓ {start_desc} → {end_desc}{suffix}"
+
+
 def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end_latent,
                             windows, overlap, crossfade, stitch_previous, window_prompts="") -> ContinuationSettings:
     """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent)."""
     s_mode = parse_anchor_mode(start_mode)
     e_mode = parse_anchor_mode(end_mode)
-    if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
-        direction = DIRECTION_BRIDGE
-        continue_from = start_latent
-        continue_to = end_latent
+    direction = _infer_anchor_direction(s_mode, e_mode)
+    if direction == DIRECTION_BRIDGE:
+        continue_from, continue_to = start_latent, end_latent
+    elif direction == DIRECTION_BACKWARD:
+        continue_from, continue_to = end_latent, ""
     elif s_mode == ANCHOR_LATENT:
-        direction = DIRECTION_FORWARD
-        continue_from = start_latent
-        continue_to = ""
-    elif e_mode == ANCHOR_LATENT:
-        direction = DIRECTION_BACKWARD
-        continue_from = end_latent
-        continue_to = ""
+        continue_from, continue_to = start_latent, ""
     else:
-        direction = DIRECTION_FORWARD
-        continue_from = ""
-        continue_to = ""
+        continue_from, continue_to = "", ""
     return parse_settings([
         save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
         window_prompts, direction, continue_to,
@@ -870,13 +950,6 @@ def evaluate_anchors(
 
     s_path = extract_file_path(start_latent_path) if s_mode == ANCHOR_LATENT else ""
     e_path = extract_file_path(end_latent_path) if e_mode == ANCHOR_LATENT else ""
-    if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
-        direction = DIRECTION_BRIDGE
-    elif e_mode == ANCHOR_LATENT:
-        direction = DIRECTION_BACKWARD
-    else:
-        direction = DIRECTION_FORWARD
-
     try:
         f_int = int(frames or 1)
         w_int = int(width or 0)
@@ -884,74 +957,27 @@ def evaluate_anchors(
         settings = resolve_anchor_settings(
             s_mode, e_mode, save_latent, s_path, e_path, windows, overlap, crossfade, stitch_previous
         )
+        direction = settings.direction
         plan_text = format_plan(f_int, settings)
     except (H3Error, TypeError, ValueError) as exc:
         msg = f"⚠️ {html.escape(str(exc))}"
-        return direction, msg, f"**Plan:** {html.escape(str(exc))}"
+        return _infer_anchor_direction(s_mode, e_mode), msg, f"**Plan:** {html.escape(str(exc))}"
 
     warnings: list[str] = []
-    start_sum: CheckpointSummary | None = None
-    end_sum: CheckpointSummary | None = None
-    if s_path:
-        try:
-            start_sum = inspect_checkpoint(s_path)
-        except H3Error as exc:
-            warnings.append(f"Invalid Start latent: {html.escape(str(exc))}")
-    if e_path:
-        try:
-            end_sum = inspect_checkpoint(e_path)
-        except H3Error as exc:
-            warnings.append(f"Invalid End latent: {html.escape(str(exc))}")
-
-    has_latent = bool(start_sum is not None or end_sum is not None)
-    if mode == "ref2va" and ((not is_img2img and s_mode == ANCHOR_FRAME) or e_mode == ANCHOR_FRAME):
-        warnings.append("Ref2VA checkpoints use reference pictures, not FL2VA Start/End frames.")
-    if is_img2img and mode == "fl2va" and s_mode == ANCHOR_LATENT:
-        warnings.append("img2img input image conflicts with Start latent in FL2VA; switch to txt2img (or use Ref2VA).")
-
-    if start_sum is not None and end_sum is not None:
-        if (start_sum.width, start_sum.height) != (end_sum.width, end_sum.height):
-            warnings.append(
-                f"Bridge size mismatch: Start is {start_sum.width}x{start_sum.height}, "
-                f"End is {end_sum.width}x{end_sum.height}."
-            )
-        if start_sum.has_audio != end_sum.has_audio:
-            warnings.append("Bridge audio mismatch: one latent has audio and the other is silent.")
-
-    if w_int > 0 and h_int > 0:
-        for slot_label, summary in (("Start", start_sum), ("End", end_sum)):
-            if summary is not None and (summary.width, summary.height) != (w_int, h_int):
-                warnings.append(
-                    f"Size mismatch: {slot_label} latent is {summary.width}x{summary.height}, "
-                    f"current size is {w_int}x{h_int}."
-                )
-
-    for slot_label, summary in (("Start", start_sum), ("End", end_sum)):
-        if summary is None:
-            continue
-        if summary.has_audio and not include_audio:
-            warnings.append(f"{slot_label} latent has audio, but Include generated audio is off.")
-        elif not summary.has_audio and include_audio:
-            warnings.append(f"{slot_label} latent is silent, while Include generated audio is on.")
-
-    if direction == DIRECTION_BRIDGE and (s_path or e_path) and f_int <= 2 * settings.overlap_frames:
-        warnings.append(
-            f"Frames ({f_int}) must be greater than twice the overlap ({2 * settings.overlap_frames}) in Bridge mode."
+    start_sum = _inspect_anchor_slot("Start", s_path, warnings)
+    end_sum = _inspect_anchor_slot("End", e_path, warnings)
+    warnings.extend(
+        _collect_anchor_warnings(
+            s_mode=s_mode, e_mode=e_mode, s_path=s_path, e_path=e_path,
+            start_sum=start_sum, end_sum=end_sum, direction=direction, settings=settings,
+            f_int=f_int, w_int=w_int, h_int=h_int, include_audio=include_audio,
+            mode=mode, is_img2img=is_img2img, has_guide=has_guide, has_soundtrack=has_soundtrack,
         )
-    elif (has_latent or settings.windows > 1) and f_int <= settings.overlap_frames:
-        warnings.append(
-            f"Frames ({f_int}) must be greater than overlap ({settings.overlap_frames})."
-        )
-
-    if settings.windows > 1 and has_soundtrack:
-        warnings.append("Multiple windows generate fresh audio per window; set Soundtrack to Generated.")
-    if has_guide and has_latent:
-        warnings.append("Clear Guide video/audio — cannot combine Guide with a continuation latent.")
+    )
 
     plan_md = f"**Plan:** {plan_text}" if plan_text else ""
     if warnings:
-        status_md = "  \n".join(f"⚠️ {w}" for w in warnings)
-        return direction, status_md, plan_md
+        return direction, "  \n".join(f"⚠️ {w}" for w in warnings), plan_md
 
     hints: list[str] = []
     if s_mode == ANCHOR_LATENT and not s_path:
@@ -968,23 +994,11 @@ def evaluate_anchors(
     if not settings.active and s_mode == ANCHOR_NONE and e_mode == ANCHOR_NONE:
         return direction, "", plan_md
 
-    start_desc = {
-        ANCHOR_NONE: "Text",
-        ANCHOR_FRAME: "img2img frame" if is_img2img else "Start frame",
-        ANCHOR_LATENT: f"Start latent `{html.escape(start_sum.path.name)}`" if start_sum else "Start latent",
-    }[s_mode]
-    end_desc = {
-        ANCHOR_NONE: "Free end",
-        ANCHOR_FRAME: "Last frame",
-        ANCHOR_LATENT: f"End latent `{html.escape(end_sum.path.name)}`" if end_sum else "End latent",
-    }[e_mode]
-    details = []
-    if plan_text:
-        details.append(plan_text)
-    if has_latent:
-        details.append("auto-stitch" if settings.stitch_previous else "no stitch")
-    suffix = f": {', '.join(details)}" if details else ""
-    return direction, f"✓ {start_desc} → {end_desc}{suffix}", plan_md
+    status_md = _format_anchor_ready(
+        s_mode, e_mode, start_sum, end_sum,
+        is_img2img=is_img2img, plan_text=plan_text, stitch_previous=settings.stitch_previous,
+    )
+    return direction, status_md, plan_md
 
 
 def validate_request(settings: ContinuationSettings, request, *, is_img2img: bool, has_guide: bool,
@@ -1002,47 +1016,30 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
                 f"H3 Frames ({request.frames}) must be greater than twice the Continuation overlap "
                 f"({2 * settings.overlap_frames}) in Bridge mode."
             )
-        if settings.windows > 1 and has_soundtrack:
-            raise H3Error(
-                "H3 Continuation with multiple windows generates fresh audio per window; set Soundtrack to Generated."
-            )
-        if (is_img2img or request.first_frame) and request.mode == "fl2va":
-            raise H3Error(
-                "H3 Bridge continuation cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
-                "(or use Ref2VA if you want reference pictures)."
-            )
-        if request.last_frame:
-            raise H3Error(
-                "H3 Bridge continuation pins the end of the clip from the End latent; clear Last frame."
-            )
-        if has_guide:
-            raise H3Error(
-                "H3 Continuation from a latent cannot be combined with the Guide accordion. Clear Guide video/audio."
-            )
-        return
-    if settings.continue_from or settings.windows > 1:
-        if request.frames <= settings.overlap_frames:
-            raise H3Error(
-                f"H3 Frames ({request.frames}) must be greater than Continuation overlap ({settings.overlap_frames})."
-            )
+    elif (settings.continue_from or settings.windows > 1) and request.frames <= settings.overlap_frames:
+        raise H3Error(
+            f"H3 Frames ({request.frames}) must be greater than Continuation overlap ({settings.overlap_frames})."
+        )
     if settings.windows > 1 and has_soundtrack:
         raise H3Error(
             "H3 Continuation with multiple windows generates fresh audio per window; set Soundtrack to Generated."
         )
-    if settings.continue_from:
-        if settings.is_backward and request.last_frame:
-            raise H3Error(
-                "H3 Backward continuation pins the end of the clip from the saved latent; clear Last frame."
-            )
-        if not settings.is_backward and (is_img2img or request.first_frame) and request.mode == "fl2va":
-            raise H3Error(
-                "H3 Continuation from a latent cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
-                "(or use Ref2VA if you want reference pictures)."
-            )
-        if has_guide:
-            raise H3Error(
-                "H3 Continuation from a latent cannot be combined with the Guide accordion. Clear Guide video/audio."
-            )
+    has_start_latent = bool(settings.continue_from and not settings.is_backward)
+    has_end_latent = bool(settings.continue_to or (settings.continue_from and settings.is_backward))
+    if has_start_latent and (is_img2img or request.first_frame) and request.mode == "fl2va":
+        label = "H3 Bridge continuation" if settings.is_bridge else "H3 Continuation from a latent"
+        raise H3Error(
+            f"{label} cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
+            "(or use Ref2VA if you want reference pictures)."
+        )
+    if has_end_latent and request.last_frame:
+        label = "H3 Bridge continuation" if settings.is_bridge else "H3 Backward continuation"
+        source_desc = "End latent" if settings.is_bridge else "saved latent"
+        raise H3Error(f"{label} pins the end of the clip from the {source_desc}; clear Last frame.")
+    if (settings.is_bridge or settings.continue_from) and has_guide:
+        raise H3Error(
+            "H3 Continuation from a latent cannot be combined with the Guide accordion. Clear Guide video/audio."
+        )
 
 
 def plan_infotext(settings: ContinuationSettings, source: ContinuationState | None = None,
@@ -1058,48 +1055,43 @@ def plan_infotext(settings: ContinuationSettings, source: ContinuationState | No
 
 
 def summarize_checkpoint(path: str | Path) -> str:
-    """Short human-readable summary for the UI status line."""
+    """Short human-readable summary for the UI status line (header-only)."""
     if not path:
         return ""
     try:
-        state = load_checkpoint(path)
+        summary = inspect_checkpoint(path)
     except H3Error as exc:
-        return f"Invalid continuation file: {exc}"
-    audio = "with audio" if state.audio_latent is not None else "silent"
-    return (f"Loaded `{state.path.name}`: {state.frames} frames ({state.frames / FPS:.2f} s), "
-            f"{state.width}x{state.height}, {audio}.")
+        return f"Invalid continuation file: {html.escape(str(exc))}"
+    audio = "with audio" if summary.has_audio else "silent"
+    return (f"Loaded `{summary.path.name}`: {summary.frames} frames ({summary.frames / FPS:.2f} s), "
+            f"{summary.width}x{summary.height}, {audio}.")
 
 
 def summarize_bridge_checkpoints(start_path: str | Path, end_path: str | Path) -> str:
     """Short human-readable status summary for Start + End bridge checkpoints, flagging mismatches."""
     lines = []
-    start_state = None
-    end_state = None
-    if start_path:
+    start_sum = None
+    end_sum = None
+    for slot_label, slot_path in (("Start", start_path), ("End", end_path)):
+        if not slot_path:
+            lines.append(f"{slot_label} latent: not loaded.")
+            continue
         try:
-            start_state = load_checkpoint(start_path)
-            s_audio = "with audio" if start_state.audio_latent is not None else "silent"
-            lines.append(f"Start `{start_state.path.name}`: {start_state.frames} frames "
-                         f"({start_state.frames / FPS:.2f} s), {start_state.width}x{start_state.height}, {s_audio}.")
+            summary = inspect_checkpoint(slot_path)
+            audio = "with audio" if summary.has_audio else "silent"
+            lines.append(f"{slot_label} `{summary.path.name}`: {summary.frames} frames "
+                         f"({summary.frames / FPS:.2f} s), {summary.width}x{summary.height}, {audio}.")
+            if slot_label == "Start":
+                start_sum = summary
+            else:
+                end_sum = summary
         except H3Error as exc:
-            lines.append(f"Invalid Start latent: {html.escape(str(exc))}")
-    else:
-        lines.append("Start latent: not loaded.")
-    if end_path:
-        try:
-            end_state = load_checkpoint(end_path)
-            e_audio = "with audio" if end_state.audio_latent is not None else "silent"
-            lines.append(f"End `{end_state.path.name}`: {end_state.frames} frames "
-                         f"({end_state.frames / FPS:.2f} s), {end_state.width}x{end_state.height}, {e_audio}.")
-        except H3Error as exc:
-            lines.append(f"Invalid End latent: {html.escape(str(exc))}")
-    else:
-        lines.append("End latent: not loaded.")
-    if start_state is not None and end_state is not None:
-        if (start_state.width, start_state.height) != (end_state.width, end_state.height):
-            lines.append(f"**Warning:** size mismatch ({start_state.width}x{start_state.height} vs "
-                         f"{end_state.width}x{end_state.height}).")
-        if (start_state.audio_latent is not None) != (end_state.audio_latent is not None):
+            lines.append(f"Invalid {slot_label} latent: {html.escape(str(exc))}")
+    if start_sum is not None and end_sum is not None:
+        if (start_sum.width, start_sum.height) != (end_sum.width, end_sum.height):
+            lines.append(f"**Warning:** size mismatch ({start_sum.width}x{start_sum.height} vs "
+                         f"{end_sum.width}x{end_sum.height}).")
+        if start_sum.has_audio != end_sum.has_audio:
             lines.append("**Warning:** audio mismatch (one clip has audio and the other is silent).")
     return "  \n".join(lines)
 

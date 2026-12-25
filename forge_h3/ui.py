@@ -22,6 +22,7 @@ from .contracts import (
 from .integration import checkpoint_info
 from .keyframes import IMAGE_STITCH
 from .models import ROLE_LABELS, inspect_model
+from .ui_continuation import ContinuationFields
 from .ui_media import MediaFields
 from .ui_state import frame_view, mode_text, preset_frame_view
 from .upscale import MAX_SCALE as MAX_UPSCALE
@@ -119,7 +120,7 @@ def _preset_allows_h3_video(preset_value) -> bool:
     return arch in ("", "all", H3_PRESET)
 
 
-class Panel(MediaFields):
+class Panel(MediaFields, ContinuationFields):
     def __init__(self, is_img2img):
         self.tab = "img2img" if is_img2img else "txt2img"
         self.is_img2img = is_img2img
@@ -135,79 +136,7 @@ class Panel(MediaFields):
             self.cont_direction = gr.Textbox(value=extend.DIRECTION_FORWARD, visible=False, show_label=False,
                                              label=None, elem_id=f"{self.tab}_h3_cont_direction")
             start_hidden(self.cont_direction)
-        # Unified H3 Start / End stitching bar (relocated directly below the main prompt by h3_window_bar.js)
-        with gr.Column(visible=False, elem_id=f"{self.tab}_h3_prompt_bar",
-                       elem_classes=["h3-prompt-bar"]) as self.prompt_bar:
-            start_hidden(self.prompt_bar)
-            with gr.Row(elem_id=f"{self.tab}_h3_bar_top", elem_classes=["h3-bar-row"]):
-                self.start_mode = gr.Radio(
-                    list(extend.ANCHOR_CHOICES),
-                    value=extend.ANCHOR_FRAME if is_img2img else extend.ANCHOR_NONE,
-                    label="Start anchor",
-                    elem_id=f"{self.tab}_h3_start_mode",
-                    elem_classes=["h3-seg"],
-                )
-                self.end_mode = gr.Radio(
-                    list(extend.ANCHOR_CHOICES),
-                    value=extend.ANCHOR_NONE,
-                    label="End anchor",
-                    elem_id=f"{self.tab}_h3_end_mode",
-                    elem_classes=["h3-seg"],
-                )
-                self.cont_save = gr.Checkbox(
-                    value=False,
-                    label="Save continuation latent",
-                    elem_id=f"{self.tab}_h3_cont_save",
-                    elem_classes=["h3-bar-check"],
-                )
-                self.cont_stitch = gr.Checkbox(
-                    value=True,
-                    label="Stitch with previous MP4",
-                    visible=False,
-                    elem_id=f"{self.tab}_h3_cont_stitch",
-                    elem_classes=["h3-bar-check"],
-                )
-                start_hidden(self.cont_stitch)
-            with gr.Row(visible=False, elem_id=f"{self.tab}_h3_bar_slots",
-                        elem_classes=["h3-slots-row"]) as self.bar_slots:
-                start_hidden(self.bar_slots)
-                with gr.Column(visible=False, scale=1, min_width=180, elem_id=f"{self.tab}_h3_start_slot",
-                               elem_classes=["h3-slot"]) as self.start_slot:
-                    start_hidden(self.start_slot)
-                    self.start_frame = gr.Image(
-                        type="pil", sources=["upload", "clipboard"], label="Start frame", height=130,
-                        visible=False, elem_id=f"{self.tab}_h3_start_frame",
-                    )
-                    start_hidden(self.start_frame)
-                    self.start_img2img_note = gr.Markdown(
-                        "Uses the **img2img input image** above as Start frame.",
-                        visible=False, elem_id=f"{self.tab}_h3_start_i2i_note",
-                    )
-                    start_hidden(self.start_img2img_note)
-                    self.cont_from = gr.File(
-                        file_types=[".safetensors"],
-                        label="Start latent (.h3cont.safetensors)",
-                        visible=False, elem_id=f"{self.tab}_h3_cont_from",
-                    )
-                    start_hidden(self.cont_from)
-                with gr.Column(visible=False, scale=1, min_width=180, elem_id=f"{self.tab}_h3_end_slot",
-                               elem_classes=["h3-slot"]) as self.end_slot:
-                    start_hidden(self.end_slot)
-                    self.last_frame = gr.Image(
-                        type="pil", sources=["upload", "clipboard"], label="Last frame", height=130,
-                        visible=False, elem_id=f"{self.tab}_h3_last_frame",
-                    )
-                    start_hidden(self.last_frame)
-                    self.cont_to = gr.File(
-                        file_types=[".safetensors"],
-                        label="End latent (.h3cont.safetensors)",
-                        visible=False, elem_id=f"{self.tab}_h3_cont_to",
-                    )
-                    start_hidden(self.cont_to)
-            self.cont_status = gr.Markdown(
-                "", visible=False, elem_id=f"{self.tab}_h3_cont_status", elem_classes=["h3-bar-status"]
-            )
-            start_hidden(self.cont_status)
+        self.continuation_prompt_bar(is_img2img, start_hidden)
         with gr.Accordion("MiniMax H3", open=False, visible=False, elem_id=f"{self.tab}_h3_panel") as self.accordion:
             start_hidden(self.accordion)
             # what the inputs make with the selected checkpoint, and how long it is (describe)
@@ -275,30 +204,7 @@ class Panel(MediaFields):
             # any H3 checkpoint (ui_media.py)
             self.guide_fields()
             self.control_fields()
-            # finer continuation controls (Start/End anchors, Save latent, and Stitch live in prompt_bar above)
-            with gr.Accordion("Continuation — finer options", open=False, visible=False,
-                              elem_id=f"{self.tab}_h3_continuation") as self.continuation_accordion:
-                start_hidden(self.continuation_accordion)
-                gr.Markdown("Start/End frames or latents, **Save continuation latent**, and **Stitch with previous MP4** "
-                            "live in the H3 bar under the prompt. Tune multi-window chaining and seam blending below.")
-                with gr.Row():
-                    self.cont_windows = gr.Slider(minimum=1, maximum=extend.MAX_WINDOWS, step=1, value=1,
-                                                  label="Windows", elem_id=f"{self.tab}_h3_cont_windows")
-                    self.cont_overlap = gr.Dropdown(choices=list(extend.OVERLAP_LABELS),
-                                                    value=extend.DEFAULT_OVERLAP_LABEL,
-                                                    label="Overlap", elem_id=f"{self.tab}_h3_cont_overlap")
-                    self.cont_crossfade = gr.Slider(minimum=0, maximum=extend.DEFAULT_OVERLAP_FRAMES, step=1,
-                                                    value=extend.DEFAULT_CROSSFADE_FRAMES,
-                                                    label="Crossfade", elem_id=f"{self.tab}_h3_cont_crossfade")
-                self.cont_plan = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_plan")
-                self.cont_prompts = gr.Textbox(
-                    lines=3,
-                    visible=False,
-                    label="Next window prompts (optional)",
-                    placeholder="Optional — you can also put --- lines directly in the main prompt above.\nWindow 1 uses the main prompt; separate windows 2, 3, ... with a line containing ---",
-                    elem_id=f"{self.tab}_h3_cont_prompts",
-                )
-                start_hidden(self.cont_prompts)
+            self.continuation_accordion_fields(start_hidden)
             # after the generation, frame by frame with Forge's upscalers; the original video is kept
             with gr.Accordion("Upscale", open=False, elem_id=f"{self.tab}_h3_upscale"):
                 gr.Markdown("Upscales the finished video frame by frame and saves it next to the original, with "
@@ -323,9 +229,7 @@ class Panel(MediaFields):
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
-                self.cont_save, self.cont_from, self.cont_windows, self.cont_overlap, self.cont_crossfade,
-                self.cont_stitch, self.cont_prompts, self.cont_direction, self.cont_to,
-                self.start_mode, self.start_frame, self.end_mode]
+                *self.continuation_inputs]
 
     @property
     def frame_infotext_fields(self):
@@ -526,115 +430,18 @@ class Panel(MediaFields):
                                   gr.update(visible=video_active), gr.update(visible=video_active),
                                   gr.update(visible=bar_visible)]
 
-        def update_preset_bar(preset_value, saved, output):
-            saved = saved or {}
-            active = bool(saved.get("active"))
-            still_only = saved.get("variant") in STILL_VARIANTS
-            video_active = active and output == "Video" and not still_only
-            return gr.update(visible=video_active and _preset_allows_h3_video(preset_value))
-
-        def update_cont_overlap(overlap, crossfade):
-            try:
-                max_fade = extend.parse_overlap_frames(overlap)
-            except H3Error:
-                return gr.update()
-            try:
-                cur = extend.DEFAULT_CROSSFADE_FRAMES if crossfade in (None, "") else int(crossfade)
-            except (TypeError, ValueError):
-                cur = extend.DEFAULT_CROSSFADE_FRAMES
-            return gr.update(maximum=max_fade, value=min(max(0, cur), max_fade))
-
-        def update_cont_prompts_visibility(windows):
-            try:
-                show = int(windows or 1) > 1
-            except (TypeError, ValueError):
-                show = False
-            return gr.update(visible=show)
-
-        def update_bar_state(saved, start_mode, end_mode, start_frame_present, end_frame_present,
-                             start_obj, end_obj, save_latent, stitch_previous, windows, overlap, crossfade,
-                             frames, include_audio, guide_video, guide_audio, soundtrack, width, height):
-            saved = saved or {}
-            mode = saved.get("mode", "fl2va")
-            try:
-                s_mode = extend.parse_anchor_mode(start_mode)
-            except H3Error:
-                s_mode = extend.ANCHOR_NONE
-            try:
-                e_mode = extend.parse_anchor_mode(end_mode)
-            except H3Error:
-                e_mode = extend.ANCHOR_NONE
-            show_start_frame = (not self.is_img2img) and s_mode == extend.ANCHOR_FRAME
-            show_start_i2i_note = self.is_img2img and s_mode == extend.ANCHOR_FRAME and mode == "fl2va"
-            show_start_latent = s_mode == extend.ANCHOR_LATENT
-            show_end_frame = e_mode == extend.ANCHOR_FRAME
-            show_end_latent = e_mode == extend.ANCHOR_LATENT
-            show_start_slot = show_start_frame or show_start_i2i_note or show_start_latent
-            show_end_slot = show_end_frame or show_end_latent
-            show_slots = show_start_slot or show_end_slot
-            has_latent = show_start_latent or show_end_latent
-            has_soundtrack = bool(include_audio and soundtrack not in (None, "", "Generated"))
-            direction, status_md, plan_md = extend.evaluate_anchors(
-                start_mode=s_mode,
-                end_mode=e_mode,
-                start_frame_present=bool(start_frame_present),
-                end_frame_present=bool(end_frame_present),
-                start_latent_path=start_obj,
-                end_latent_path=end_obj,
-                frames=frames,
-                width=width,
-                height=height,
-                include_audio=bool(include_audio),
-                save_latent=bool(save_latent),
-                stitch_previous=stitch_previous is not False,
-                windows=windows,
-                overlap=overlap,
-                crossfade=crossfade,
-                mode=mode,
-                is_img2img=self.is_img2img,
-                has_guide=bool(guide_video or guide_audio),
-                has_soundtrack=has_soundtrack,
-            )
-            return [
-                gr.update(visible=show_slots),
-                gr.update(visible=show_start_slot),
-                gr.update(visible=show_start_frame),
-                gr.update(visible=show_start_i2i_note),
-                gr.update(visible=show_start_latent),
-                gr.update(visible=show_end_slot),
-                gr.update(visible=show_end_frame),
-                gr.update(visible=show_end_latent),
-                gr.update(visible=has_latent),
-                direction,
-                gr.update(value=status_md, visible=bool(status_md)),
-                plan_md,
-            ]
-
+        bar_kw, update_preset_bar, update_cont_overlap, update_cont_prompts_visibility = self.bind_continuation(
+            native[0], COMPONENTS, _preset_allows_h3_video
+        )
         self._update_preset_bar = update_preset_bar
         self._preset_bound = False
 
         switch, gallery = COMPONENTS.get(f"{self.tab}_h3_stitch"), COMPONENTS.get(STITCH_GALLERY.format(tab=self.tab))
-        width_comp = COMPONENTS.get(f"{self.tab}_width")
-        height_comp = COMPONENTS.get(f"{self.tab}_height")
         facts = [self.saved, self.output, native[0], switch if switch is not None else gr.State(False), self.pictures,
                  self.has_last, self.ref_media, self.guide_video, self.guide_audio, self.control_video, self.control_mask,
                  gallery if gallery is not None else gr.State(None), self.last_frame]
         described = dict(fn=self.describe, inputs=facts, outputs=[self.mode, self.frames], js=COUNT_PICTURES, queue=False,
                          show_progress=False)
-        bar_inputs = [
-            self.saved, self.start_mode, self.end_mode, self.start_frame_meta, self.end_frame_meta,
-            self.cont_from, self.cont_to, self.cont_save, self.cont_stitch, self.cont_windows,
-            self.cont_overlap, self.cont_crossfade, native[0], self.audio, self.guide_video, self.guide_audio,
-            self.soundtrack,
-            width_comp if width_comp is not None else gr.State(0),
-            height_comp if height_comp is not None else gr.State(0),
-        ]
-        bar_outputs = [
-            self.bar_slots, self.start_slot, self.start_frame, self.start_img2img_note, self.cont_from,
-            self.end_slot, self.last_frame, self.cont_to, self.cont_stitch, self.cont_direction,
-            self.cont_status, self.cont_plan,
-        ]
-        bar_kw = dict(fn=update_bar_state, inputs=bar_inputs, outputs=bar_outputs, queue=False, show_progress=False)
         for event in (checkpoint.change, self.output.change, modules.change):
             event(update, inputs=inputs, outputs=outputs, queue=False, show_progress=False).then(**described).then(**bar_kw)
         if preset is not None:
@@ -654,26 +461,6 @@ class Panel(MediaFields):
         for component in (native[0], self.last_frame, self.ref_media, self.guide_video, self.guide_audio,
                           self.control_video, self.control_mask):
             component.change(**described)
-        self.start_frame.change(lambda flag, _img: bool(flag), inputs=[self.start_frame_meta, self.start_frame],
-                                outputs=[self.start_frame_meta], js="(meta, img) => [img != null, null]",
-                                queue=False, show_progress=False).then(**bar_kw)
-        self.last_frame.change(lambda flag, _img: bool(flag), inputs=[self.end_frame_meta, self.last_frame],
-                               outputs=[self.end_frame_meta], js="(meta, img) => [img != null, null]",
-                               queue=False, show_progress=False).then(**bar_kw)
-        self.cont_overlap.change(update_cont_overlap, inputs=[self.cont_overlap, self.cont_crossfade],
-                                 outputs=[self.cont_crossfade], queue=False, show_progress=False)
-        self.cont_windows.change(update_cont_prompts_visibility, inputs=[self.cont_windows],
-                                 outputs=[self.cont_prompts], queue=False, show_progress=False)
-        watched_bar = [
-            self.start_mode, self.end_mode, self.cont_from, self.cont_to, self.cont_save, self.cont_stitch,
-            self.cont_windows, self.cont_overlap, self.cont_crossfade, native[0], self.audio,
-            self.guide_video, self.guide_audio, self.soundtrack,
-        ]
-        for comp in (width_comp, height_comp):
-            if comp is not None:
-                watched_bar.append(comp)
-        for component in watched_bar:
-            component.change(**bar_kw)
         # Frame changes update duration without overwriting any other native controls.
         native[0].change(lambda n, output: gr.update(value=f"{int(n)} frames / {FPS} FPS = {int(n) / FPS:.2f} seconds"),
                          inputs=[native[0], self.output], outputs=[duration], queue=False, show_progress=False)
