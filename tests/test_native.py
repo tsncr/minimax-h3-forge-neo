@@ -501,6 +501,22 @@ class VaeTests(unittest.TestCase):
             self.assertEqual(tuple(wave.shape), (1, 2, 32000))
             self.assertTrue(torch.isfinite(wave).all())
 
+    def test_audio_conv_transpose_works_with_offloaded_weights(self):
+        from forge_h3.native.audio_vae import OffloadableConvTranspose1d
+
+        torch.manual_seed(0)
+        conv = OffloadableConvTranspose1d(16, 8, kernel_size=4, stride=2, padding=1)
+        reference = OffloadableConvTranspose1d(16, 8, kernel_size=4, stride=2, padding=1)
+        reference.load_state_dict(conv.state_dict())
+        reference.double()
+        self.assertEqual((conv.weight_function, conv.bias_function), ([], []))
+        x = torch.randn(2, 16, 12, dtype=torch.float64)
+        for manual_cast in (False, True):
+            conv.parameters_manual_cast = manual_cast
+            with torch.inference_mode():
+                torch.testing.assert_close(conv(x), reference(x))
+        self.assertEqual(conv.weight.dtype, torch.float32)
+
 
 if __name__ == "__main__":
     unittest.main()

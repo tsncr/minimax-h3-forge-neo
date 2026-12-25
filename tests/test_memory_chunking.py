@@ -184,5 +184,53 @@ class ReserveVideoTests(unittest.TestCase):
         integration._reserve_video(p)
 
 
+@unittest.skipIf(torch is None, "needs torch")
+class AudioVaeOffloadTests(unittest.TestCase):
+    def _load_audio_vae(self):
+        fake_ck = types.ModuleType("comfy_kitchen")
+        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+            from forge_h3.native import audio_vae
+
+            return audio_vae
+
+    def test_offloadable_conv_transpose_casts_when_mismatched(self):
+        audio_vae = self._load_audio_vae()
+        torch.manual_seed(0)
+        conv = audio_vae.OffloadableConvTranspose1d(16, 8, kernel_size=4, stride=2, padding=1)
+        reference = audio_vae.OffloadableConvTranspose1d(16, 8, kernel_size=4, stride=2, padding=1)
+        reference.load_state_dict(conv.state_dict())
+        reference.double()
+        self.assertEqual((conv.weight_function, conv.bias_function), ([], []))
+        x = torch.randn(2, 16, 12, dtype=torch.float64)
+        for manual_cast in (False, True):
+            conv.parameters_manual_cast = manual_cast
+            with torch.inference_mode():
+                torch.testing.assert_close(conv(x), reference(x))
+        self.assertEqual(conv.weight.dtype, torch.float32)
+
+    def test_bigvgan_ups_offloadable_and_state_dict_matches_header(self):
+        import gzip
+        import json
+        from pathlib import Path
+
+        audio_vae = self._load_audio_vae()
+        with torch.device("meta"):
+            model = audio_vae.MiniMaxH3AudioVAE()
+        self.assertGreater(len(model.decoder.ups), 0)
+        for stage in model.decoder.ups:
+            for layer in stage:
+                self.assertIsInstance(layer, audio_vae.OffloadableConvTranspose1d)
+                self.assertEqual((layer.weight_function, layer.bias_function), ([], []))
+                self.assertFalse(layer.parameters_manual_cast)
+
+        headers_path = Path(__file__).with_name("fixtures") / "h3_headers.json.gz"
+        with gzip.open(headers_path, "rt", encoding="utf-8") as f:
+            header = json.load(f)["minimax_h3_audio_vae_fp32"]
+        file_keys = {k for k in header if k != "__metadata__"}
+        model_keys = set(model.state_dict().keys())
+        self.assertEqual(sorted(model_keys - file_keys), [])
+        self.assertEqual(sorted(file_keys - model_keys), [])
+
+
 if __name__ == "__main__":
     unittest.main()

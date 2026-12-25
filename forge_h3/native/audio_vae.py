@@ -328,6 +328,37 @@ class AMPBlock1(nn.Module):
         return x
 
 
+class OffloadableConvTranspose1d(nn.ConvTranspose1d):
+    """Forge's using_forge_operations does not swap nn.ConvTranspose1d; expose Forge's offload attributes and cast
+    weight/bias to the input's device/dtype when partially offloaded (matching video_vae.CausalConv3d)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.parameters_manual_cast = False
+        self.weight_function, self.bias_function = [], []
+
+    def forward(self, input, output_size=None):
+        if self.padding_mode != "zeros":
+            raise ValueError("Only `zeros` padding mode is supported for ConvTranspose1d")
+        output_padding = self._output_padding(
+            input, output_size, self.stride, self.padding, self.kernel_size, 1, self.dilation
+        )
+        needs_cast = (
+            self.parameters_manual_cast
+            or self.weight.device != input.device
+            or self.weight.dtype != input.dtype
+            or (self.bias is not None and (self.bias.device != input.device or self.bias.dtype != input.dtype))
+        )
+        if needs_cast:
+            with kernels.weight_and_bias(self, input) as (weight, bias):
+                return F.conv_transpose1d(
+                    input, weight, bias, self.stride, self.padding, output_padding, self.groups, self.dilation
+                )
+        return F.conv_transpose1d(
+            input, self.weight, self.bias, self.stride, self.padding, output_padding, self.groups, self.dilation
+        )
+
+
 class BigVGAN(nn.Module):
     """BigVGAN vocoder (MiniMax H3 32 kHz configuration).
 
@@ -354,7 +385,7 @@ class BigVGAN(nn.Module):
             self.ups.append(
                 nn.ModuleList(
                     [
-                        nn.ConvTranspose1d(
+                        OffloadableConvTranspose1d(
                             upsample_initial_channel // (2 ** i),
                             upsample_initial_channel // (2 ** (i + 1)),
                             k,
