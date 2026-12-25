@@ -52,8 +52,14 @@ class MiniMaxH3(BASE):
     # discrete flow, timestep = sigma * 1000 as the DiT expects; the audio stream derives its own shift from the video sigma
     sampling_settings = {"shift": VIDEO_SHIFT, "multiplier": 1000, "audio_shift": AUDIO_SHIFT}
 
-    # ComfyUI's 0.114 under its 0.01 MB/element estimate; Forge Neo's KModel uses 0.02
-    memory_usage_factor = 0.057
+    # Forge Neo's KModel.memory_required computes batch * packed * dtype_size(2) * 0.02 * factor * 1024^2
+    # (~3932 * factor KiB per 96-element video token per batch item). The legacy ComfyUI value 0.057
+    # (~224 KiB/vtok at batch=1, ~448 KiB/vtok at batch=2) assumed un-chunked dense attention and
+    # over-reserved ~15 GB at 1664x1152 x 124f, forcing unnecessary KModel offloading. At 0.008
+    # (~31.5 KiB/vtok at batch=1, ~62.9 KiB/vtok at batch=2), Forge's baseline stays safely below
+    # video_sampling_memory (64 KiB/tok sparse/Veda, 96 KiB/tok dense) so integration._reserve_video
+    # sets the exact working-VRAM reservation.
+    memory_usage_factor = 0.008
     supported_inference_dtypes = [torch.bfloat16, torch.float32]
 
     unet_extra_config = {}

@@ -183,6 +183,100 @@ class ReserveVideoTests(unittest.TestCase):
         p = types.SimpleNamespace(sd_model=types.SimpleNamespace(generation=None))
         integration._reserve_video(p)
 
+    def test_reserve_video_uses_cfg_aware_batch_and_4d_shape(self):
+        from forge_h3 import integration
+
+        fake_backend = types.ModuleType("backend")
+        fake_mm = types.ModuleType("backend.memory_management")
+        fake_mm.dtype_size = lambda _d: 2
+        fake_mm.should_use_fp16 = lambda _d: True
+        fake_mm.vae_device = lambda: "cpu"
+        fake_args_mod = types.ModuleType("backend.args")
+        fake_args_mod.args = types.SimpleNamespace(fp32_vae=False)
+        fake_backend.memory_management = fake_mm
+        fake_backend.args = fake_args_mod
+        fake_quant = types.ModuleType("backend.quant_ops")
+        fake_quant.ck = types.SimpleNamespace()
+        fake_modules = types.ModuleType("modules")
+        fake_modules.shared = types.SimpleNamespace(batch_cond_uncond=True)
+        fake_modules.paths_internal = types.SimpleNamespace(models_path="/tmp")
+
+        seen_shapes = []
+        recorded = []
+
+        class FakeUnet:
+            def __init__(self):
+                def _mem(shape):
+                    seen_shapes.append(list(shape))
+                    return shape[0] * 100
+
+                self.model = types.SimpleNamespace(memory_required=_mem)
+
+            def clone(self):
+                return self
+
+            def add_extra_preserved_memory_during_sampling(self, nbytes):
+                recorded.append(nbytes)
+
+        shapes = types.SimpleNamespace(
+            video=(1, 24, 37, 72, 104),
+            audio=(1, 32, 2, 207),
+            video_size=24 * 37 * 72 * 104,
+        )
+        packed = shapes.video_size + 32 * 2 * 207
+        gen = types.SimpleNamespace(
+            shapes=shapes, keyframes=[], refs=[], vision_spans=[], sparse=None, veda=object()
+        )
+        engine = types.SimpleNamespace(generation=gen, forge_objects=types.SimpleNamespace(unet=FakeUnet()))
+        fake_engine_mod = types.ModuleType("forge_h3.native.engine")
+        fake_engine_mod.video_sampling_memory = lambda _gen, *, attention_mode="default": 5000
+
+        with patch.dict(
+            sys.modules,
+            {
+                "forge_h3.native.engine": fake_engine_mod,
+                "backend": fake_backend,
+                "backend.memory_management": fake_mm,
+                "backend.args": fake_args_mod,
+                "backend.quant_ops": fake_quant,
+                "modules": fake_modules,
+            },
+        ):
+            integration._reserve_video(types.SimpleNamespace(sd_model=engine, cfg_scale=1.0))
+            self.assertEqual(seen_shapes, [[1, 1, 1, packed]])
+            self.assertEqual(recorded, [4900])
+
+            seen_shapes.clear()
+            recorded.clear()
+            integration._reserve_video(types.SimpleNamespace(sd_model=engine, cfg_scale=4.0))
+            self.assertEqual(seen_shapes, [[2, 1, 1, packed]])
+            self.assertEqual(recorded, [4800])
+
+    @unittest.skipIf(torch is None, "needs torch")
+    def test_memory_usage_factor_stays_below_video_sampling_memory(self):
+        import forge_stubs
+
+        stubs = forge_stubs.engine_modules()
+        stubs.setdefault("comfy_kitchen", types.ModuleType("comfy_kitchen"))
+        sys.modules.pop("forge_h3.native.model", None)
+        sys.modules.pop("forge_h3.native.engine", None)
+        with patch.dict(sys.modules, stubs):
+            from forge_h3.native import engine, model
+
+            self.assertEqual(model.MiniMaxH3.memory_usage_factor, 0.008)
+            shapes = types.SimpleNamespace(
+                video=(1, 24, 37, 72, 104),
+                audio=(1, 32, 2, 207),
+                video_size=24 * 37 * 72 * 104,
+            )
+            packed = shapes.video_size + 32 * 2 * 207
+            gen = types.SimpleNamespace(shapes=shapes, keyframes=[], refs=[], vision_spans=[])
+            for mode in ("veda", "sparse", "dense"):
+                target = engine.video_sampling_memory(gen, attention_mode=mode)
+                for batch in (1, 2):
+                    baseline = batch * packed * 2 * 0.02 * model.MiniMaxH3.memory_usage_factor * 1024 * 1024
+                    self.assertLess(baseline, target, f"{mode} batch={batch}")
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class AudioVaeOffloadTests(unittest.TestCase):

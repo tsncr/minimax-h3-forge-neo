@@ -406,14 +406,18 @@ def make_stage2_hook(
             if settings.keep_audio and draft_audio.numel():
                 engine.generation.pinned_audio = draft_audio.detach().cpu().float()
 
+            p_s2 = copy.copy(p)
+            if settings.refiner == REFINER_REGEN_2K:
+                p_s2.cfg_scale = 1.0
+
             setup_attention_fn(p)
             if settings.refiner == REFINER_REGEN_2K:
                 if not regen_lora:
                     raise detail.missing_lora()
                 detail.apply_lora(engine, regen_lora)
             if reserve_low_rank_fn is not None:
-                reserve_low_rank_fn(p)
-            reserve_video_fn(p)
+                reserve_low_rank_fn(p_s2)
+            reserve_video_fn(p_s2)
 
             audio_scaled = (draft_audio * engine.generation.audio_scale).to(upscaled_video.dtype)
             packed_init = engine.generation.shapes.pack(upscaled_video, audio_scaled)
@@ -431,13 +435,10 @@ def make_stage2_hook(
                     raise H3Error("2-Stage refine could not capture Forge's conditioning from Stage 1.")
                 cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
 
-            p_s2 = copy.copy(p)
             p_s2.width = final_w
             p_s2.height = final_h
             p_s2.steps = s2_steps
             p_s2.denoising_strength = 0.99
-            if settings.refiner == REFINER_REGEN_2K:
-                p_s2.cfg_scale = 1.0
             p_s2.sampler_name = "Euler"
             p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
             p_s2.seeds = [seed]

@@ -1239,12 +1239,13 @@ def _reserve_video(p):
     base = 0
     try:
         from modules import shared
-        batch = 2 if getattr(shared, "batch_cond_uncond", True) else 1
+        cfg = float(getattr(p, "cfg_scale", 1.0) or 1.0)
+        batch = 2 if (cfg != 1.0 and getattr(shared, "batch_cond_uncond", True)) else 1
         packed = generation.shapes.video_size + (
             generation.shapes.audio[1] * generation.shapes.audio[2] * generation.shapes.audio[3]
             if len(generation.shapes.audio) >= 4 else 0
         )
-        base = int(unet.model.memory_required([batch, 1, packed]))
+        base = int(unet.model.memory_required([batch, 1, 1, packed]))
     except Exception:
         base = 0
     extra = max(0, target - base)

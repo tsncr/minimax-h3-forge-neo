@@ -133,10 +133,12 @@ class Attention(nn.Module):
 
         if use_veda:
             out = veda.attention(q, k, v, options)
+            del q, k, v
             return chunked_linear(self.out_proj, out.reshape(s, self.heads * self.head_dim))
 
         out = kernels.attention(q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
                                 v.transpose(0, 1).unsqueeze(0), self.heads, transformer_options)
+        del q, k, v
         return chunked_linear(self.out_proj, out.squeeze(0))
 
 
