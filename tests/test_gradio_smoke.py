@@ -143,6 +143,7 @@ class GradioSmoke(unittest.TestCase):
             ])
             self.assertIs(panel.inputs[integration.PANEL_CONT_SAVE_FULL], panel.cont_save_full)
             self.assertTrue(panel.cont_save.value)
+            self.assertTrue(getattr(panel.cont_save, "do_not_save_to_config", False))
             self.assertTrue(panel.cont_save_full.value)
             self.assertIs(panel.inputs[integration.PANEL_HIRES_OVERRIDE_LORAS], panel.hires_override_loras)
             self.assertFalse(panel.hires_override_loras.value)

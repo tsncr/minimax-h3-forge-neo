@@ -35,6 +35,8 @@ class ContinuationFields:
                     elem_id=f"{self.tab}_h3_cont_save",
                     elem_classes=["h3-bar-check"],
                 )
+                # Prevent Forge's ui-config.json from restoring the old False default across restarts.
+                self.cont_save.do_not_save_to_config = True
                 self.cont_stitch = gr.Checkbox(
                     value=True,
                     label="Stitch with previous MP4",
