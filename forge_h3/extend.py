@@ -1960,7 +1960,16 @@ def _shift_and_trim_window_specs(window_specs, drop_lat_t: int) -> list[dict]:
     return shifted
 
 
-def _trim_base_stem(ckpt: Path, prev_video: Path | None) -> str:
+def _trim_base_stem(ckpt: Path, prev_video: Path | None, clip_name: str | None = None) -> str:
+    if clip_name:
+        from . import clip_naming
+
+        try:
+            _subfolders, safe_stem = clip_naming.sanitize_clip_name(clip_name)
+        except H3Error:
+            safe_stem = ""
+        if safe_stem:
+            return safe_stem
     if prev_video is not None:
         return prev_video.stem
     name = ckpt.name
@@ -2028,12 +2037,36 @@ def _default_relative_paths() -> bool:
         return True
 
 
+def _apply_clip_name_to_dir_and_stem(
+    out_dir: Path,
+    stem: str,
+    clip_name: str | None,
+    allowed_roots=(),
+) -> tuple[Path, str]:
+    if not clip_name:
+        return out_dir, stem
+    from . import clip_naming
+
+    try:
+        subfolders, safe_stem = clip_naming.sanitize_clip_name(clip_name)
+    except H3Error:
+        return out_dir, stem
+    next_dir = out_dir
+    if subfolders:
+        safe_dir = clip_naming.safe_subfolder_path(out_dir, subfolders, allowed_roots)
+        if safe_dir is not None:
+            next_dir = safe_dir
+            next_dir.mkdir(parents=True, exist_ok=True)
+    return next_dir, (safe_stem or stem)
+
+
 def _load_trim_context(
     path_or_file,
     *,
     output_dir: str | Path | None = None,
     allowed_roots=(),
     action_label: str = "trim",
+    clip_name: str | None = None,
 ) -> tuple[ContinuationState, Path | None, Path, str, str]:
     raw = extract_file_path(path_or_file)
     if not raw:
@@ -2046,7 +2079,8 @@ def _load_trim_context(
     out_dir = _pick_trim_output_dir(ckpt, prev_video, output_dir, allowed_roots=allowed_roots)
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = FULL_SUFFIX if state.is_full else SUFFIX
-    stem = _trim_base_stem(ckpt, prev_video)
+    stem = _trim_base_stem(ckpt, prev_video, clip_name=clip_name)
+    out_dir, stem = _apply_clip_name_to_dir_and_stem(out_dir, stem, clip_name, allowed_roots=allowed_roots)
     return state, prev_video, out_dir, stem, suffix
 
 
@@ -2076,7 +2110,9 @@ def _save_sliced_checkpoint(
     allowed_roots=(),
     relative_paths: bool | None = None,
     log_label: str = "Trim latent",
+    clip_name: str | None = None,
 ) -> tuple[str, str]:
+    out_dir, stem = _apply_clip_name_to_dir_and_stem(out_dir, stem, clip_name, allowed_roots=allowed_roots)
     out_ckpt, out_mp4 = _unique_tagged_paths(out_dir, stem, tag, suffix)
     trimmed_mp4 = ""
     if prev_video is not None and prev_video.is_file():
@@ -2156,13 +2192,18 @@ def trim_checkpoint(
     allowed_roots=(),
     ffmpeg: str = "",
     relative_paths: bool | None = None,
+    clip_name: str | None = None,
 ) -> tuple[str, str]:
     """Slice a `.h3cont` or `.h3full` latent (and companion MP4, if found) to the first `keep_frames` (`17k + 5`).
 
     Returns `(trimmed_latent_path, trimmed_mp4_path)` where `trimmed_mp4_path` is `""` if no MP4 was trimmed.
     """
     state, prev_video, out_dir, stem, suffix = _load_trim_context(
-        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="trim"
+        path_or_file,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        action_label="trim",
+        clip_name=clip_name,
     )
     keep = int(keep_frames)
     valid = valid_trim_frame_counts(state.frames)
@@ -2206,13 +2247,18 @@ def trim_checkpoint_tail(
     allowed_roots=(),
     ffmpeg: str = "",
     relative_paths: bool | None = None,
+    clip_name: str | None = None,
 ) -> tuple[str, str]:
     """Drop the first `start_frame` frames (`17*m`) from a `.h3cont`/`.h3full` latent, keeping the phase-aligned tail.
 
     Returns `(trimmed_latent_path, trimmed_mp4_path)` where `trimmed_mp4_path` is `""` if no MP4 was trimmed.
     """
     state, prev_video, out_dir, stem, suffix = _load_trim_context(
-        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="front-trim"
+        path_or_file,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        action_label="front-trim",
+        clip_name=clip_name,
     )
     start = int(start_frame)
     valid = valid_front_trim_starts(state.frames)
@@ -2256,13 +2302,18 @@ def excise_checkpoint_middle(
     allowed_roots=(),
     ffmpeg: str = "",
     relative_paths: bool | None = None,
+    clip_name: str | None = None,
 ) -> tuple[tuple[str, str], tuple[str, str]]:
     """Excise `[cut_start, cut_end)` from a latent, saving both Left and Right Bridge-ready checkpoints + MP4s.
 
     Returns `((left_ckpt, left_mp4), (right_ckpt, right_mp4))`.
     """
     state, prev_video, out_dir, stem, suffix = _load_trim_context(
-        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="excise"
+        path_or_file,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        action_label="excise",
+        clip_name=clip_name,
     )
     c_start = int(cut_start)
     c_end = int(cut_end)

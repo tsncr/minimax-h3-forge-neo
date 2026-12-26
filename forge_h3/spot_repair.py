@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageFilter
 
-from . import extend, recent_latents, temporal_desmear, video_hires
+from . import clip_naming, extend, recent_latents, temporal_desmear, video_hires
 from .contracts import FPS, H3Error
 
 MODES = ("repair", "bridge_bg_lock", "controlnet")
@@ -806,6 +806,8 @@ def run_spot_repair(
     relative_paths: bool = True,
     max_lat_override: int | None = None,
     sampler_runner: Callable[..., torch.Tensor] | None = None,
+    tab: str | None = None,
+    clip_name: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, str, str]:
     """Run window-localized 3D latent spot-repair and save a unique `_repair` checkpoint.
 
@@ -874,8 +876,29 @@ def run_spot_repair(
 
     ckpt_path = Path(job.source_path)
     out_dir = Path(output_dir).resolve() if output_dir else ckpt_path.resolve().parent
+    raw_clip_name = clip_name
+    if raw_clip_name is None:
+        active_tab = tab
+        if not active_tab and p is not None:
+            from . import video_save
+
+            active_tab = "img2img" if video_save.is_img2img(p) else "txt2img"
+        if active_tab:
+            raw_clip_name = clip_naming.get_clip_name(active_tab)
+    stem_override: str | None = None
+    if raw_clip_name:
+        try:
+            subfolders, safe_stem = clip_naming.sanitize_clip_name(raw_clip_name)
+        except H3Error:
+            subfolders, safe_stem = (), ""
+        if subfolders:
+            sub_dir = clip_naming.safe_subfolder_path(out_dir, subfolders, allowed_roots)
+            if sub_dir is not None:
+                out_dir = sub_dir
+        if safe_stem:
+            stem_override = safe_stem
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = extend._trim_base_stem(ckpt_path, None)
+    stem = extend._trim_base_stem(ckpt_path, None, clip_name=stem_override)
     suffix = extend.FULL_SUFFIX if state.is_full else extend.SUFFIX
     out_ckpt, out_mp4 = extend._unique_tagged_paths(out_dir, stem, "repair", suffix)
 
@@ -916,6 +939,7 @@ def install_repair_sampler(
     allowed_roots=(),
     ffmpeg: str = "",
     relative_paths: bool = True,
+    tab: str | None = None,
 ) -> None:
     """Wrap Forge's sampler so an armed `repair` job skips full generation and runs localized repair."""
     sampler = getattr(p, "sampler", None)
@@ -961,6 +985,7 @@ def install_repair_sampler(
                 allowed_roots=allowed_roots,
                 ffmpeg=ffmpeg,
                 relative_paths=relative_paths,
+                tab=tab,
             )
             p.h3_spot_repair_saved = saved_ckpt
             p.extra_generation_params[INFOTEXT] = job_summary(job)

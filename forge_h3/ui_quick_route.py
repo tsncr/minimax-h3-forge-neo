@@ -7,7 +7,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from . import extend, recent_latents, video_hires
+from . import clip_naming, extend, recent_latents, video_hires
 from .contracts import H3Error
 
 EMPTY_PICKER_LABEL = "No recent latents yet — generate a clip or click ↻"
@@ -119,6 +119,24 @@ def route_selected(selected: str | None, target: str, allowed_roots) -> tuple:
     raise ValueError(f"Unknown quick-route target: {target!r}")
 
 
+def rename_selected_latent(selected: str | None, new_name: str | None, allowed_roots) -> tuple:
+    """Rename the selected latent bundle and return `(picker_update, status_update)` with basename-only status."""
+    roots = list(allowed_roots) if allowed_roots else []
+    try:
+        summary = clip_naming.rename_latent_bundle(selected, new_name or "", allowed_roots=roots)
+    except H3Error as exc:
+        return gr.update(), gr.update(value=f"⚠️ {exc}", visible=True)
+    picker_update = refresh_choices(roots, summary["new_path"])
+    count = int(summary["renamed_count"])
+    noun = "file" if count == 1 else "files"
+    msg = (
+        f"Renamed {count} {noun} → `{summary['new_name']}`."
+        if count > 0
+        else f"Already named `{summary['new_name']}`."
+    )
+    return picker_update, gr.update(value=msg, visible=True)
+
+
 class QuickRouteFields:
     """Mixin adding the recent-latents dropdown and 1-click route buttons inside `self.prompt_bar`."""
 
@@ -192,6 +210,29 @@ class QuickRouteFields:
                     elem_id=f"{self.tab}_h3_route_spot_repair",
                     elem_classes=["h3-quick-route-btn", "h3-spot-repair-trigger"],
                 )
+            with gr.Row(
+                elem_id=f"{self.tab}_h3_clip_name_row",
+                elem_classes=["h3-bar-row", "h3-clip-name-row"],
+            ) as self.clip_name_row:
+                self.clip_name_input = gr.Textbox(
+                    value="",
+                    placeholder="Optional clip name (or folder/name) — applies to new gens & Rename",
+                    show_label=False,
+                    container=False,
+                    scale=4,
+                    min_width=180,
+                    elem_id=f"{self.tab}_h3_clip_name",
+                    elem_classes=["h3-clip-name-input"],
+                )
+                self.clip_name_input.do_not_save_to_config = True
+                self.rename_latent_btn = gr.Button(
+                    "Rename",
+                    size="sm",
+                    scale=0,
+                    min_width=64,
+                    elem_id=f"{self.tab}_h3_rename_latent",
+                    elem_classes=["h3-quick-route-btn"],
+                )
             self.spot_repair_badge = gr.Markdown(
                 "",
                 visible=True,
@@ -213,7 +254,7 @@ class QuickRouteFields:
                 )
 
     def bind_quick_route(self):
-        """Wire refresh, 1-click routing, and hidden Spot-Repair Bridge sync callbacks without changing `Panel.inputs`."""
+        """Wire refresh, 1-click routing, clip naming/rename, and hidden Spot-Repair Bridge sync callbacks without changing `Panel.inputs`."""
 
         def refresh_recent(current_value=None):
             return refresh_choices(allowed_video_roots(), current_value)
@@ -229,6 +270,12 @@ class QuickRouteFields:
 
         def route_to_trim(selected=None):
             return route_selected(selected, "trim", allowed_video_roots())
+
+        def on_clip_name_change(val=None):
+            clip_naming.set_clip_name(self.tab, val)
+
+        def on_rename_click(selected=None, name_val=None):
+            return rename_selected_latent(selected, name_val, allowed_video_roots())
 
         def sync_spot_repair_bridge():
             return sync_armed_bridge(self.tab, allowed_video_roots())
@@ -262,6 +309,18 @@ class QuickRouteFields:
             route_to_trim,
             inputs=[self.recent_latent_picker],
             outputs=[self.trim_source, self.quick_route_status],
+            **quiet,
+        )
+        self.clip_name_input.change(
+            on_clip_name_change,
+            inputs=[self.clip_name_input],
+            outputs=[],
+            **quiet,
+        )
+        self.rename_latent_btn.click(
+            on_rename_click,
+            inputs=[self.recent_latent_picker, self.clip_name_input],
+            outputs=[self.recent_latent_picker, self.quick_route_status],
             **quiet,
         )
         self.spot_repair_sync_bridge_btn.click(

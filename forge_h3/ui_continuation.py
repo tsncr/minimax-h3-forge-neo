@@ -4,7 +4,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from . import extend, keyframes
+from . import clip_naming, extend, keyframes
 from .contracts import GENERATED_SOUNDTRACK, STILL_VARIANTS, H3Error
 
 TRIM_MODE_FIRST = "Keep first half"
@@ -816,20 +816,22 @@ class ContinuationFields:
         def _do_trim_single(file_obj, mode_val, keep_frames, end_frame):
             roots, ffmpeg, _taesd = _latent_preview_env()
             mode = _norm_trim_mode(mode_val)
+            active_clip_name = clip_naming.get_clip_name(self.tab) or None
             if mode == TRIM_MODE_SECOND:
                 saved_ckpt, saved_mp4 = extend.trim_checkpoint_tail(
-                    file_obj, int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg
+                    file_obj, int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg, clip_name=active_clip_name
                 )
             else:
                 saved_ckpt, saved_mp4 = extend.trim_checkpoint(
-                    file_obj, int(keep_frames), allowed_roots=roots, ffmpeg=ffmpeg
+                    file_obj, int(keep_frames), allowed_roots=roots, ffmpeg=ffmpeg, clip_name=active_clip_name
                 )
             return saved_ckpt, _format_saved_basenames(saved_ckpt, saved_mp4)
 
         def _do_excise(file_obj, keep_frames, end_frame):
             roots, ffmpeg, _taesd = _latent_preview_env()
+            active_clip_name = clip_naming.get_clip_name(self.tab) or None
             (left_ckpt, left_mp4), (right_ckpt, right_mp4) = extend.excise_checkpoint_middle(
-                file_obj, int(keep_frames), int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg
+                file_obj, int(keep_frames), int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg, clip_name=active_clip_name
             )
             msg = _format_saved_basenames(left_ckpt, left_mp4, right_ckpt, right_mp4)
             return left_ckpt, right_ckpt, msg

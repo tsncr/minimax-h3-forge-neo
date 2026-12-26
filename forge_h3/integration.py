@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import (
     blank_reference,
+    clip_naming,
     continuation_runner,
     detail,
     extend,
@@ -1129,6 +1130,7 @@ def before_sampling(p, noise):
             allowed_roots=allowed_video_roots(shared.opts),
             ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
             relative_paths=use_relative_paths(shared.opts),
+            tab=sr_tab,
         )
         p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(sr_job)
     elif vh is not None and vh.is_from_latent and request.output == "Video":
@@ -1598,11 +1600,26 @@ def video_target(p, seed):
         safe_dir = _safe_subfolder(folder, raw_sub)
         if safe_dir is not None:
             folder = safe_dir
+    tab = "img2img" if _is_img2img(p) else "txt2img"
+    raw_clip_name = clip_naming.get_clip_name(tab)
+    clip_subfolders: tuple[str, ...] = ()
+    clip_stem = ""
+    if raw_clip_name:
+        try:
+            clip_subfolders, clip_stem = clip_naming.sanitize_clip_name(raw_clip_name)
+        except H3Error:
+            clip_subfolders, clip_stem = (), ""
+    if clip_subfolders:
+        safe_clip_dir = clip_naming.safe_subfolder_path(
+            folder, clip_subfolders, allowed_video_roots(opts, folder)
+        )
+        if safe_clip_dir is not None:
+            folder = safe_clip_dir
     folder.mkdir(parents=True, exist_ok=True)
     pattern = (getattr(p, "override_settings", None) or {}).get("samples_filename_pattern")
     if pattern is None:
         pattern = getattr(opts, "samples_filename_pattern", "") or ("[seed]" if to_dirs else "[seed]-[prompt_spaces]")
-    decoration = namegen.apply(pattern)
+    decoration = f"{clip_stem}-{seed}" if clip_stem else namegen.apply(pattern)
     numbered = getattr(opts, "save_images_add_number", True) or decoration == ""
     first = images.get_next_sequence_number(str(folder), "") if numbered else 0
     for n in range(500):
@@ -1612,7 +1629,12 @@ def video_target(p, seed):
             # without the counter a name can repeat: a second clip gets a suffix instead of replacing the first
             name = decoration if n == 0 else f"{decoration}-{n}"
         target = folder / f"{name}.mp4"
-        if not target.exists() and not target.with_suffix(".json").exists():
+        if (
+            not target.exists()
+            and not target.with_suffix(".json").exists()
+            and not extend.continuation_path_for(target).exists()
+            and not extend.full_latent_path_for(target).exists()
+        ):
             return target.resolve()
     raise H3Error(f"No free file name for the H3 video in {folder}.")
 
