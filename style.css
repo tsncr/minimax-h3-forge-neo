@@ -1517,6 +1517,18 @@ body.h3-sr-modal-open {
     min-width: 58px;
 }
 
+.h3-sr-set-bound-btn {
+    padding: 3px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+#h3-spot-repair-modal[data-mode="bridge_bg_lock"] .h3-sr-set-bound-btn {
+    border-color: var(--sr-amber-border);
+    color: var(--sr-amber-text);
+    background: var(--sr-amber-bg);
+}
+
 .h3-sr-play-btn.is-playing {
     color: #dbeafe;
     background: rgba(37, 99, 235, 0.35);
@@ -1576,7 +1588,7 @@ body.h3-sr-modal-open {
     inset: 0;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: fill;
     pointer-events: none;
     opacity: 0.92;
 }

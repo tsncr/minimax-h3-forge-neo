@@ -1498,6 +1498,120 @@ def extract_single_frame_png(
     return buf.getvalue()
 
 
+def _filmstrip_tiles_from_pyav(
+    video_path: Path,
+    sampled: list[int],
+    *,
+    prefix: int = 0,
+) -> list[Image.Image] | None:
+    """Decode multiple frame indices from a companion MP4 in a single PyAV pass."""
+    try:
+        import av
+    except Exception:
+        return None
+    if not sampled:
+        return None
+    wanted = sorted({max(0, int(prefix) + int(idx)) for idx in sampled})
+    max_target = wanted[-1]
+    wanted_set = set(wanted)
+    captured: dict[int, Image.Image] = {}
+    last_img: Image.Image | None = None
+    try:
+        with av.open(str(video_path)) as container:
+            stream = next((s for s in container.streams if s.type == "video"), None)
+            if stream is None:
+                return None
+            for idx, frame in enumerate(container.decode(stream)):
+                if idx in wanted_set:
+                    rgb = Image.fromarray(frame.to_ndarray(format="rgb24"), mode="RGB")
+                    captured[idx] = rgb
+                    last_img = rgb
+                elif idx >= max_target:
+                    break
+                else:
+                    last_img = frame
+    except Exception:
+        return None
+    if not captured and last_img is None:
+        return None
+    fallback: Image.Image | None = None
+    if not isinstance(last_img, Image.Image) and last_img is not None:
+        try:
+            fallback = Image.fromarray(last_img.to_ndarray(format="rgb24"), mode="RGB")
+        except Exception:
+            fallback = None
+    elif isinstance(last_img, Image.Image):
+        fallback = last_img
+    tiles: list[Image.Image] = []
+    for rel_idx in sampled:
+        target = max(0, int(prefix) + int(rel_idx))
+        img = captured.get(target)
+        if img is None:
+            img = fallback
+        if img is None:
+            return None
+        tiles.append(img)
+    return tiles
+
+
+def extract_timeline_filmstrip(
+    path_or_file,
+    *,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    taesd_folder: str = "",
+    num_tiles: int = 14,
+    tile_height: int = 64,
+) -> Image.Image | None:
+    """Render a single-row linear horizontal timeline strip (`1 x N`, no text banners) for scrubbing.
+
+    Uniformly samples frames from `0` to `total_frames - 1` so horizontal pixel position maps 1:1
+    onto the `0%..100%` timeline track. Uses 3-tier extraction: (1) companion MP4 via FFmpeg,
+    (2) companion MP4 via PyAV, (3) token-streaming TAEH3 decode from the latent.
+    """
+    from PIL import ImageOps
+
+    summary = extend.inspect_checkpoint(path_or_file)
+    total_frames = max(1, int(summary.frames))
+    target_h = max(16, int(tile_height))
+    count = 1 if total_frames == 1 else min(max(2, int(num_tiles)), total_frames)
+    if count == 1:
+        sampled = [0]
+    else:
+        sampled = [round(i * (total_frames - 1) / float(count - 1)) for i in range(count)]
+
+    ckpt = Path(str(path_or_file))
+    video_path, _note = extend.resolve_previous_video(summary, allowed_roots=allowed_roots)
+    if video_path is None:
+        video_path = extend.sibling_video_for(ckpt)
+    prefix = extend._video_prefix_frames(summary)
+
+    tiles = None
+    if video_path is not None and video_path.is_file():
+        tiles = extend._filmstrip_tiles_from_video(video_path, sampled, prefix=prefix, ffmpeg=ffmpeg)
+        if tiles is None:
+            tiles = _filmstrip_tiles_from_pyav(video_path, sampled, prefix=prefix)
+    if tiles is None:
+        tiles = extend._filmstrip_tiles_from_taeh3(ckpt, sampled, taesd_folder)
+    if not tiles:
+        return None
+
+    first = tiles[0].convert("RGB")
+    src_w = int(getattr(summary, "width", 0) or first.width or 16)
+    src_h = int(getattr(summary, "height", 0) or first.height or 9)
+    aspect = float(src_w) / float(max(1, src_h))
+    tile_w = max(24, min(192, round(target_h * aspect)))
+    sep = 1
+    strip_w = len(tiles) * tile_w + max(0, len(tiles) - 1) * sep
+    strip = Image.new("RGB", (strip_w, target_h), (11, 16, 24))
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", _resample_bilinear())
+    for idx, tile in enumerate(tiles):
+        rgb = tile.convert("RGB")
+        fitted = ImageOps.fit(rgb, (tile_w, target_h), method=resample)
+        strip.paste(fitted, (idx * (tile_w + sep), 0))
+    return strip
+
+
 def inspect_latent_info(path_or_file, *, tab: str = "txt2img", allowed_roots=()) -> dict:
     """Return privacy-safe latent metadata and valid cut points (no raw host path)."""
     summary = extend.inspect_checkpoint(path_or_file)

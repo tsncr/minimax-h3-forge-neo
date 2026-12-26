@@ -675,6 +675,28 @@
             populateBridgeSelects();
             updateBridgeDeltaReadout();
         }
+        if (dom.setInBtn) {
+            dom.setInBtn.textContent = isBridge ? "Set Left [" : "Set In [";
+            dom.setInBtn.title = isBridge
+                ? "Snap Left cut (17k+5) to current frame ([)"
+                : "Set In frame to current frame ([)";
+        }
+        if (dom.setOutBtn) {
+            dom.setOutBtn.textContent = isBridge ? "Set Right ]" : "Set Out ]";
+            dom.setOutBtn.title = isBridge
+                ? "Snap Right resume (17\u00b7m) to current frame (])"
+                : "Set Out frame to current frame (])";
+        }
+        if (dom.tlHandleIn) {
+            dom.tlHandleIn.title = isBridge
+                ? "Drag to snap Left cut (17k+5)"
+                : "Drag to set In frame";
+        }
+        if (dom.tlHandleOut) {
+            dom.tlHandleOut.title = isBridge
+                ? "Drag to snap Right resume (17\u00b7m)"
+                : "Drag to set Out frame";
+        }
 
         // Update modal data-mode for subtle accent tinting (e.g. amber for Stretch).
         dom.modal.dataset.mode = state.mode;
@@ -1126,6 +1148,75 @@
         renderTimeline();
     }
 
+    function snapBridgeLeftCut(rawFrame) {
+        const leftOpts = Array.isArray(state.clip.valid_left_cuts) ? state.clip.valid_left_cuts : [];
+        if (leftOpts.length === 0) {
+            return clamp(Math.round(rawFrame), 0, Math.max(0, state.rightStart - 1));
+        }
+        const earlier = leftOpts.filter((v) => v < state.rightStart);
+        return closestValue(earlier.length > 0 ? earlier : leftOpts, rawFrame);
+    }
+
+    function snapBridgeRightStart(rawFrame) {
+        const rightOpts = Array.isArray(state.clip.valid_right_starts) ? state.clip.valid_right_starts : [];
+        if (rightOpts.length === 0) {
+            return clamp(Math.round(rawFrame), state.leftCut + 1, Math.max(0, (state.clip.frames || 1) - 1));
+        }
+        const later = rightOpts.filter((v) => v > state.leftCut);
+        return closestValue(later.length > 0 ? later : rightOpts, rawFrame);
+    }
+
+    function applyBridgeCutPoint(side, rawFrame, { preview = true } = {}) {
+        if (side === "left") {
+            const snapped = snapBridgeLeftCut(rawFrame);
+            state.leftCut = snapped;
+            state.inFrame = snapped;
+            if (dom && dom.leftCutSelect) {
+                dom.leftCutSelect.value = String(snapped);
+            }
+            updateBridgeDeltaReadout();
+            renderTimeline();
+            renderHud();
+            if (preview && state.clip.path) {
+                loadAndRenderFrame(Math.max(0, snapped - 1));
+            }
+            return snapped;
+        }
+        const snapped = snapBridgeRightStart(rawFrame);
+        state.rightStart = snapped;
+        state.outFrame = snapped;
+        if (dom && dom.rightStartSelect) {
+            dom.rightStartSelect.value = String(snapped);
+        }
+        updateBridgeDeltaReadout();
+        renderTimeline();
+        renderHud();
+        if (preview && state.clip.path) {
+            loadAndRenderFrame(snapped);
+        }
+        return snapped;
+    }
+
+    function setInFromCurrentFrame() {
+        if (!state.clip.path) return;
+        stopPlayback();
+        if (state.mode === "bridge_bg_lock") {
+            applyBridgeCutPoint("left", state.currentFrame, { preview: true });
+            return;
+        }
+        setSpanBounds(state.currentFrame, Math.max(state.currentFrame, state.outFrame));
+    }
+
+    function setOutFromCurrentFrame() {
+        if (!state.clip.path) return;
+        stopPlayback();
+        if (state.mode === "bridge_bg_lock") {
+            applyBridgeCutPoint("right", state.currentFrame, { preview: true });
+            return;
+        }
+        setSpanBounds(Math.min(state.inFrame, state.currentFrame), state.currentFrame);
+    }
+
     function togglePlayback() {
         if (state.playing) {
             stopPlayback();
@@ -1507,6 +1598,42 @@
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
             stepFrame(1);
+            return;
+        }
+
+        if (e.key === "ArrowLeft") {
+            if (!state.clip.path) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            stepFrame(e.shiftKey ? -17 : -1);
+            return;
+        }
+
+        if (e.key === "ArrowRight") {
+            if (!state.clip.path) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            stepFrame(e.shiftKey ? 17 : 1);
+            return;
+        }
+
+        if (e.key === "[") {
+            if (!state.clip.path) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            setInFromCurrentFrame();
+            return;
+        }
+
+        if (e.key === "]") {
+            if (!state.clip.path) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            setOutFromCurrentFrame();
         }
     }
 
@@ -2024,11 +2151,15 @@
         const leftCutSelect = el("select", "h3-sr-select");
         leftCutSelect.id = "h3-sr-left-cut";
         leftCutSelect.addEventListener("change", () => {
+            stopPlayback();
             state.leftCut = Number.parseInt(leftCutSelect.value, 10) || 0;
             state.inFrame = state.leftCut;
             updateBridgeDeltaReadout();
             renderTimeline();
             renderHud();
+            if (state.clip.path) {
+                loadAndRenderFrame(Math.max(0, state.leftCut - 1));
+            }
         });
         leftCutWrap.appendChild(leftCutLabel);
         leftCutWrap.appendChild(leftCutSelect);
@@ -2039,11 +2170,15 @@
         const rightStartSelect = el("select", "h3-sr-select");
         rightStartSelect.id = "h3-sr-right-start";
         rightStartSelect.addEventListener("change", () => {
+            stopPlayback();
             state.rightStart = Number.parseInt(rightStartSelect.value, 10) || 0;
             state.outFrame = state.rightStart;
             updateBridgeDeltaReadout();
             renderTimeline();
             renderHud();
+            if (state.clip.path) {
+                loadAndRenderFrame(state.rightStart);
+            }
         });
         rightStartWrap.appendChild(rightStartLabel);
         rightStartWrap.appendChild(rightStartSelect);
@@ -2158,6 +2293,18 @@
         nextBtn.title = "Next frame (.)";
         nextBtn.addEventListener("click", () => stepFrame(1));
 
+        const setInBtn = el("button", "h3-sr-btn h3-sr-btn-sm h3-sr-set-bound-btn", "Set In [");
+        setInBtn.type = "button";
+        setInBtn.id = "h3-sr-set-in-btn";
+        setInBtn.title = "Set In frame to current frame ([)";
+        setInBtn.addEventListener("click", () => setInFromCurrentFrame());
+
+        const setOutBtn = el("button", "h3-sr-btn h3-sr-btn-sm h3-sr-set-bound-btn", "Set Out ]");
+        setOutBtn.type = "button";
+        setOutBtn.id = "h3-sr-set-out-btn";
+        setOutBtn.title = "Set Out frame to current frame (])";
+        setOutBtn.addEventListener("click", () => setOutFromCurrentFrame());
+
         const spanSummary = el("span", "h3-sr-span-summary h3-sr-mono", "Active span: f0 \u2013 f72");
 
         const rangeInputs = el("div", "h3-sr-range-inputs");
@@ -2169,7 +2316,12 @@
         inInput.min = "0";
         inInput.addEventListener("change", () => {
             const val = Number.parseInt(inInput.value, 10);
-            if (Number.isFinite(val)) setSpanBounds(val, Math.max(val, state.outFrame));
+            if (!Number.isFinite(val)) return;
+            if (state.mode === "bridge_bg_lock") {
+                applyBridgeCutPoint("left", val, { preview: true });
+            } else {
+                setSpanBounds(val, Math.max(val, state.outFrame));
+            }
         });
 
         const outLbl = el("label", "h3-sr-inline-label", "Out");
@@ -2180,7 +2332,12 @@
         outInput.min = "0";
         outInput.addEventListener("change", () => {
             const val = Number.parseInt(outInput.value, 10);
-            if (Number.isFinite(val)) setSpanBounds(Math.min(state.inFrame, val), val);
+            if (!Number.isFinite(val)) return;
+            if (state.mode === "bridge_bg_lock") {
+                applyBridgeCutPoint("right", val, { preview: true });
+            } else {
+                setSpanBounds(Math.min(state.inFrame, val), val);
+            }
         });
 
         rangeInputs.appendChild(inLbl);
@@ -2191,6 +2348,8 @@
         transport.appendChild(playBtn);
         transport.appendChild(prevBtn);
         transport.appendChild(nextBtn);
+        transport.appendChild(setInBtn);
+        transport.appendChild(setOutBtn);
         transport.appendChild(spanSummary);
         transport.appendChild(rangeInputs);
 
@@ -2202,6 +2361,9 @@
         tlFilmstrip.className = "h3-sr-tl-filmstrip";
         tlFilmstrip.alt = "Clip timeline filmstrip";
         tlFilmstrip.draggable = false;
+        tlFilmstrip.addEventListener("load", () => {
+            tlFilmstrip.hidden = false;
+        });
         tlFilmstrip.addEventListener("error", () => {
             tlFilmstrip.hidden = true;
         });
@@ -2245,12 +2407,21 @@
             node.addEventListener("pointerdown", (e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                stopPlayback();
                 node.setPointerCapture(e.pointerId);
                 state.dragMode = mode;
             });
             node.addEventListener("pointermove", (e) => {
                 if (state.dragMode !== mode) return;
                 const f = frameFromTrackClientX(e.clientX);
+                if (state.mode === "bridge_bg_lock") {
+                    if (mode === "timeline_in") {
+                        applyBridgeCutPoint("left", f, { preview: true });
+                    } else {
+                        applyBridgeCutPoint("right", f, { preview: true });
+                    }
+                    return;
+                }
                 if (mode === "timeline_in") {
                     setSpanBounds(Math.min(f, state.outFrame), state.outFrame);
                 } else {
@@ -2275,6 +2446,17 @@
 
         bindHandleDrag(tlHandleIn, "timeline_in");
         bindHandleDrag(tlHandleOut, "timeline_out");
+
+        tlTrack.addEventListener("wheel", (e) => {
+            if (!state.clip.path) return;
+            e.preventDefault();
+            e.stopPropagation();
+            stopPlayback();
+            const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+            if (!rawDelta) return;
+            const step = e.shiftKey ? 17 : 1;
+            stepFrame(rawDelta > 0 ? step : -step);
+        }, { passive: false });
 
         tlTrack.addEventListener("pointerdown", (e) => {
             if (e.target === tlHandleIn || e.target === tlHandleOut) return;
@@ -2415,6 +2597,8 @@
             pinAudioCheck: pinAudioCheck.input,
             pinAudioNote,
             playBtn,
+            setInBtn,
+            setOutBtn,
             spanSummary,
             inInput,
             outInput,

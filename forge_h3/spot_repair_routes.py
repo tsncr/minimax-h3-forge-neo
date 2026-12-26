@@ -758,17 +758,18 @@ def build_router():
             norm_mode = str(mode or "first").strip().lower()
             if norm_mode not in VALID_FILMSTRIP_MODES:
                 raise H3Error("Filmstrip mode must be first, second, or excise.")
-            sheet, _indices = extend.extract_trim_filmstrip(
+            from . import spot_repair
+
+            strip = spot_repair.extract_timeline_filmstrip(
                 resolved,
                 allowed_roots=tuple(roots),
                 ffmpeg=ffmpeg,
                 taesd_folder=taesd_folder,
-                mode=norm_mode,
             )
-            if sheet is None:
+            if strip is None:
                 return _error_json(404, "Filmstrip preview unavailable for this clip.", roots)
             return Response(
-                content=_pil_to_png_bytes(sheet),
+                content=_pil_to_png_bytes(strip),
                 media_type="image/png",
                 headers={"Cache-Control": "no-store"},
             )

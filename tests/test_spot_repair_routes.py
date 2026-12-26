@@ -206,19 +206,22 @@ class SpotRepairRoutesTests(unittest.TestCase):
             r_404 = self.client.get("/h3/spot_repair/frame", params={"path": token, "frame": 0})
         self.assertEqual(r_404.status_code, 404)
 
-        # Filmstrip all 3 modes
-        sheet = Image.new("RGB", (256, 64), (40, 50, 60))
+        # Filmstrip all 3 modes (single-row wide horizontal strip)
+        strip = Image.new("RGB", (896, 64), (40, 120, 200))
         for mode in ("first", "second", "excise"):
-            with patch.object(extend, "extract_trim_filmstrip", return_value=(sheet, [0, 22, 55])):
+            with patch.object(spot_repair, "extract_timeline_filmstrip", return_value=strip):
                 r_fs = self.client.get("/h3/spot_repair/filmstrip", params={"path": token, "mode": mode})
             self.assertEqual(r_fs.status_code, 200)
             self.assertEqual(r_fs.headers["content-type"], "image/png")
             self.assertTrue(r_fs.content.startswith(b"\x89PNG"))
+            out_img = Image.open(io.BytesIO(r_fs.content))
+            self.assertEqual(out_img.height, 64)
+            self.assertGreater(out_img.width, out_img.height * 4)
 
         r_bad_mode = self.client.get("/h3/spot_repair/filmstrip", params={"path": token, "mode": "bogus"})
         self.assertEqual(r_bad_mode.status_code, 400)
 
-        with patch.object(extend, "extract_trim_filmstrip", return_value=(None, [])):
+        with patch.object(spot_repair, "extract_timeline_filmstrip", return_value=None):
             r_fs_404 = self.client.get("/h3/spot_repair/filmstrip", params={"path": token, "mode": "first"})
         self.assertEqual(r_fs_404.status_code, 404)
 

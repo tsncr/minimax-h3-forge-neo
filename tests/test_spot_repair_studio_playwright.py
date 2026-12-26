@@ -959,6 +959,260 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
         self.assertEqual(ce, [])
         self.assertEqual(pe, [])
 
+    def test_real_filmstrip_and_bridge_scrubbing(self):
+        import io
+        import tempfile
+
+        import torch
+
+        from forge_h3 import extend, spot_repair
+
+        # Build a REAL single-row PNG using spot_repair.extract_timeline_filmstrip() from a real MP4!
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td)
+            ckpt = vdir / "rooftop_decel.h3full.safetensors"
+            mp4 = vdir / "rooftop_decel.mp4"
+            frames, width, height = 73, 320, 176
+            lat_t = extend.latent_frames(frames)
+            extend.save_checkpoint(
+                ckpt,
+                torch.zeros(1, 24, lat_t, height // 16, width // 16),
+                None,
+                frames=frames,
+                width=width,
+                height=height,
+                is_full=True,
+                total_frames=frames,
+            )
+            import av
+            import numpy as np
+            from PIL import Image, ImageDraw
+
+            with av.open(str(mp4), mode="w") as container:
+                stream = container.add_stream("mpeg4", rate=24)
+                stream.width = width
+                stream.height = height
+                stream.pix_fmt = "yuv420p"
+                for i in range(frames):
+                    t = i / float(frames - 1)
+                    # Vibrant cinematic twilight-to-amber sweep so every tile visibly differs
+                    top = (int(24 + 210 * t), int(64 + 90 * (1 - abs(t - 0.5) * 1.6)), int(165 - 120 * t))
+                    bot = (int(12 + 95 * t), int(30 + 145 * t), int(90 + 120 * (1 - t)))
+                    arr = np.zeros((height, width, 3), dtype=np.uint8)
+                    for y in range(height):
+                        a = y / float(height - 1)
+                        arr[y, :] = [int(top[c] * (1 - a) + bot[c] * a) for c in range(3)]
+                    img = Image.fromarray(arr, mode="RGB")
+                    draw = ImageDraw.Draw(img)
+                    cx = int(40 + (width - 80) * t)
+                    draw.ellipse((cx - 24, 58, cx + 24, 106), fill=(250, 224, 110), outline=(15, 23, 42), width=3)
+                    draw.text((12, 12), f"f{i:02d}", fill=(255, 255, 255))
+                    frame = av.VideoFrame.from_ndarray(np.asarray(img), format="rgb24")
+                    for pkt in stream.encode(frame):
+                        container.mux(pkt)
+                for pkt in stream.encode():
+                    container.mux(pkt)
+
+            strip_img = spot_repair.extract_timeline_filmstrip(
+                ckpt, allowed_roots=[vdir], num_tiles=14, tile_height=64
+            )
+            self.assertIsNotNone(strip_img)
+            self.assertEqual(strip_img.height, 64)
+            self.assertGreater(strip_img.width, strip_img.height * 4)
+            buf = io.BytesIO()
+            strip_img.save(buf, format="PNG")
+            real_strip_png = buf.getvalue()
+
+        page, ce, pe, _reqs = self._open_mock_studio()
+        frame_requests: list[int] = []
+
+        def intercept_media(route):
+            url = route.request.url
+            if "/h3/spot_repair/filmstrip" in url:
+                route.fulfill(status=200, content_type="image/png", body=real_strip_png)
+                return
+            if "/h3/spot_repair/frame" in url:
+                from urllib.parse import parse_qs, urlparse
+
+                qs = parse_qs(urlparse(url).query)
+                f_idx = int((qs.get("frame") or ["0"])[0])
+                frame_requests.append(f_idx)
+                # Return a distinct tinted frame so visual preview updates clearly
+                t = max(0.0, min(1.0, f_idx / 72.0))
+                im = Image.new(
+                    "RGB",
+                    (320, 180),
+                    (int(28 + 185 * t), int(58 + 90 * (1 - abs(t - 0.5) * 1.5)), int(150 - 95 * t)),
+                )
+                b = io.BytesIO()
+                im.save(b, format="PNG")
+                route.fulfill(status=200, content_type="image/png", body=b.getvalue())
+                return
+            route.continue_()
+
+        page.route("**/h3/spot_repair/filmstrip**", intercept_media)
+        page.route("**/h3/spot_repair/frame**", intercept_media)
+
+        page.click("#txt2img_h3_route_spot_repair")
+        page.wait_for_selector("#h3-spot-repair-modal:not([hidden])")
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector('.h3-sr-tl-filmstrip');
+                return img && img.complete && img.naturalWidth > 0 && !img.hidden;
+            }"""
+        )
+
+        # Verify single-row wide filmstrip with object-fit: fill
+        fs_meta = page.evaluate("""() => {
+            const img = document.querySelector('.h3-sr-tl-filmstrip');
+            const cs = window.getComputedStyle(img);
+            return {
+                naturalWidth: img.naturalWidth,
+                naturalHeight: img.naturalHeight,
+                objectFit: cs.objectFit,
+                hidden: img.hidden,
+            };
+        }""")
+        self.assertEqual(fs_meta["naturalHeight"], 64)
+        self.assertGreater(fs_meta["naturalWidth"], fs_meta["naturalHeight"] * 4)
+        self.assertEqual(fs_meta["objectFit"], "fill")
+        self.assertFalse(fs_meta["hidden"])
+
+        # Switch to Stretch / Insert (Bridge) mode and confirm dynamic Set Left [ / Set Right ] labels
+        page.click('.h3-sr-preset-btn[data-preset="bridge_bg_lock"]')
+        self.assertEqual(page.text_content("#h3-sr-set-in-btn"), "Set Left [")
+        self.assertEqual(page.text_content("#h3-sr-set-out-btn"), "Set Right ]")
+
+        # Keyboard stepping: ArrowRight (+1), Shift+ArrowRight (+17), ArrowLeft (-1), Shift+ArrowLeft (-17)
+        page.evaluate("() => { document.activeElement && document.activeElement.blur(); }")
+        start_frame = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(40)
+        page.keyboard.press("Shift+ArrowRight")
+        page.wait_for_timeout(40)
+        after_fwd = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        self.assertEqual(after_fwd, min(72, start_frame + 18))
+
+        page.keyboard.press("Shift+ArrowLeft")
+        page.wait_for_timeout(40)
+        page.keyboard.press("ArrowLeft")
+        page.wait_for_timeout(40)
+        after_back = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        self.assertEqual(after_back, start_frame)
+
+        # Mouse-wheel scrubbing on #h3-sr-tl-track
+        box = page.locator("#h3-sr-tl-track").bounding_box()
+        page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+        page.mouse.wheel(0, 120)
+        page.wait_for_timeout(50)
+        after_wheel = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        self.assertGreater(after_wheel, start_frame)
+
+        # Dropdown change immediately previews exact cut/resume frame
+        frame_requests.clear()
+        page.select_option("#h3-sr-left-cut", "39")
+        page.wait_for_timeout(50)
+        self.assertIn(38, frame_requests)  # leftCut - 1
+        page.select_option("#h3-sr-right-start", "68")
+        page.wait_for_timeout(50)
+        self.assertIn(68, frame_requests)
+
+        # Drag Left handle toward ~25% of track -> snaps to valid_left_cuts (22) & syncs dropdown!
+        in_box = page.locator(".h3-sr-tl-handle-in").bounding_box()
+        page.mouse.move(in_box["x"] + in_box["width"] / 2, in_box["y"] + in_box["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.28, box["y"] + box["height"] / 2, steps=6)
+        page.mouse.up()
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-left-cut"), "22")
+
+        # Drag Right handle toward ~72% of track -> snaps to valid_right_starts (51) & syncs dropdown!
+        out_box = page.locator(".h3-sr-tl-handle-out").bounding_box()
+        page.mouse.move(out_box["x"] + out_box["width"] / 2, out_box["y"] + out_box["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.72, box["y"] + box["height"] / 2, steps=6)
+        page.mouse.up()
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-right-start"), "51")
+
+        # Capture visual verification screenshots at 1440x900 and 1280x800
+        shot_dir = Path(
+            "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/"
+            "7543786d-ecab-4de3-b251-eb0ec2b4e571/scratch/playtest/spot_repair_filmstrip"
+        )
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.wait_for_timeout(120)
+        self.assertFalse(
+            page.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth")
+        )
+        self.assertFalse(
+            page.evaluate(
+                "() => { const t = document.querySelector('.h3-sr-transport'); return t.scrollWidth > t.clientWidth + 1; }"
+            )
+        )
+        page.screenshot(path=str(shot_dir / "bridge_filmstrip_1440x900.png"))
+
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.wait_for_timeout(120)
+        self.assertFalse(
+            page.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth")
+        )
+        self.assertFalse(
+            page.evaluate(
+                "() => { const t = document.querySelector('.h3-sr-transport'); return t.scrollWidth > t.clientWidth + 1; }"
+            )
+        )
+        page.screenshot(path=str(shot_dir / "bridge_filmstrip_1280x800.png"))
+
+        # Test [ and ] shortcuts snap current frame in Bridge mode (refresh track box at 1280x800)
+        box = page.locator("#h3-sr-tl-track").bounding_box()
+        page.select_option("#h3-sr-left-cut", "22")
+        page.select_option("#h3-sr-right-start", "68")
+        page.mouse.click(box["x"] + box["width"] * 0.54, box["y"] + box["height"] * 0.5)
+        page.wait_for_timeout(50)
+        page.keyboard.press("[")
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-left-cut"), "39")
+
+        page.mouse.click(box["x"] + box["width"] * 0.72, box["y"] + box["height"] * 0.5)
+        page.wait_for_timeout(50)
+        page.keyboard.press("]")
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-right-start"), "51")
+
+        # Test clicking Set Left [ / Set Right ] buttons directly
+        page.mouse.click(box["x"] + box["width"] * 0.29, box["y"] + box["height"] * 0.5)
+        page.wait_for_timeout(50)
+        page.click("#h3-sr-set-in-btn")
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-left-cut"), "22")
+
+        page.mouse.click(box["x"] + box["width"] * 0.94, box["y"] + box["height"] * 0.5)
+        page.wait_for_timeout(50)
+        page.click("#h3-sr-set-out-btn")
+        page.wait_for_timeout(50)
+        self.assertEqual(page.input_value("#h3-sr-right-start"), "68")
+
+        # Typing in an editable input MUST NOT trigger frame stepping or cut snapping
+        frame_before_typing = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        page.click("#h3-sr-sam-text-input")
+        page.keyboard.type("a [test] ")
+        page.keyboard.press("ArrowLeft")
+        page.keyboard.press("Shift+ArrowRight")
+        self.assertEqual(page.input_value("#h3-sr-left-cut"), "22")
+        self.assertEqual(page.input_value("#h3-sr-right-start"), "68")
+        frame_after_typing = int(page.text_content(".h3-sr-hud").split("f")[1].split()[0])
+        self.assertEqual(frame_after_typing, frame_before_typing)
+
+        # Switching back to Repair mode restores Set In [ / Set Out ] labels
+        page.click('.h3-sr-preset-btn[data-preset="repair"]')
+        self.assertEqual(page.text_content("#h3-sr-set-in-btn"), "Set In [")
+        self.assertEqual(page.text_content("#h3-sr-set-out-btn"), "Set Out ]")
+
+        self.assertEqual(ce, [])
+        self.assertEqual(pe, [])
+
 
 if __name__ == "__main__":
     unittest.main()

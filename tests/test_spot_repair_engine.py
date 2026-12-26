@@ -668,3 +668,82 @@ def test_integration_bridge_bg_lock_and_clear():
     integration._clear_bridge_bg_lock(p)
     assert p.h3_sr_bridge_pinned is False
     assert gen.pinned_video is None and gen.video_denoise_mask is None
+
+
+def _write_gradient_mp4(path: Path, *, frames: int = 39, width: int = 128, height: int = 72) -> bool:
+    try:
+        import av
+    except Exception:
+        return False
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=24)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        for i in range(frames):
+            t = i / float(max(1, frames - 1))
+            r = int(round(30 + 200 * t))
+            g = int(round(180 * (1.0 - abs(t - 0.5) * 1.8)))
+            b = int(round(220 - 180 * t))
+            arr = np.full((height, width, 3), (r, max(20, g), b), dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+    return True
+
+
+def test_extract_timeline_filmstrip_ffmpeg_pyav_and_taeh3_fallbacks(tmp_path):
+    from unittest.mock import patch
+
+    frames, width, height = 39, 128, 64
+    ckpt = tmp_path / "clip.h3full.safetensors"
+    mp4 = tmp_path / "clip.mp4"
+    lat_t = extend.latent_frames(frames)
+    video_lat = torch.zeros(1, 24, lat_t, height // 16, width // 16)
+    extend.save_checkpoint(
+        ckpt, video_lat, None, frames=frames, width=width, height=height, is_full=True, total_frames=frames
+    )
+
+    has_mp4 = _write_gradient_mp4(mp4, frames=frames, width=width, height=height)
+    if has_mp4:
+        # Tier 1/2 real MP4 via FFmpeg (or PyAV if ffmpeg absent)
+        strip = spot_repair.extract_timeline_filmstrip(
+            ckpt, allowed_roots=[tmp_path], num_tiles=14, tile_height=64
+        )
+        assert strip is not None
+        assert strip.height == 64
+        assert strip.width > strip.height * 4
+        arr = np.asarray(strip)
+        assert float(arr.mean()) > 20.0
+        # Left tile vs right tile reflect linear frame progression
+        left_px = arr[32, 20].astype(np.float32)
+        right_px = arr[32, arr.shape[1] - 20].astype(np.float32)
+        assert float(np.abs(left_px - right_px).sum()) > 100.0
+
+        # Tier 2 forced PyAV fallback when FFmpeg helper returns None
+        with patch.object(extend, "_filmstrip_tiles_from_video", return_value=None):
+            strip_pyav = spot_repair.extract_timeline_filmstrip(
+                ckpt, allowed_roots=[tmp_path], num_tiles=14, tile_height=64
+            )
+        assert strip_pyav is not None
+        assert strip_pyav.height == 64
+        assert strip_pyav.width > strip_pyav.height * 4
+        assert float(np.asarray(strip_pyav).mean()) > 20.0
+
+    # Tier 3 forced TAEH3 fallback when companion MP4 unavailable
+    fake_tiles = [Image.new("RGB", (width, height), (i * 15, 80, 220 - i * 12)) for i in range(14)]
+    with (
+        patch.object(extend, "_filmstrip_tiles_from_video", return_value=None),
+        patch.object(spot_repair, "_filmstrip_tiles_from_pyav", return_value=None),
+        patch.object(extend, "_filmstrip_tiles_from_taeh3", return_value=fake_tiles),
+    ):
+        strip_tae = spot_repair.extract_timeline_filmstrip(
+            ckpt, allowed_roots=[tmp_path], taesd_folder="dummy", num_tiles=14, tile_height=64
+        )
+    assert strip_tae is not None
+    assert strip_tae.height == 64
+    assert strip_tae.width > strip_tae.height * 4
+    arr_tae = np.asarray(strip_tae)
+    assert float(np.abs(arr_tae[32, 16].astype(float) - arr_tae[32, -16].astype(float)).sum()) > 100.0
