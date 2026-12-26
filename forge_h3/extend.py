@@ -849,11 +849,13 @@ def blend_audio_append(accumulated: np.ndarray | None, next_audio: np.ndarray | 
 
 def append_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.ndarray | None,
                   window_frames: np.ndarray, window_audio: np.ndarray | None, *,
-                  overlap_frames: int, crossfade_frames: int = 0) -> tuple[np.ndarray, np.ndarray | None]:
+                  overlap_frames: int, crossfade_frames: int = 0,
+                  fps_multiplier: int = 1) -> tuple[np.ndarray, np.ndarray | None]:
     """Append the first or a subsequent decoded continuation window."""
     if accumulated_frames is None:
         return window_frames, window_audio
-    frames = blend_video_append(accumulated_frames, window_frames, overlap_frames, crossfade_frames)
+    mult = max(1, int(fps_multiplier or 1))
+    frames = blend_video_append(accumulated_frames, window_frames, overlap_frames * mult, crossfade_frames * mult)
     overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
     audio = blend_audio_append(accumulated_audio, window_audio, overlap_samples, blend_samples)
     return frames, audio
@@ -902,11 +904,13 @@ def blend_audio_prepend(prev_audio: np.ndarray | None, accumulated: np.ndarray |
 
 def prepend_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.ndarray | None,
                    prev_frames: np.ndarray, prev_audio: np.ndarray | None, *,
-                   overlap_frames: int, crossfade_frames: int = 0) -> tuple[np.ndarray, np.ndarray | None]:
+                   overlap_frames: int, crossfade_frames: int = 0,
+                   fps_multiplier: int = 1) -> tuple[np.ndarray, np.ndarray | None]:
     """Prepend an earlier decoded continuation window before accumulated frames/audio."""
     if accumulated_frames is None:
         return prev_frames, prev_audio
-    frames = blend_video_prepend(prev_frames, accumulated_frames, overlap_frames, crossfade_frames)
+    mult = max(1, int(fps_multiplier or 1))
+    frames = blend_video_prepend(prev_frames, accumulated_frames, overlap_frames * mult, crossfade_frames * mult)
     overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
     audio = blend_audio_prepend(prev_audio, accumulated_audio, overlap_samples, blend_samples)
     return frames, audio

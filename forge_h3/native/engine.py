@@ -690,16 +690,19 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
                 frames = pixels[0].float()
             hold_map = getattr(generation, "hold_map", None)
+            fps_mult = max(1, int(getattr(generation, "output_fps_multiplier", 1) or 1))
             if hold_map and generation.shapes.video[2] > 1:
                 from ..temporal_desmear import hold_map_frame_indices
 
-                starts = hold_map_frame_indices(hold_map)
+                starts = hold_map_frame_indices(hold_map, multiplier=fps_mult)
                 if not starts or starts[-1] >= frames.shape[1]:
                     raise H3Error(
                         f"Temporal De-Smear hold map expects {starts[-1] + 1 if starts else 0} frames, "
                         f"but VAE decoded {frames.shape[1]}."
                     )
                 frames = frames[:, starts].contiguous()
+            elif fps_mult > 1 and generation.shapes.video[2] > 1:
+                frames = frames.repeat_interleave(fps_mult, dim=1).contiguous()
             if generation.shapes.video[2] == 1:
                 # on the VAE's device: a 16 MP still is two small matrix products there
                 frames = self.still_frames(frames)

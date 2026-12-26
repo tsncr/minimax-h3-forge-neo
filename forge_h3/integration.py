@@ -68,10 +68,10 @@ _encode_window_conditioning = continuation_runner.encode_window_conditioning
 
 # StableDiffusionProcessing.distilled_cfg_scale when a request does not set it
 API_DEFAULT_DISTILLED_CFG = 3.5
-# Append-only positional ABI for `ui.Panel.inputs` (indices 0..60).
+# Append-only positional ABI for `ui.Panel.inputs` (indices 0..61).
 # Never reorder or insert into earlier slices — older API callers and scripts may pass shorter lists.
 # New controls are appended at the end (e.g. `PANEL_CONT_SAVE_FULL = 57`, `PANEL_HIRES_OVERRIDE_LORAS = 58`,
-# `PANEL_DESMEAR = slice(59, 61)`).
+# `PANEL_DESMEAR = slice(59, 62)`).
 # After Output, audio, Audio shift and the 22 media inputs `panel_media` takes:
 PANEL_BLANK = slice(25, 28)
 # then its Last frame and the frame instruction box
@@ -89,8 +89,8 @@ PANEL_ACCEL = slice(45, 57)
 PANEL_CONT_SAVE_FULL = 57
 # then Ignore latent LoRAs checkbox (ui_accel.py), default False
 PANEL_HIRES_OVERRIDE_LORAS = 58
-# then Temporal De-Smear mode and repair steps (ui_accel.py), default ("Off", 2)
-PANEL_DESMEAR = slice(59, 61)
+# then Temporal De-Smear mode, repair steps, and Output 48 fps (ui_accel.py), default ("Off", 2, False)
+PANEL_DESMEAR = slice(59, 62)
 
 
 def _pad_slice(values, sl: slice) -> list:
@@ -914,7 +914,14 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
         # an API request that leaves distilled_cfg_scale out gets Forge's Flux default; use the preset's Shift
         shift = preset_values("t2i").get("shift")
         p.distilled_cfg_scale = SHIFT if shift is None else shift
-    p.extra_generation_params.update({"H3 Frames": request.frames, "H3 FPS": FPS,
+    desmear_cfg = getattr(p, "h3_desmear", None)
+    desmear_model = getattr(p, "h3_desmear_model", None)
+    export_fps = (
+        desmear_cfg.output_fps
+        if (desmear_cfg is not None and desmear_cfg.active and desmear_model)
+        else FPS
+    )
+    p.extra_generation_params.update({"H3 Frames": request.frames, "H3 FPS": export_fps,
                                       "H3 Audio": request.include_audio, "H3 Output": request.output})
     if request.audio_shift != AUDIO_SHIFT and request.variant not in STILL_VARIANTS:
         p.extra_generation_params["H3 Audio shift"] = request.audio_shift
@@ -927,7 +934,6 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     vh = getattr(p, "h3_video_hires", None)
     if vh is not None and vh.active:
         p.extra_generation_params[video_hires.INFOTEXT] = vh.label()
-    desmear_cfg = getattr(p, "h3_desmear", None)
     if desmear_cfg is not None and desmear_cfg.active:
         p.extra_generation_params[temporal_desmear.INFOTEXT] = desmear_cfg.label()
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
@@ -1563,7 +1569,7 @@ def postprocess(p, processed):
 def _export_and_stitch_continuation(output, frames, audio, continuation, prev_video_path,
                                     prev_total_frames, infotext, cancelled, processed,
                                     end_video_path: str = "", end_total_frames: int = 0,
-                                    bridge_completed: bool = True):
+                                    bridge_completed: bool = True, *, fps: int = FPS):
     """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
     from modules import shared
 
@@ -1575,6 +1581,7 @@ def _export_and_stitch_continuation(output, frames, audio, continuation, prev_vi
         ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
         export_video_fn=export_video,
         stitch_videos_fn=stitch_videos,
+        fps=fps,
     )
 
 
@@ -1712,10 +1719,13 @@ def _write_video_sidecar(
     stitched_prev,
     stitched_end,
     bridge_completed,
+    export_fps: int = FPS,
 ) -> Path:
     """Write the JSON metadata sidecar next to an exported H3 MP4."""
+    fps_mult = max(1, int(export_fps or FPS) // FPS)
+    sidecar_frames = int(total_frames) * fps_mult
     sidecar = dict(prompt=p.prompt, negative_prompt=p.negative_prompt, seed=generation.seed, width=request.width,
-                   height=request.height, frames=total_frames, fps=FPS, steps=p.steps, sampler=p.sampler_name,
+                   height=request.height, frames=sidecar_frames, fps=export_fps, steps=p.steps, sampler=p.sampler_name,
                    scheduler=p.scheduler, cfg=p.cfg_scale, include_audio=export_audio is not None,
                    first_frame=request.first_frame, last_frame=request.last_frame, mode=request.mode,
                    references=request.references, infotext=info_text)
@@ -1727,7 +1737,7 @@ def _write_video_sidecar(
             side_dir = extend.DIRECTION_BACKWARD
         else:
             side_dir = extend.DIRECTION_FORWARD
-        sidecar.update(extend.metadata_sidecar_text(stitched_prev, len(export_frames), total_frames,
+        sidecar.update(extend.metadata_sidecar_text(stitched_prev, len(export_frames) // fps_mult, total_frames,
                                                     saved_window_index, direction=side_dir, end_video=stitched_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
@@ -1781,6 +1791,8 @@ def _write_video(p, processed, request, generation):
     vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
     desmear = getattr(p, "h3_desmear", None)
     desmear_model = getattr(p, "h3_desmear_model", None)
+    export_fps = desmear.output_fps if (desmear is not None and desmear.active and desmear_model) else FPS
+    fps_mult = max(1, export_fps // FPS)
     if vh is not None and vh.is_from_latent and len(vh_windows) > 1:
         upscaler_path, regen_lora = p.h3_video_hires_files
         (frames, audio, last_video_latent, last_audio_latent,
@@ -1843,15 +1855,17 @@ def _write_video(p, processed, request, generation):
                 prev_total_frames, info_text, export_cancelled, processed,
                 end_video_path=end_video_path, end_total_frames=end_total_frames,
                 bridge_completed=bridge_completed,
+                fps=export_fps,
             )
         )
     else:
         export_frames = frames
         export_audio = audio
         output = export_video(export_frames, export_audio, target,
-                              ffmpeg=ffmpeg, infotext=info_text, cancelled=export_cancelled)
+                              ffmpeg=ffmpeg, infotext=info_text, cancelled=export_cancelled,
+                              fps=export_fps)
         final_video_path = output
-        total_frames = len(export_frames)
+        total_frames = len(export_frames) // fps_mult
 
     stitched_end = (
         end_video_path
@@ -1904,6 +1918,7 @@ def _write_video(p, processed, request, generation):
         stitched_prev=stitched_prev,
         stitched_end=stitched_end,
         bridge_completed=bridge_completed,
+        export_fps=export_fps,
     )
     processed.video_path = final_video_path
     h3_files = [final_video_path, str(sidecar_path)]

@@ -178,19 +178,26 @@ class AccelFields:
             gr.Markdown(
                 "**Temporal De-Smear (4×)** detects fast-motion 17-frame blocks directly in latent space, "
                 "expands only the active bursts (`1x`–`4x`), runs a short masked Pass-2 repair with static "
-                "blocks and audio pinned, then collapses back to exact 24 fps. Combines with `2-Stage` "
-                "(runs before spatial upscale) and `From latent`. Place "
+                "blocks and audio pinned, then collapses back to exact 24 fps (or keeps 2× frames at 48 fps). "
+                "Combines with `2-Stage` (runs before spatial upscale) and `From latent`. Place "
                 "`minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors` in "
                 "`models/latent_upscale_models` or `models/h3_temporal_models`."
             )
-            self.desmear_steps = gr.Slider(
-                minimum=temporal_desmear.MIN_STEPS,
-                maximum=temporal_desmear.MAX_STEPS,
-                step=1,
-                value=temporal_desmear.DEFAULT_STEPS,
-                label="De-Smear repair steps",
-                elem_id=f"{self.tab}_h3_desmear_steps",
-            )
+            with gr.Row():
+                self.desmear_steps = gr.Slider(
+                    minimum=temporal_desmear.MIN_STEPS,
+                    maximum=temporal_desmear.MAX_STEPS,
+                    step=1,
+                    value=temporal_desmear.DEFAULT_STEPS,
+                    label="De-Smear repair steps",
+                    elem_id=f"{self.tab}_h3_desmear_steps",
+                )
+                self.desmear_48fps = gr.Checkbox(
+                    value=False,
+                    label="Output 48 fps",
+                    info="Keep 2× De-Smear frames for smooth 48 fps playback (0 extra GPU compute; doubles calm frames in Auto mode).",
+                    elem_id=f"{self.tab}_h3_desmear_48fps",
+                )
             _, initial_desmear_note = temporal_desmear.model_status()
             self.desmear_model_note = gr.Markdown(
                 initial_desmear_note,
@@ -261,8 +268,8 @@ class AccelFields:
 
     @property
     def desmear_inputs(self):
-        """Exact PANEL_DESMEAR slice order (indices 59..60, appended at the end of ui.Panel.inputs)."""
-        return [self.desmear_mode, self.desmear_steps]
+        """Exact PANEL_DESMEAR slice order (indices 59..61, appended at the end of ui.Panel.inputs)."""
+        return [self.desmear_mode, self.desmear_steps, self.desmear_48fps]
 
     def bind_accel(self, native_frames, components):
         """Wire live status updates and refiner strength defaults for 2-Stage & Attention."""
@@ -280,6 +287,7 @@ class AccelFields:
             hires_override_loras,
             desmear_mode,
             desmear_steps,
+            desmear_48fps,
             frames,
             width,
             height,
@@ -307,7 +315,7 @@ class AccelFields:
                     hires_override_loras,
                 )
             )
-            desmear = temporal_desmear.parse_settings((desmear_mode, desmear_steps))
+            desmear = temporal_desmear.parse_settings((desmear_mode, desmear_steps, desmear_48fps))
             lora_found, lora_note = regen_lora_status()
             desmear_found, desmear_note = temporal_desmear.model_status()
             has_start_latent = str(start_mode or "") == extend.ANCHOR_LATENT
@@ -403,6 +411,7 @@ class AccelFields:
             self.hires_override_loras,
             self.desmear_mode,
             self.desmear_steps,
+            self.desmear_48fps,
             native_frames,
             width_comp if width_comp is not None else gr.State(0),
             height_comp if height_comp is not None else gr.State(0),
@@ -459,6 +468,7 @@ class AccelFields:
             self.hires_override_loras,
             self.desmear_mode,
             self.desmear_steps,
+            self.desmear_48fps,
             native_frames,
             self.control_model,
             self.control_video,

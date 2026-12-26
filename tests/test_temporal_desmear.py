@@ -380,6 +380,101 @@ class EngineHoldMapTests(unittest.TestCase):
             self.assertEqual(tuple(gen.video_latent.shape), (1, 24, 12, 4, 4))
             self.assertEqual(float(gen.video_latent[0, 0, 0, 0, 0]), 5.0)
 
+    def test_48fps_hold_map_decode_blend_and_panel_abi(self):
+        import numpy as np
+
+        fake_ck = types.ModuleType("comfy_kitchen")
+        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+            from forge_h3 import extend, integration
+            from forge_h3 import temporal_desmear as td
+            from forge_h3.native import engine as eng_mod
+            from forge_h3.native.streams import Generation, StreamShapes
+
+            # Mixed [1, 2, 3, 4] blocks with snap_holds() tail padding.
+            holds = td.build_block_holds(73, [1, 2, 3, 4])
+            dilated_f = sum(holds)
+            idx_24 = td.hold_map_frame_indices(holds, multiplier=1)
+            idx_48 = td.hold_map_frame_indices(holds, multiplier=2)
+            self.assertEqual(len(idx_24), 73)
+            self.assertEqual(len(idx_48), 146)
+            self.assertTrue(all(0 <= i < dilated_f for i in idx_48))
+            # 1x block doubles frame (step == 0); 2x/3x/4x emit distinct frames (step >= 1).
+            self.assertEqual(idx_48[0], idx_48[1])
+            self.assertGreater(idx_48[2 * 17 + 1], idx_48[2 * 17])
+
+            # decode_first_stage at output_fps_multiplier=2 with hold_map.
+            holds_small = td.build_block_holds(39, [1, 2, 1])
+            dil_f = sum(holds_small)
+            dil_t = (dil_f - 5) // 17 * 5 + 2
+            shapes = StreamShapes(video=(1, 24, dil_t, 4, 4), audio=(1, 32, 2, 0))
+            gen_dil = Generation(shapes=shapes, seed=1, audio_scale=1.0, hold_map=holds_small, output_fps_multiplier=2)
+            fake_vae_dil = types.SimpleNamespace(
+                device=torch.device("cpu"), vae_dtype=torch.float32, patcher=object(),
+                first_stage_model=types.SimpleNamespace(
+                    decode=lambda _z: torch.arange(dil_f, dtype=torch.float32)
+                    .view(1, 1, dil_f, 1, 1).expand(1, 3, dil_f, 4, 4).div(float(dil_f))
+                ),
+            )
+            fake_mm = types.SimpleNamespace(load_model_gpu=lambda _p: None, load_models_gpu=lambda _p, **_k: None)
+            with patch.object(eng_mod, "memory_management", fake_mm):
+                obj_dil = types.SimpleNamespace(
+                    stage2_hook=None, generation=gen_dil, capture_latents=False,
+                    steppe=None, audio_vae=None, forge_objects=types.SimpleNamespace(vae=fake_vae_dil),
+                )
+                eng_mod.MiniMaxH3Engine.decode_first_stage(obj_dil, torch.zeros((1, 1, 1, 24 * dil_t * 16)))
+            self.assertEqual(tuple(gen_dil.frames.shape), (78, 3, 4, 4))
+
+            # decode_first_stage at output_fps_multiplier=2 without hold_map (calm skip doubles frames).
+            shapes_calm = StreamShapes(video=(1, 24, 12, 4, 4), audio=(1, 32, 2, 0))
+            gen_calm = Generation(shapes=shapes_calm, seed=1, audio_scale=1.0, output_fps_multiplier=2)
+            fake_vae_calm = types.SimpleNamespace(
+                device=torch.device("cpu"), vae_dtype=torch.float32, patcher=object(),
+                first_stage_model=types.SimpleNamespace(
+                    decode=lambda _z: torch.arange(39, dtype=torch.float32)
+                    .view(1, 1, 39, 1, 1).expand(1, 3, 39, 4, 4).div(39.0)
+                ),
+            )
+            with patch.object(eng_mod, "memory_management", fake_mm):
+                obj_calm = types.SimpleNamespace(
+                    stage2_hook=None, generation=gen_calm, capture_latents=False,
+                    steppe=None, audio_vae=None, forge_objects=types.SimpleNamespace(vae=fake_vae_calm),
+                )
+                eng_mod.MiniMaxH3Engine.decode_first_stage(obj_calm, torch.zeros((1, 1, 1, 24 * 12 * 16)))
+            self.assertEqual(tuple(gen_calm.frames.shape), (78, 3, 4, 4))
+            self.assertAlmostEqual(float(gen_calm.frames[0, 0, 0, 0]), float(gen_calm.frames[1, 0, 0, 0]), places=6)
+            self.assertAlmostEqual(float(gen_calm.frames[2, 0, 0, 0]), float(gen_calm.frames[3, 0, 0, 0]), places=6)
+
+            # append_window / prepend_window with fps_multiplier=2 keep exact 2x video & 1x audio length.
+            v_a = np.zeros((78, 4, 4, 3), dtype=np.uint8)
+            v_b = np.full((78, 4, 4, 3), 200, dtype=np.uint8)
+            aud_len = round(39 / 24.0 * 32000)
+            a_a = np.zeros((2, aud_len), dtype=np.float32)
+            a_b = np.zeros((2, aud_len), dtype=np.float32)
+            ov = 22
+            out_v, out_a = extend.append_window(v_a, a_a, v_b, a_b, overlap_frames=ov, crossfade_frames=8, fps_multiplier=2)
+            self.assertEqual(out_v.shape[0], 78 + 78 - ov * 2)
+            self.assertEqual(out_a.shape[1], aud_len + aud_len - extend.overlap_audio_samples(ov))
+            pre_v, pre_a = extend.prepend_window(v_b, a_b, v_a, a_a, overlap_frames=ov, crossfade_frames=8, fps_multiplier=2)
+            self.assertEqual(pre_v.shape[0], 78 + 78 - ov * 2)
+            self.assertEqual(pre_a.shape[1], aud_len + aud_len - extend.overlap_audio_samples(ov))
+
+            # PANEL_DESMEAR ABI for 59-, 61-, and 62-element lists.
+            vals_59 = [None] * 59
+            d59 = integration.panel_accel(vals_59)["desmear"]
+            self.assertFalse(d59.output_48fps)
+            self.assertEqual(d59.output_fps, 24)
+            vals_61 = [None] * 61
+            vals_61[59], vals_61[60] = td.MODE_FULL_2X, 2
+            d61 = integration.panel_accel(vals_61)["desmear"]
+            self.assertFalse(d61.output_48fps)
+            self.assertEqual(d61.output_fps, 24)
+            vals_62 = [None] * 62
+            vals_62[59], vals_62[60], vals_62[61] = td.MODE_FULL_2X, 2, True
+            d62 = integration.panel_accel(vals_62)["desmear"]
+            self.assertTrue(d62.output_48fps)
+            self.assertEqual(d62.output_fps, 48)
+            self.assertIn("48 fps", d62.label())
+
 
 if __name__ == "__main__":
     unittest.main()

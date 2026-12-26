@@ -243,10 +243,12 @@ def _scratch_folder(parent, prefix):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def export_video(frames, audio, output, *, ffmpeg="", infotext="", cancelled=lambda: False, transform=None):
+def export_video(frames, audio, output, *, ffmpeg="", infotext="", cancelled=lambda: False, transform=None,
+                 fps: int = FPS):
     """frames: [T, H, W, 3] uint8 or PIL images; audio: [channels, samples] at 32 kHz, cut or padded to the clip's
     length, or None; transform: a function applied to each frame on its way to FFmpeg (an upscaler), which must give
     every frame the same even size."""
+    out_fps = max(1, int(fps or FPS))
     array = frame_array(frames)
     count = len(array)
     first = np.ascontiguousarray(transform(array[0])) if transform else array[0]
@@ -259,10 +261,10 @@ def export_video(frames, audio, output, *, ffmpeg="", infotext="", cancelled=lam
     with _scratch_folder(target.parent, ".h3-export-") as scratch:
         encoded = scratch / "result.mp4"
         command = [executable, "-hide_banner", "-loglevel", "error", "-y",
-                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-framerate", str(FPS),
+                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-framerate", str(out_fps),
                    "-i", "pipe:0"]
         if audio is not None:
-            _write_wave(audio, scratch / "audio.wav", round(count / FPS * SAMPLE_RATE))
+            _write_wave(audio, scratch / "audio.wav", round(count / out_fps * SAMPLE_RATE))
             command += ["-i", str(scratch / "audio.wav"), "-map", "0:v:0", "-map", "1:a:0",
                         "-c:a", "aac", "-b:a", "192k"]
         else:
@@ -320,8 +322,9 @@ def export_still(image, output, infotext):
 
 
 def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
-                  ffmpeg: str = "", infotext: str = "", cancelled=lambda: False):
+                  ffmpeg: str = "", infotext: str = "", cancelled=lambda: False, fps: int = FPS):
     """Concatenate two same-size H3 MP4 segments, optionally crossfading across their boundary."""
+    out_fps = max(1, int(fps or FPS))
     first = Path(first_path).resolve()
     second = Path(second_path).resolve()
     if not first.is_file() or not second.is_file():
@@ -348,14 +351,26 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
         encoded = scratch / "stitched.mp4"
         if use_xfade:
             offset = max(0.0, first_dur - fade)
+            if out_fps != FPS:
+                v_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
+            else:
+                v_graph = f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
             if both_audio:
-                filter_graph = (
-                    f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v];"
-                    f"[0:a][1:a]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
-                )
+                filter_graph = f"{v_graph};[0:a][1:a]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
             else:
-                filter_graph = f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
+                filter_graph = v_graph
+                maps = ["-map", "[v]", "-an"]
+            command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                       "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
+                       "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                       "-metadata", "comment=" + infotext, str(encoded)]
+        elif out_fps != FPS:
+            if both_audio:
+                filter_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]"
+                maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                filter_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
                        "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,

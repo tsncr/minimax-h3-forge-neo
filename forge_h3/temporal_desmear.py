@@ -38,6 +38,8 @@ MODE_CHOICES = (MODE_OFF, MODE_AUTO, MODE_AUTO_2X, MODE_FULL_2X, MODE_FULL_4X)
 DEFAULT_STEPS = 2
 MIN_STEPS = 1
 MAX_STEPS = 4
+OUTPUT_FPS_24 = 24
+OUTPUT_FPS_48 = 48
 LEGAL_STEP = 17  # Legal H3 pixel lengths satisfy 17k + 5 (5k + 2 video latent tokens).
 INFOTEXT = "H3 De-Smear"
 
@@ -58,7 +60,7 @@ def _is_temporal_header(header: dict) -> bool:
 
 
 def _rank_temporal_header(header: dict, name: str = "") -> int:
-    """Rank temporal checkpoints preferring deterministic V3-A > V2 > V1 > stock > V3-B RF."""
+    """Rank temporal checkpoints, preferring deterministic V3-A > V2 > V1 > stock > V3-B RF."""
     has_rf = "rf_conv_in.weight" in header
     has_mw = "motion_warp.flow_head.weight" in header
     has_c16 = "c16_head.out_proj.weight" in header
@@ -81,18 +83,28 @@ class DesmearSettings:
 
     mode: str = MODE_OFF
     steps: int = DEFAULT_STEPS
+    output_48fps: bool = False
 
     @property
     def active(self) -> bool:
         return self.mode != MODE_OFF and self.mode in MODE_CHOICES
 
+    @property
+    def output_fps(self) -> int:
+        return OUTPUT_FPS_48 if (self.active and self.output_48fps) else OUTPUT_FPS_24
+
+    @property
+    def frame_multiplier(self) -> int:
+        return 2 if (self.active and self.output_48fps) else 1
+
     def label(self) -> str:
-        return f"{self.mode}, {self.steps} steps"
+        suffix = ", 48 fps" if self.output_48fps else ""
+        return f"{self.mode}, {self.steps} steps{suffix}"
 
 
 def parse_settings(values) -> DesmearSettings:
-    """Parse `(mode, steps)` from `PANEL_DESMEAR` with safe defaults."""
-    padded = (list(values) + [None, None])[:2]
+    """Parse `(mode, steps[, output_48fps])` from `PANEL_DESMEAR` with safe defaults."""
+    padded = (list(values) + [None, None, None])[:3]
     mode = str(padded[0] or MODE_OFF)
     if mode not in MODE_CHOICES:
         mode = MODE_OFF
@@ -100,7 +112,8 @@ def parse_settings(values) -> DesmearSettings:
         steps = max(MIN_STEPS, min(MAX_STEPS, int(padded[1] if padded[1] not in (None, "") else DEFAULT_STEPS)))
     except (TypeError, ValueError):
         steps = DEFAULT_STEPS
-    return DesmearSettings(mode=mode, steps=steps)
+    output_48fps = bool(padded[2])
+    return DesmearSettings(mode=mode, steps=steps, output_48fps=output_48fps)
 
 
 def search_folders() -> list[str]:
@@ -218,13 +231,23 @@ def snap_holds(holds: list[int]) -> list[int]:
     return snapped
 
 
-def hold_map_frame_indices(holds: list[int]) -> list[int]:
-    """Start pixel index of each original 24 fps frame inside the decoded dilated video."""
+def hold_map_frame_indices(holds: list[int], *, multiplier: int = 1) -> list[int]:
+    """Start pixel index (or evenly spaced 2x pair for 48 fps) of each original 24 fps frame in dilated video."""
+    mult = max(1, int(multiplier or 1))
     starts: list[int] = []
     cur = 0
-    for h in holds:
-        starts.append(cur)
-        cur += max(1, int(h))
+    last_idx = len(holds) - 1
+    for idx, h in enumerate(holds):
+        h_int = max(1, int(h))
+        if mult == 1:
+            starts.append(cur)
+        else:
+            # Guard final frame against stepping into snap_holds() tail padding.
+            eff_h = min(h_int, max(1, int(holds[-2]))) if (idx == last_idx and len(holds) > 1) else h_int
+            step = eff_h // 2
+            starts.append(cur)
+            starts.append(cur + step)
+        cur += h_int
     return starts
 
 
@@ -905,6 +928,7 @@ def prepare_hold_decode(
     orig_video_latent: torch.Tensor | None = None,
     orig_audio_latent: torch.Tensor | None = None,
     include_audio: bool = True,
+    output_fps_multiplier: int = 1,
 ):
     """Build a fresh `Generation` sized to `sum(holds)` for decode without re-encoding keyframes or refs."""
     from .native.streams import Generation, stream_shapes
@@ -915,6 +939,7 @@ def prepare_hold_decode(
         seed=seed,
         audio_scale=engine.video_shift / engine.audio_shift,
         hold_map=holds,
+        output_fps_multiplier=max(1, int(output_fps_multiplier or 1)),
         pinned_audio=(orig_audio_latent if include_audio else None),
         captured_video_latent=orig_video_latent,
     )
@@ -974,12 +999,15 @@ def install_desmear_hook(
             init_dtype=x.dtype,
         )
         if holds is None:
+            if settings.frame_multiplier > 1:
+                eng.generation.output_fps_multiplier = settings.frame_multiplier
             return x
         prepare_hold_decode(
             eng, holds, request.width, request.height, int(orig_gen.seed),
             orig_video_latent=orig_v_cpu,
             orig_audio_latent=orig_a_cpu,
             include_audio=request.include_audio,
+            output_fps_multiplier=settings.frame_multiplier,
         )
         zeros_a = torch.zeros(eng.generation.shapes.audio, dtype=torch.float32)
         return eng.generation.shapes.pack(repaired_v, zeros_a).to(device=x.device, dtype=x.dtype)

@@ -1137,10 +1137,14 @@ def make_stage2_hook(
         finally:
             engine.guide_latents = saved_guide
 
-        if refined is not None and holds is not None:
-            engine.generation.hold_map = holds
-            engine.generation.pinned_audio = orig_draft_audio if request.include_audio else None
-            engine.generation.skip_latent_capture = True
+        if refined is not None:
+            fps_mult = desmear.frame_multiplier if (desmear is not None and desmear.active and desmear_model) else 1
+            if holds is not None:
+                engine.generation.hold_map = holds
+                engine.generation.pinned_audio = orig_draft_audio if request.include_audio else None
+                engine.generation.skip_latent_capture = True
+            if fps_mult > 1:
+                engine.generation.output_fps_multiplier = fps_mult
         return refined
 
     return hook
@@ -1256,10 +1260,13 @@ def install_from_latent_sampler(
                 engine.guide_latents = saved_guide
             if refined is None:
                 return torch.zeros_like(init_ref)
+            fps_mult = desmear.frame_multiplier if (desmear is not None and desmear.active and desmear_model) else 1
             if holds is not None:
                 engine.generation.hold_map = holds
                 engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
                 engine.generation.skip_latent_capture = True
+            if fps_mult > 1:
+                engine.generation.output_fps_multiplier = fps_mult
             return refined
 
         return wrapped
@@ -1302,6 +1309,8 @@ def run_from_latent_windows(
 ):
     """Refine and chain Windows 2..N of a `2-Stage: From latent` job, pinning each refined high-res tail."""
     from . import continuation_runner, temporal_desmear
+
+    fps_mult = desmear.frame_multiplier if (desmear is not None and desmear.active and desmear_model) else 1
 
     call = getattr(p, "h3_continuation_sample_call", None)
     if not call:
@@ -1350,7 +1359,7 @@ def run_from_latent_windows(
     target_h_lat, target_w_lat = final_h // 16, final_w // 16
 
     if save_latent and last_video_latent is not None:
-        running_total = prev_total_frames + max(0, len(acc_frames) - cont_overlap)
+        running_total = prev_total_frames + max(0, len(acc_frames) // fps_mult - cont_overlap)
         extend.save_single_window_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
             width=final_w, height=final_h,
@@ -1445,10 +1454,13 @@ def run_from_latent_windows(
                 )
             finally:
                 engine.guide_latents = saved_guide
-            if refined is not None and holds is not None:
-                engine.generation.hold_map = holds
-                engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
-                engine.generation.skip_latent_capture = True
+            if refined is not None:
+                if holds is not None:
+                    engine.generation.hold_map = holds
+                    engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
+                    engine.generation.skip_latent_capture = True
+                if fps_mult > 1:
+                    engine.generation.output_fps_multiplier = fps_mult
             if refined is None or continuation_runner.is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
@@ -1465,6 +1477,7 @@ def run_from_latent_windows(
                 acc_frames, acc_audio, win_frames, win_audio_np,
                 overlap_frames=win.overlap_frames,
                 crossfade_frames=crossfade_frames,
+                fps_multiplier=fps_mult,
             )
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             last_seed = win_seed
@@ -1486,7 +1499,7 @@ def run_from_latent_windows(
                     if (is_bridge and is_last and deferred_end_head is not None)
                     else 0
                 )
-                running_total = prev_total_frames + max(0, len(acc_frames) - cont_overlap - trailing_ov)
+                running_total = prev_total_frames + max(0, len(acc_frames) // fps_mult - cont_overlap - trailing_ov)
                 if save_latent:
                     extend.save_single_window_checkpoint(
                         checkpoint_path, last_video_latent, last_audio_latent,

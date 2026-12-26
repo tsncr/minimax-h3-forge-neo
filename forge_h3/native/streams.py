@@ -89,6 +89,8 @@ class Generation:
     video_denoise_mask: torch.Tensor | None = None
     # Per-frame dilation hold map applied after video VAE decode to recover exact 24 fps frame count
     hold_map: list[int] | None = None
+    # Output frame rate multiplier applied during video decode (1 = 24 fps, 2 = 48 fps De-Smear)
+    output_fps_multiplier: int = 1
     # Optional override latent captured for .h3cont/.h3full saves when the decoded latent is temporally dilated
     captured_video_latent: torch.Tensor | None = None
     skip_latent_capture: bool = False
