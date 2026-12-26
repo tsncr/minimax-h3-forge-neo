@@ -2050,6 +2050,15 @@ def _load_trim_context(
     return state, prev_video, out_dir, stem, suffix
 
 
+def _record_recent_saved(path: str, *, is_full: bool) -> None:
+    try:
+        from . import recent_latents
+
+        recent_latents.record_saved(path, is_full=is_full)
+    except Exception:
+        pass
+
+
 def _save_sliced_checkpoint(
     state: ContinuationState,
     *,
@@ -2099,6 +2108,7 @@ def _save_sliced_checkpoint(
         window_specs=window_specs,
         direction=state.direction,
     )
+    _record_recent_saved(saved_path, is_full=state.is_full)
     return saved_path, trimmed_mp4
 
 
@@ -2324,10 +2334,62 @@ def excise_checkpoint_middle(
     return left_result, right_result
 
 
-def _sample_filmstrip_frames(total_frames: int, max_tiles: int) -> list[int]:
+FILMSTRIP_MODE_FIRST = "first"
+FILMSTRIP_MODE_SECOND = "second"
+FILMSTRIP_MODE_EXCISE = "excise"
+_FILMSTRIP_TILE_CACHE: dict[tuple[str, int, int, str], dict[int, object]] = {}
+_MAX_FILMSTRIP_CACHE_FILES = 8
+
+
+def _normalize_filmstrip_mode(mode: str | None) -> str:
+    raw = str(mode or "").strip().lower()
+    if not raw or raw == FILMSTRIP_MODE_FIRST or "first" in raw:
+        return FILMSTRIP_MODE_FIRST
+    if raw == FILMSTRIP_MODE_EXCISE or raw == "both" or "excise" in raw or "bridge" in raw:
+        return FILMSTRIP_MODE_EXCISE
+    if raw == FILMSTRIP_MODE_SECOND or "second" in raw or "front" in raw or "tail" in raw:
+        return FILMSTRIP_MODE_SECOND
+    return FILMSTRIP_MODE_FIRST
+
+
+def _filmstrip_cache_key(ckpt_path: Path, source: str) -> tuple[str, int, int, str] | None:
+    try:
+        resolved = ckpt_path.resolve()
+        st = resolved.stat()
+        return (str(resolved), int(st.st_mtime_ns), int(st.st_size), source)
+    except OSError:
+        return None
+
+
+def _get_cached_filmstrip_tiles(key: tuple[str, int, int, str] | None) -> dict[int, object]:
+    if key is None:
+        return {}
+    return _FILMSTRIP_TILE_CACHE.get(key, {})
+
+
+def _store_cached_filmstrip_tiles(key: tuple[str, int, int, str] | None, tiles_by_idx: dict[int, object]) -> None:
+    if key is None or not tiles_by_idx:
+        return
+    entry = _FILMSTRIP_TILE_CACHE.pop(key, None)
+    if entry is None:
+        entry = {}
+    entry.update(tiles_by_idx)
+    _FILMSTRIP_TILE_CACHE[key] = entry
+    while len(_FILMSTRIP_TILE_CACHE) > _MAX_FILMSTRIP_CACHE_FILES:
+        oldest = next(iter(_FILMSTRIP_TILE_CACHE))
+        _FILMSTRIP_TILE_CACHE.pop(oldest, None)
+
+
+def _sample_filmstrip_frames(total_frames: int, max_tiles: int, *, mode: str = FILMSTRIP_MODE_FIRST) -> list[int]:
     total = max(1, int(total_frames))
     last = total - 1
-    candidates = sorted({0, *valid_trim_frame_counts(total), last})
+    norm_mode = _normalize_filmstrip_mode(mode)
+    pts: set[int] = {0, last}
+    if norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE):
+        pts.update(valid_trim_frame_counts(total))
+    if norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE):
+        pts.update(valid_front_trim_starts(total))
+    candidates = sorted(pts)
     cap = max(2, int(max_tiles or 12))
     if len(candidates) <= cap:
         return candidates
@@ -2342,26 +2404,42 @@ def _sample_filmstrip_frames(total_frames: int, max_tiles: int) -> list[int]:
     return sampled
 
 
-def _filmstrip_tiles_from_video(video_path: Path, sampled: list[int], *, prefix: int, ffmpeg: str = ""):
+def _filmstrip_tiles_from_video(
+    video_path: Path,
+    sampled: list[int],
+    *,
+    prefix: int,
+    ffmpeg: str = "",
+    cached_tiles: dict[int, object] | None = None,
+):
     try:
         from . import media
 
         media.find_ffmpeg(ffmpeg)
     except Exception:
         return None
+    cache = cached_tiles or {}
     tiles = []
     for frame_idx in sampled:
-        try:
-            img = media.read_frame(video_path, which="first", frame_index=prefix + frame_idx, ffmpeg=ffmpeg)
-        except Exception:
-            return None
+        img = cache.get(frame_idx)
         if img is None:
-            return None
+            try:
+                img = media.read_frame(video_path, which="first", frame_index=prefix + frame_idx, ffmpeg=ffmpeg)
+            except Exception:
+                return None
+            if img is None:
+                return None
         tiles.append(img)
     return tiles
 
 
-def _filmstrip_tiles_from_taeh3(ckpt_path: Path, sampled: list[int], taesd_folder: str):
+def _filmstrip_tiles_from_taeh3(
+    ckpt_path: Path,
+    sampled: list[int],
+    taesd_folder: str,
+    *,
+    cached_tiles: dict[int, object] | None = None,
+):
     if not taesd_folder:
         return None
     try:
@@ -2373,68 +2451,302 @@ def _filmstrip_tiles_from_taeh3(ckpt_path: Path, sampled: list[int], taesd_folde
         taeh3_path = taeh3.path_in(taesd_folder)
         if not taeh3_path or not Path(taeh3_path).is_file():
             return None
-        with safe_open(str(ckpt_path), framework="pt", device="cpu") as reader:
-            if "video_latent" not in reader.keys():
+        cache = cached_tiles or {}
+        missing = [idx for idx in sampled if idx not in cache]
+        decoded: dict[int, object] = {}
+        if missing:
+            with safe_open(str(ckpt_path), framework="pt", device="cpu") as reader:
+                if "video_latent" not in reader.keys():
+                    return None
+                lat = reader.get_tensor("video_latent").float().cpu()
+            if lat.ndim != 5 or lat.shape[2] < 1:
                 return None
-            lat = reader.get_tensor("video_latent").float().cpu()
-        if lat.ndim != 5 or lat.shape[2] < 1:
-            return None
-        with torch.inference_mode(False):
-            model = _TAEH3_PREVIEW_CACHE.get(taeh3_path)
-            if model is None:
-                model = taeh3.load(taeh3_path, lambda: None, device="cpu")
-                _TAEH3_PREVIEW_CACHE.clear()
-                _TAEH3_PREVIEW_CACHE[taeh3_path] = model
-            with torch.no_grad():
-                if getattr(model, "temporal", True):
-                    raw_frames = taeh3._decode_frames_streaming(model.decoder, lat, sampled, start_token=0)
-                    tensors = [frame[0] for frame in raw_frames]
-                else:
-                    tok_cache: dict[int, torch.Tensor] = {}
-                    tensors = []
-                    for idx in sampled:
-                        tok = min(int(lat.shape[2]) - 1, int(idx) // 4)
-                        if tok not in tok_cache:
-                            tok_cache[tok] = model.decoder(lat[:, :, tok]).clamp(0, 1)[0]
-                        tensors.append(tok_cache[tok])
-        tiles = []
-        for frame in tensors:
-            arr = frame.clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
-            tiles.append(Image.fromarray(arr, mode="RGB"))
-        return tiles
+            with torch.inference_mode(False):
+                model = _TAEH3_PREVIEW_CACHE.get(taeh3_path)
+                if model is None:
+                    model = taeh3.load(taeh3_path, lambda: None, device="cpu")
+                    _TAEH3_PREVIEW_CACHE.clear()
+                    _TAEH3_PREVIEW_CACHE[taeh3_path] = model
+                with torch.no_grad():
+                    if getattr(model, "temporal", True):
+                        raw_frames = taeh3._decode_frames_streaming(model.decoder, lat, missing, start_token=0)
+                        tensors = [frame[0] for frame in raw_frames]
+                    else:
+                        tok_cache: dict[int, torch.Tensor] = {}
+                        tensors = []
+                        for idx in missing:
+                            tok = min(int(lat.shape[2]) - 1, int(idx) // 4)
+                            if tok not in tok_cache:
+                                tok_cache[tok] = model.decoder(lat[:, :, tok]).clamp(0, 1)[0]
+                            tensors.append(tok_cache[tok])
+            for idx, frame in zip(missing, tensors, strict=True):
+                arr = frame.clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
+                decoded[idx] = Image.fromarray(arr, mode="RGB")
+        return [cache[idx] if idx in cache else decoded[idx] for idx in sampled]
     except Exception:
         return None
 
 
-def _compose_filmstrip_sheet(tiles: list, sampled: list[int], *, tile_width: int = 224):
-    from PIL import Image, ImageDraw, ImageFont
+def _load_filmstrip_font(size: int = 20):
+    from PIL import ImageFont
+
+    target = max(10, int(size))
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "DejaVuSans-Bold.ttf",
+        "DejaVuSans.ttf",
+    ):
+        try:
+            return ImageFont.truetype(candidate, target)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=target)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _text_width(draw, text: str, font) -> float:
+    try:
+        return float(draw.textlength(text, font=font))
+    except Exception:
+        bbox = font.getbbox(text) if hasattr(font, "getbbox") else (0, 0, len(text) * 6, 10)
+        return float(bbox[2] - bbox[0])
+
+
+def _text_height(font, sample: str = "Ag|") -> int:
+    try:
+        bbox = font.getbbox(sample)
+        return max(10, int(bbox[3] - bbox[1]))
+    except Exception:
+        return 12
+
+
+def _filmstrip_grid_cols(count: int) -> int:
+    if count <= 5:
+        return max(1, count)
+    if count == 6:
+        return 3
+    if count <= 8:
+        return 4
+    return 6
+
+
+def _compose_filmstrip_sheet(
+    tiles: list,
+    sampled: list[int],
+    *,
+    tile_width: int = 224,
+    mode: str = FILMSTRIP_MODE_FIRST,
+    total_frames: int | None = None,
+    selected_left: int | None = None,
+    selected_right: int | None = None,
+):
+    from PIL import Image, ImageDraw
 
     if not tiles or len(tiles) != len(sampled):
         return None
+    norm_mode = _normalize_filmstrip_mode(mode)
+    total = int(total_frames) if total_frames and total_frames > 0 else (max(sampled) + 1)
+    last_frame = max(0, total - 1)
+    left_cuts = set(valid_trim_frame_counts(total)) if norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE) else set()
+    right_starts = (
+        set(valid_front_trim_starts(total)) if norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE) else set()
+    )
+
     tw = max(64, int(tile_width or 224))
     w0, h0 = tiles[0].size
     th = max(24, round(tw * h0 / max(1, w0)))
-    cols = min(len(tiles), 6)
+    cols = _filmstrip_grid_cols(len(tiles))
     rows = (len(tiles) + cols - 1) // cols
-    pad = 4
+    pad = 6
+    accent_h = 4
+    border_w = 3
+
+    font_main = _load_filmstrip_font(max(12, min(22, round(tw * 0.095))))
+    font_sub = _load_filmstrip_font(max(10, min(16, round(tw * 0.071))))
+    font_badge = _load_filmstrip_font(max(10, min(13, round(tw * 0.056))))
+    line1_h = _text_height(font_main, "f88 · 3.0s")
+    line2_h = _text_height(font_sub, "f21 kept | f22 cut")
+    footer_pad_y = 8
+    line_gap = 5
+    footer_h = accent_h + footer_pad_y + line1_h + line_gap + line2_h + footer_pad_y + 2
+    cell_h = th + footer_h
+
     sheet_w = cols * tw + (cols + 1) * pad
-    sheet_h = rows * th + (rows + 1) * pad
+    sheet_h = rows * cell_h + (rows + 1) * pad
     sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 18, 22))
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default()
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
-    banner_h = min(20, max(14, th // 6))
+
+    color_slate = (95, 102, 120)
+    color_left = (74, 163, 255)
+    color_right = (62, 207, 142)
+    color_excised = (232, 92, 74)
+    color_footer_bg = (12, 13, 18)
+    color_footer_excised = (38, 19, 21)
+
+    has_excise_span = (
+        norm_mode == FILMSTRIP_MODE_EXCISE
+        and selected_left is not None
+        and selected_right is not None
+        and selected_right > selected_left
+    )
 
     for i, (tile, frame_idx) in enumerate(zip(tiles, sampled, strict=True)):
         row, col = divmod(i, cols)
         x = pad + col * (tw + pad)
-        y = pad + row * (th + pad)
+        y = pad + row * (cell_h + pad)
         resized = tile.resize((tw, th), resample) if tile.size != (tw, th) else tile
         sheet.paste(resized, (x, y))
-        draw.rectangle([x, y + th - banner_h, x + tw, y + th], fill=(10, 10, 14))
-        label = f"f{frame_idx} · {frame_idx / float(FPS):.1f}s"
-        draw.text((x + 4, y + th - banner_h + 2), label, fill=(245, 245, 250), font=font)
+
+        is_left_cut = frame_idx in left_cuts
+        is_right_start = frame_idx in right_starts
+        is_sel_left = (
+            norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE)
+            and selected_left is not None
+            and frame_idx == int(selected_left)
+            and is_left_cut
+        )
+        is_sel_right = (
+            norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE)
+            and selected_right is not None
+            and frame_idx == int(selected_right)
+            and is_right_start
+        )
+        in_excised = (
+            has_excise_span
+            and int(selected_left) < frame_idx < int(selected_right)
+        )
+
+        # Dedicated dark footer band strictly BELOW the thumbnail (zero overlap with video imagery).
+        fy = y + th
+        footer_bg = color_footer_excised if in_excised else color_footer_bg
+        draw.rectangle([x, fy, x + tw, fy + footer_h], fill=footer_bg)
+
+        if is_sel_left:
+            accent = color_left
+        elif is_sel_right:
+            accent = color_right
+        elif in_excised:
+            accent = color_excised
+        elif is_left_cut:
+            accent = color_left
+        elif is_right_start:
+            accent = color_right
+        else:
+            accent = color_slate
+        draw.rectangle([x, fy, x + tw, fy + accent_h], fill=accent)
+
+        secs = frame_idx / float(FPS)
+        main_label = f"f{frame_idx} · {secs:.1f}s"
+        if frame_idx == 0:
+            sub_full = "start"
+            sub_compact = "start"
+        elif frame_idx == last_frame:
+            sub_full = "end"
+            sub_compact = "end"
+        elif is_left_cut:
+            sub_full = f"f{max(0, frame_idx - 1)} kept | f{frame_idx} cut"
+            sub_compact = f"≤f{max(0, frame_idx - 1)} | f{frame_idx}→"
+        elif is_right_start:
+            sub_full = f"f{max(0, frame_idx - 1)} cut | f{frame_idx} kept"
+            sub_compact = f"←f{max(0, frame_idx - 1)} | f{frame_idx}→"
+        else:
+            sub_full = "preview"
+            sub_compact = "prev"
+
+        max_text_w = max(40, tw - 14)
+        sub_label = sub_full if _text_width(draw, sub_full, font_sub) <= max_text_w else sub_compact
+        sub_color = (255, 196, 186) if in_excised else (196, 204, 218)
+
+        tx = x + 7
+        ty1 = fy + accent_h + footer_pad_y
+        ty2 = ty1 + line1_h + line_gap
+        draw.text((tx, ty1), main_label, fill=(246, 248, 252), font=font_main)
+        draw.text((tx, ty2), sub_label, fill=sub_color, font=font_sub)
+
+        # Compact right-aligned badge inside the footer for selected cut points.
+        badge_text = ""
+        badge_bg = accent
+        if is_sel_left:
+            badge_text = "L CUT" if norm_mode == FILMSTRIP_MODE_EXCISE else "CUT"
+        elif is_sel_right:
+            badge_text = "R KEEP" if norm_mode == FILMSTRIP_MODE_EXCISE else "KEEP"
+        elif in_excised:
+            badge_text = "DROP"
+            badge_bg = (165, 58, 48)
+        if badge_text:
+            try:
+                b_left, b_top, b_right, b_bottom = font_badge.getbbox(badge_text)
+                tw_b = int(b_right - b_left)
+                th_b = int(b_bottom - b_top)
+            except Exception:
+                b_left, b_top = 0, 0
+                tw_b = int(_text_width(draw, badge_text, font_badge))
+                th_b = _text_height(font_badge, badge_text)
+            bw = tw_b + 12
+            bh = th_b + 8
+            bx = x + tw - bw - 7
+            if bx > tx + _text_width(draw, main_label, font_main) + 6:
+                by = ty1 + max(0, (line1_h - bh) // 2) + 2
+                draw.rounded_rectangle([bx, by, bx + bw, by + bh], radius=4, fill=badge_bg)
+                draw.text(
+                    (bx + 6 - b_left, by + 4 - b_top),
+                    badge_text,
+                    fill=(10, 12, 16) if not in_excised else (255, 244, 242),
+                    font=font_badge,
+                )
+
+        if is_sel_left or is_sel_right:
+            outline = color_left if is_sel_left else color_right
+            draw.rectangle([x, y, x + tw - 1, fy + footer_h - 1], outline=outline, width=border_w)
+        elif in_excised:
+            draw.rectangle([x, y, x + tw - 1, fy + footer_h - 1], outline=(145, 56, 48), width=2)
     return sheet
+
+
+def recompose_cached_trim_filmstrip(
+    path_or_file,
+    *,
+    max_tiles: int = 12,
+    tile_width: int = 224,
+    mode: str = FILMSTRIP_MODE_FIRST,
+    selected_left: int | None = None,
+    selected_right: int | None = None,
+) -> tuple[object | None, list[int]]:
+    """Re-render a trim filmstrip sheet strictly from cached decoded tiles (no FFmpeg/TAEH3 work)."""
+    try:
+        raw = extract_file_path(path_or_file)
+        if not raw:
+            return None, []
+        ckpt = Path(raw)
+        if not ckpt.is_file():
+            return None, []
+        summary = inspect_checkpoint(ckpt)
+        norm_mode = _normalize_filmstrip_mode(mode)
+        sampled = _sample_filmstrip_frames(summary.frames, max_tiles=max_tiles, mode=norm_mode)
+        if not sampled:
+            return None, []
+        for source in ("mp4", "taeh3"):
+            cached = _get_cached_filmstrip_tiles(_filmstrip_cache_key(ckpt, source))
+            if cached and all(idx in cached for idx in sampled):
+                tiles = [cached[idx] for idx in sampled]
+                sheet = _compose_filmstrip_sheet(
+                    tiles,
+                    sampled,
+                    tile_width=tile_width,
+                    mode=norm_mode,
+                    total_frames=summary.frames,
+                    selected_left=selected_left,
+                    selected_right=selected_right,
+                )
+                if sheet is not None:
+                    return sheet, sampled
+        return None, []
+    except Exception:
+        return None, []
 
 
 def extract_trim_filmstrip(
@@ -2445,8 +2757,16 @@ def extract_trim_filmstrip(
     taesd_folder: str = "",
     max_tiles: int = 12,
     tile_width: int = 224,
+    mode: str = FILMSTRIP_MODE_FIRST,
+    selected_left: int | None = None,
+    selected_right: int | None = None,
 ) -> tuple[object | None, list[int]]:
-    """Build a labeled contact-sheet PIL image sampling `17k + 5` cut points (plus frame 0 and last frame).
+    """Build a labeled contact-sheet PIL image sampling mode-aware grid cut points (plus frame 0 and last frame).
+
+    `mode` selects which cut-point grid is sampled:
+    - `'first'` (default): `17k + 5` left-cut points
+    - `'second'`: `17·m` front-trim/right-resume points
+    - `'excise'`: both `17k + 5` and `17·m` points
 
     Prefers the companion MP4 via FFmpeg when available; falls back to single-pass token-streaming TAEH3 decode.
     Returns `(image_or_none, sampled_frame_indices)` and degrades gracefully on missing decoder/video.
@@ -2459,7 +2779,8 @@ def extract_trim_filmstrip(
         if not ckpt.is_file():
             return None, []
         summary = inspect_checkpoint(ckpt)
-        sampled = _sample_filmstrip_frames(summary.frames, max_tiles=max_tiles)
+        norm_mode = _normalize_filmstrip_mode(mode)
+        sampled = _sample_filmstrip_frames(summary.frames, max_tiles=max_tiles, mode=norm_mode)
         if not sampled:
             return None, []
 
@@ -2469,14 +2790,32 @@ def extract_trim_filmstrip(
             video_path = sibling_video_for(ckpt)
         if video_path is not None and video_path.is_file():
             prefix = _video_prefix_frames(summary)
-            tiles = _filmstrip_tiles_from_video(video_path, sampled, prefix=prefix, ffmpeg=ffmpeg)
+            mp4_key = _filmstrip_cache_key(ckpt, "mp4")
+            mp4_cache = _get_cached_filmstrip_tiles(mp4_key)
+            tiles = _filmstrip_tiles_from_video(
+                video_path, sampled, prefix=prefix, ffmpeg=ffmpeg, cached_tiles=mp4_cache
+            )
+            if tiles is not None:
+                _store_cached_filmstrip_tiles(mp4_key, dict(zip(sampled, tiles, strict=True)))
 
         if tiles is None and taesd_folder:
-            tiles = _filmstrip_tiles_from_taeh3(ckpt, sampled, taesd_folder)
+            tae_key = _filmstrip_cache_key(ckpt, "taeh3")
+            tae_cache = _get_cached_filmstrip_tiles(tae_key)
+            tiles = _filmstrip_tiles_from_taeh3(ckpt, sampled, taesd_folder, cached_tiles=tae_cache)
+            if tiles is not None:
+                _store_cached_filmstrip_tiles(tae_key, dict(zip(sampled, tiles, strict=True)))
 
         if not tiles:
             return None, []
-        sheet = _compose_filmstrip_sheet(tiles, sampled, tile_width=tile_width)
+        sheet = _compose_filmstrip_sheet(
+            tiles,
+            sampled,
+            tile_width=tile_width,
+            mode=norm_mode,
+            total_frames=summary.frames,
+            selected_left=selected_left,
+            selected_right=selected_right,
+        )
         if sheet is None:
             return None, []
         return sheet, sampled

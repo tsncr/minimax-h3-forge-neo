@@ -810,6 +810,320 @@ class TrimLatentTests(unittest.TestCase):
             else:
                 forge_h3.ui_continuation = saved_attr
 
+    def test_filmstrip_mode_aware_footer_cache_and_font_fallback(self):
+        ext = self.extend
+        from PIL import Image, ImageFont
+
+        from forge_h3 import media
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "clip73.h3full.safetensors"
+            mp4 = Path(tmp) / "clip73.mp4"
+            mp4.write_bytes(b"mp4")
+            ext.save_full_clip_checkpoint(
+                ckpt,
+                torch.randn(1, 24, 22, 4, 4),
+                None,
+                width=64,
+                height=64,
+                seed=1,
+                window_specs=[ext.window_spec_entry(0, 22, prompt="p", seed=1)],
+                previous_video=mp4.name,
+            )
+
+            seen_reads: list[int] = []
+
+            def fake_read_frame(_path, *, which="first", frame_index=None, ffmpeg=""):
+                seen_reads.append(int(frame_index))
+                return Image.new("RGB", (160, 96), (30, 120, 200))
+
+            with (
+                patch.object(media, "find_ffmpeg", return_value="ffmpeg"),
+                patch.object(media, "read_frame", side_effect=fake_read_frame),
+            ):
+                sheet_first, idx_first = ext.extract_trim_filmstrip(
+                    ckpt, allowed_roots=(tmp,), mode="first", selected_left=22, tile_width=224
+                )
+                self.assertEqual(idx_first, [0, 22, 39, 56, 72])
+                self.assertEqual(seen_reads, [0, 22, 39, 56, 72])
+                # Dedicated footer band sits strictly below thumbnail height (134px for 160x96 -> 224w).
+                thumb_h = round(224 * 96 / 160)
+                self.assertGreater(sheet_first.height, thumb_h + 40)
+                # Bottom pixel of thumbnail area inside tile 0 keeps original blue video color (zero footer overlap).
+                self.assertEqual(sheet_first.getpixel((20, 6 + thumb_h - 2)), (30, 120, 200))
+
+                # Switching to second mode samples 17·m points [0, 17, 34, 51, 72] and reuses cached 0 & 72.
+                seen_reads.clear()
+                sheet_second, idx_second = ext.extract_trim_filmstrip(
+                    ckpt, allowed_roots=(tmp,), mode="second", selected_right=34, tile_width=224
+                )
+                self.assertIsNotNone(sheet_second)
+                self.assertEqual(idx_second, [0, 17, 34, 51, 72])
+                self.assertEqual(seen_reads, [17, 34, 51])
+
+                # Switching to excise mode combines both grids with ZERO extra frame decodes!
+                seen_reads.clear()
+                sheet_excise, idx_excise = ext.extract_trim_filmstrip(
+                    ckpt, allowed_roots=(tmp,), mode="excise", selected_left=22, selected_right=51, tile_width=224
+                )
+                self.assertIsNotNone(sheet_excise)
+                self.assertEqual(idx_excise, [0, 17, 22, 34, 39, 51, 56, 72])
+                self.assertEqual(seen_reads, [])
+                # 8 tiles arranged in balanced 2x4 grid -> height strictly exceeds 2 thumbnail rows + padding.
+                self.assertGreater(sheet_excise.height, 2 * thumb_h + 3 * 6 + 60)
+
+                # Cached recomposition changes highlighted tile border without decoding any frames.
+                seen_reads.clear()
+                sheet_re1, _ = ext.recompose_cached_trim_filmstrip(
+                    ckpt, mode="excise", selected_left=22, selected_right=51, tile_width=224
+                )
+                sheet_re2, _ = ext.recompose_cached_trim_filmstrip(
+                    ckpt, mode="excise", selected_left=39, selected_right=51, tile_width=224
+                )
+                self.assertIsNotNone(sheet_re1)
+                self.assertIsNotNone(sheet_re2)
+                self.assertNotEqual(sheet_re1.tobytes(), sheet_re2.tobytes())
+                self.assertEqual(seen_reads, [])
+
+            # Legacy Pillow font fallback (no truetype, load_default rejects size kwarg).
+            sentinel_font = object()
+            with (
+                patch.object(ImageFont, "truetype", side_effect=OSError("no ttf")),
+                patch.object(ImageFont, "load_default", side_effect=[TypeError("no size"), sentinel_font]),
+            ):
+                self.assertIs(ext._load_filmstrip_font(20), sentinel_font)
+
+    def test_trim_checkpoints_record_saved_in_recent_latents(self):
+        ext = self.extend
+        from forge_h3 import recent_latents
+
+        recent_latents.clear_recent()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "outputs"
+            out_dir.mkdir()
+            src_cont = out_dir / "solo.h3cont.safetensors"
+            ext.save_single_window_checkpoint(
+                src_cont, torch.randn(1, 24, 22, 4, 4), None, width=64, height=64, prompt="p", seed=1, frames=73
+            )
+            src_full = out_dir / "full.h3full.safetensors"
+            ext.save_full_clip_checkpoint(
+                src_full,
+                torch.randn(1, 24, 22, 4, 4),
+                None,
+                width=64,
+                height=64,
+                seed=2,
+                window_specs=[ext.window_spec_entry(0, 22, prompt="p", seed=2)],
+            )
+
+            recorded: list[tuple[str, bool]] = []
+            orig_record = recent_latents.record_saved
+
+            def spy_record(path, *, is_full=False):
+                recorded.append((Path(path).name, bool(is_full)))
+                return orig_record(path, is_full=is_full)
+
+            with patch.object(recent_latents, "record_saved", side_effect=spy_record):
+                trimmed_head, _ = ext.trim_checkpoint(src_cont, 39, allowed_roots=(out_dir,))
+                trimmed_tail, _ = ext.trim_checkpoint_tail(src_cont, 17, allowed_roots=(out_dir,))
+                (left_ckpt, _), (right_ckpt, _) = ext.excise_checkpoint_middle(
+                    src_full, 22, 51, allowed_roots=(out_dir,)
+                )
+
+            self.assertEqual(
+                recorded,
+                [
+                    (Path(trimmed_head).name, False),
+                    (Path(trimmed_tail).name, False),
+                    (Path(left_ckpt).name, True),
+                    (Path(right_ckpt).name, True),
+                ],
+            )
+            self.assertEqual(recent_latents.latest_saved(prefer_full=True), str(Path(right_ckpt).resolve()))
+            recent_latents.clear_recent()
+
+    def test_ui_continuation_c1_c2_c4_labels_hints_and_disabling(self):
+        import importlib
+
+        import forge_h3
+
+        class _FakeComp:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.elem_id = kwargs.get("elem_id")
+                self.visible = kwargs.get("visible", True)
+                self.value = kwargs.get("value")
+                self.do_not_save_to_config = False
+                self.change_fns = []
+                self.click_fns = []
+
+            def change(self, fn, inputs=None, outputs=None, **_kw):
+                self.change_fns.append((fn, inputs or [], outputs or []))
+                return self
+
+            def click(self, fn, inputs=None, outputs=None, **_kw):
+                self.click_fns.append((fn, inputs or [], outputs or []))
+                return self
+
+            def then(self, fn, inputs=None, outputs=None, **_kw):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        rows: list[_FakeComp] = []
+
+        def _fake_row(*args, **kwargs):
+            comp = _FakeComp(*args, **kwargs)
+            rows.append(comp)
+            return comp
+
+        fake_gr = types.SimpleNamespace(
+            Column=_FakeComp,
+            Row=_fake_row,
+            Accordion=_FakeComp,
+            Radio=_FakeComp,
+            Checkbox=_FakeComp,
+            Image=_FakeComp,
+            Markdown=_FakeComp,
+            File=_FakeComp,
+            Slider=_FakeComp,
+            Dropdown=_FakeComp,
+            Textbox=_FakeComp,
+            Button=_FakeComp,
+            State=_FakeComp,
+            update=lambda **kw: kw,
+        )
+
+        sentinel = object()
+        saved_mod = sys.modules.get("forge_h3.ui_continuation", sentinel)
+        saved_attr = getattr(forge_h3, "ui_continuation", sentinel)
+        try:
+            with patch.dict(sys.modules, {"gradio": fake_gr}):
+                sys.modules.pop("forge_h3.ui_continuation", None)
+                ui_continuation = importlib.import_module("forge_h3.ui_continuation")
+
+            class _FakePanel(ui_continuation.ContinuationFields):
+                def __init__(self):
+                    self.tab = "txt2img"
+                    self.is_img2img = False
+                    self.saved = _FakeComp(value={})
+                    self.start_frame_meta = _FakeComp(value=False)
+                    self.end_frame_meta = _FakeComp(value=False)
+                    self.audio = _FakeComp(value=True)
+                    self.guide_video = _FakeComp(value=None)
+                    self.guide_audio = _FakeComp(value=None)
+                    self.soundtrack = _FakeComp(value="")
+                    self.cont_direction = _FakeComp(value=self.extend.DIRECTION_FORWARD)
+                    self.extend = _load_extend()
+
+                def accel_prompt_bar_row(self, _start_hidden):
+                    return None
+
+            _FakePanel.extend = self.extend
+            panel = _FakePanel()
+            hidden = []
+            panel.continuation_prompt_bar(False, hidden.append)
+            panel.continuation_accordion_fields(hidden.append)
+
+            # C4: tuning row uses equal_height=False.
+            tuning_row = next(r for r in rows if r.elem_id == "txt2img_h3_cont_tuning_row")
+            self.assertIs(tuning_row.kwargs.get("equal_height"), False)
+
+            panel.bind_continuation(_FakeComp(value=73), {}, lambda _p: True)
+            on_source = panel.trim_source.change_fns[0][0]
+            on_mode = panel.trim_mode.change_fns[0][0]
+            on_sliders = panel.trim_frames.change_fns[0][0]
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt73 = Path(tmp) / "clip73.h3full.safetensors"
+                ckpt39 = Path(tmp) / "clip39.h3cont.safetensors"
+                ckpt22 = Path(tmp) / "clip22.h3cont.safetensors"
+                self.extend.save_full_clip_checkpoint(
+                    ckpt73,
+                    torch.randn(1, 24, 22, 4, 4),
+                    None,
+                    width=64,
+                    height=64,
+                    seed=1,
+                    window_specs=[self.extend.window_spec_entry(0, 22, prompt="s", seed=1)],
+                )
+                self.extend.save_single_window_checkpoint(
+                    ckpt39, torch.randn(1, 24, 12, 4, 4), None, width=64, height=64, prompt="s", frames=39
+                )
+                self.extend.save_single_window_checkpoint(
+                    ckpt22, torch.randn(1, 24, 7, 4, 4), None, width=64, height=64, prompt="s", frames=22
+                )
+
+                with (
+                    patch.object(self.extend, "extract_trim_filmstrip", return_value=(None, [])) as mock_fs,
+                    patch.object(self.extend, "extract_latent_preview_frame", return_value=None),
+                ):
+                    # C1: unavailable filmstrip hint + dynamic headers + C2 button labels.
+                    res_first = on_source(str(ckpt73), ui_continuation.TRIM_MODE_FIRST)
+                    self.assertEqual(mock_fs.call_args.kwargs["mode"], "first")
+                    self.assertIn("17k+5 grid", res_first[2]["label"])
+                    self.assertFalse(res_first[2]["visible"])
+                    self.assertIn("Filmstrip preview unavailable", res_first[9]["value"])
+                    self.assertEqual(res_first[5]["value"], "Trim & Save")
+                    self.assertTrue(res_first[5]["interactive"])
+
+                    res_second = on_mode(str(ckpt73), ui_continuation.TRIM_MODE_SECOND, 39, 34)
+                    self.assertEqual(mock_fs.call_args.kwargs["mode"], "second")
+                    self.assertIn("17·m grid", res_second[2]["label"])
+                    self.assertEqual(res_second[5]["value"], "Trim & Save")
+                    self.assertTrue(res_second[5]["interactive"])
+
+                    res_excise = on_mode(str(ckpt73), ui_continuation.TRIM_MODE_EXCISE, 22, 51)
+                    self.assertEqual(mock_fs.call_args.kwargs["mode"], "excise")
+                    self.assertIn("17k+5 / 17·m grid", res_excise[2]["label"])
+                    self.assertEqual(res_excise[5]["value"], "Excise & Save (L+R)")
+                    self.assertTrue(res_excise[5]["interactive"])
+                    self.assertTrue(res_excise[8]["interactive"])
+
+                    # C2: overlapping slider pair (left=56, right=34) disables all action buttons.
+                    sl_bad = on_sliders(str(ckpt73), ui_continuation.TRIM_MODE_EXCISE, 56, 34)
+                    self.assertEqual(sl_bad[3]["value"], "Excise & Save (L+R)")
+                    self.assertFalse(sl_bad[3]["interactive"])  # trim_save_btn
+                    self.assertFalse(sl_bad[4]["interactive"])  # trim_load_btn
+                    self.assertFalse(sl_bad[5]["interactive"])  # trim_load_end_btn
+                    self.assertFalse(sl_bad[6]["interactive"])  # trim_bridge_btn
+                    self.assertIn("must be greater than", sl_bad[7]["value"])
+
+                    # C2: valid slider pair re-enables action buttons.
+                    sl_ok = on_sliders(str(ckpt73), ui_continuation.TRIM_MODE_EXCISE, 22, 51)
+                    self.assertTrue(sl_ok[3]["interactive"])
+                    self.assertTrue(sl_ok[6]["interactive"])
+
+                    # C2: short clips disable action buttons.
+                    res_39 = on_source(str(ckpt39), ui_continuation.TRIM_MODE_EXCISE)
+                    self.assertEqual(res_39[5]["value"], "Excise & Save (L+R)")
+                    self.assertFalse(res_39[5]["interactive"])
+                    self.assertFalse(res_39[8]["interactive"])
+                    self.assertIn("too short", res_39[9]["value"])
+
+                    res_22_first = on_source(str(ckpt22), ui_continuation.TRIM_MODE_FIRST)
+                    self.assertFalse(res_22_first[5]["interactive"])
+                    self.assertFalse(res_22_first[6]["interactive"])
+
+                    res_22_second = on_source(str(ckpt22), ui_continuation.TRIM_MODE_SECOND)
+                    self.assertFalse(res_22_second[5]["interactive"])
+                    self.assertFalse(res_22_second[7]["interactive"])
+        finally:
+            if saved_mod is sentinel:
+                sys.modules.pop("forge_h3.ui_continuation", None)
+            else:
+                sys.modules["forge_h3.ui_continuation"] = saved_mod
+            if saved_attr is sentinel:
+                if hasattr(forge_h3, "ui_continuation"):
+                    delattr(forge_h3, "ui_continuation")
+            else:
+                forge_h3.ui_continuation = saved_attr
+
 
 if __name__ == "__main__":
     unittest.main()
