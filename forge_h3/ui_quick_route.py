@@ -46,11 +46,27 @@ def allowed_video_roots() -> list[Path]:
 
 def refresh_choices(allowed_roots, current_value: str | None = None, *, limit: int = 50) -> dict:
     """Build a Gradio dropdown update for `recent_latent_picker` keeping valid selection."""
-    choices = recent_latents.list_recent_latents(allowed_roots, limit=limit)
+    cap = max(0, int(limit))
+    preferred = recent_latents.pop_select_next()
+    if preferred:
+        try:
+            preferred = recent_latents.resolve_recent_latent(preferred, allowed_roots)
+        except H3Error:
+            preferred = None
+    choices = recent_latents.list_recent_latents(allowed_roots, limit=cap)
+    if preferred and cap > 0:
+        valid_values = {value for _label, value in choices}
+        if preferred not in valid_values:
+            pref_choice = (recent_latents.format_latent_label(preferred), preferred)
+            choices = [pref_choice, *choices[: max(0, cap - 1)]]
+        else:
+            choices = sorted(choices, key=lambda item: (0 if item[1] == preferred else 1))
     if not choices:
         return gr.update(choices=[(EMPTY_PICKER_LABEL, "")], value="")
     valid_values = {value for _label, value in choices}
-    if current_value in valid_values:
+    if preferred and preferred in valid_values:
+        next_value = preferred
+    elif current_value in valid_values:
         next_value = current_value
     else:
         next_value = choices[0][1]

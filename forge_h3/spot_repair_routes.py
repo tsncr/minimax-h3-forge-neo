@@ -1,6 +1,7 @@
 """FastAPI routes for H3 Spot-Repair & Stretch Studio (opaque tokens, privacy-safe errors, idempotent setup)."""
 
 import getpass
+import hashlib
 import io
 import json
 import math
@@ -293,6 +294,45 @@ def _cleanup_file(path: Path | None) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+_HEADER_HASH_BYTES = 65536
+
+
+def _file_header_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        hasher.update(handle.read(_HEADER_HASH_BYTES))
+    return hasher.hexdigest()
+
+
+def _find_matching_existing_latent(
+    roots: list[Path],
+    display_name: str,
+    file_size: int,
+    header_sha256: str,
+) -> str | None:
+    """Return newest existing non-staged latent in `roots` matching basename, size, and first-64KiB SHA-256."""
+    if not roots or not display_name or file_size <= 0 or not header_sha256:
+        return None
+    norm_roots = recent_latents._normalize_roots(roots)
+    if not norm_roots:
+        return None
+    candidates = sorted(recent_latents._scan_root_latents(norm_roots), key=lambda item: -item[0])
+    for _mtime, path_str in candidates:
+        p = Path(path_str)
+        if p.name != display_name:
+            continue
+        try:
+            st = p.stat()
+            if st.st_size != file_size:
+                continue
+            if _file_header_sha256(p) != header_sha256:
+                continue
+            return recent_latents.resolve_recent_latent(str(p), norm_roots)
+        except (OSError, H3Error):
+            continue
+    return None
 
 
 def _resolve_path_or_token(raw_path: Any, roots: list[Path], *, allow_empty_latest: bool = False) -> str:
@@ -603,6 +643,8 @@ def build_router():
             staging_dir = _ensure_upload_staging_dir(roots)
 
             total_bytes = 0
+            header_hashed = 0
+            header_hasher = hashlib.sha256()
             fd, raw_tmp = tempfile.mkstemp(dir=staging_dir, prefix=".tmp_", suffix=".part")
             tmp_path = Path(raw_tmp)
             try:
@@ -616,6 +658,11 @@ def build_router():
                             _cleanup_file(tmp_path)
                             tmp_path = None
                             return _error_json(413, f"Upload exceeds maximum size (1 GiB): {display_name}.", roots)
+                        if header_hashed < _HEADER_HASH_BYTES:
+                            need = _HEADER_HASH_BYTES - header_hashed
+                            piece = chunk[:need]
+                            header_hasher.update(piece)
+                            header_hashed += len(piece)
                         handle.write(chunk)
             except Exception:
                 _cleanup_file(tmp_path)
@@ -639,7 +686,28 @@ def build_router():
                 staged_path = None
                 return _error_json(400, f"Invalid or corrupt H3 latent checkpoint: {display_name}.", roots)
 
-            resolved = recent_latents.resolve_recent_latent(str(staged_path), roots)
+            # Reuse matching original file inside allowed roots so companion MP4 stays attached
+            # with zero duplicate file left in .h3_spot_repair_uploads.
+            matched_existing = _find_matching_existing_latent(
+                roots,
+                display_name,
+                total_bytes,
+                header_hasher.hexdigest(),
+            )
+            if matched_existing is not None:
+                _cleanup_file(staged_path)
+                staged_path = None
+                resolved = matched_existing
+            else:
+                resolved = recent_latents.resolve_recent_latent(str(staged_path), roots)
+
+            add_recent = str(request.headers.get("x-h3-add-recent", "")).strip().lower() in ("1", "true", "yes")
+            if add_recent:
+                recent_latents.record_saved(
+                    resolved,
+                    is_full=resolved.lower().endswith(extend.FULL_SUFFIX.lower()),
+                )
+                recent_latents.request_select_next(resolved)
 
             from . import spot_repair
 

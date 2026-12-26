@@ -499,9 +499,8 @@ class RecentLatentsTests(unittest.TestCase):
             staged = staging / "deadbeef_uploaded.h3full.safetensors"
             staged.write_bytes(b"placeholder")
             os.utime(staged, (99999, 99999))
-            recent_latents.record_saved(staged, is_full=True)
 
-            # Default limit is 50 and staging directory files are excluded from scan AND tracked ring
+            # Default limit is 50 and unrecorded staging directory files are excluded from disk scan
             choices = recent_latents.list_recent_latents([root])
             self.assertEqual(len(choices), 50)
             self.assertFalse(any(recent_latents.UPLOAD_STAGING_DIRNAME in val for _lbl, val in choices))
@@ -511,6 +510,15 @@ class RecentLatentsTests(unittest.TestCase):
             with _isolated_fake_gradio(fake_gr, ("ui_quick_route",)) as (ui_quick_route,):
                 ref = ui_quick_route.refresh_choices([root])
                 self.assertEqual(len(ref["choices"]), 50)
+
+                # Once explicitly recorded (X-H3-Add-Recent: 1), it appears #1 and auto-selects on refresh
+                recent_latents.record_saved(staged, is_full=True)
+                recent_latents.request_select_next(staged)
+                choices_with_added = recent_latents.list_recent_latents([root])
+                self.assertEqual(choices_with_added[0][1], str(staged))
+                ref2 = ui_quick_route.refresh_choices([root], current_value=ref["value"])
+                self.assertEqual(ref2["value"], str(staged))
+                self.assertIsNone(recent_latents.pop_select_next())
 
             # resolve_recent_latent() MUST still accept staged upload files strictly inside allowed_roots
             self.assertEqual(recent_latents.resolve_recent_latent(str(staged), [root]), str(staged))

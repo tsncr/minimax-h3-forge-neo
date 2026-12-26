@@ -519,6 +519,14 @@
     transition: background-color 100ms ease, outline-color 100ms ease;
 }
 
+.h3-qr-drop-active {
+    outline: 2px dashed rgba(56, 189, 248, 0.9) !important;
+    outline-offset: 2px;
+    border-radius: 7px;
+    background-color: rgba(56, 189, 248, 0.12) !important;
+    transition: background-color 100ms ease, outline-color 100ms ease;
+}
+
 .h3-drop-toast {
     position: fixed;
     right: 18px;

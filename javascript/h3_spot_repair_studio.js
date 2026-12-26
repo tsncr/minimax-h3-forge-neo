@@ -2740,8 +2740,155 @@
         });
     }
 
+    let qrToastTimer = null;
+    const qrBoundTargets = new WeakSet();
+    const qrDepthByEl = new Map();
+
+    function showQrToast(kind, message) {
+        let toast = document.getElementById("h3-sr-qr-toast");
+        if (!toast) {
+            toast = el("div", "h3-drop-toast");
+            toast.id = "h3-sr-qr-toast";
+            toast.setAttribute("role", "status");
+            toast.setAttribute("aria-live", "polite");
+            document.body.appendChild(toast);
+        }
+        toast.dataset.kind = kind || "info";
+        toast.textContent = String(message || "");
+        toast.classList.add("is-visible");
+        if (qrToastTimer !== null) {
+            window.clearTimeout(qrToastTimer);
+        }
+        qrToastTimer = window.setTimeout(() => {
+            toast.classList.remove("is-visible");
+            qrToastTimer = null;
+        }, 3400);
+    }
+
+    function clearQrDropHighlights() {
+        for (const node of qrDepthByEl.keys()) {
+            qrDepthByEl.set(node, 0);
+            node.classList.remove("h3-qr-drop-active");
+        }
+    }
+
+    function isFileDrag(e) {
+        if (!e || !e.dataTransfer || !e.dataTransfer.types) return false;
+        return Array.from(e.dataTransfer.types).includes("Files");
+    }
+
+    async function handleQuickRouteDrop(tab, file) {
+        if (!file) return;
+        const displayName = safeBasename(file.name);
+        if (!isValidLatentFilename(displayName)) {
+            showQrToast(
+                "warn",
+                `Drop a .h3full.safetensors or .h3cont.safetensors file here (ignored "${displayName}").`
+            );
+            return;
+        }
+        if (Number(file.size) <= 0) {
+            showQrToast("warn", `File "${displayName}" is empty.`);
+            return;
+        }
+        if (Number(file.size) > MAX_UPLOAD_BYTES) {
+            showQrToast("warn", `File "${displayName}" exceeds the 1 GiB upload limit.`);
+            return;
+        }
+
+        showQrToast("info", `Adding ${displayName} to Recent latents\u2026`);
+        try {
+            const resp = await fetchJson(`${API_BASE}/upload`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/octet-stream",
+                    "X-H3-Filename": encodeURIComponent(displayName),
+                    "X-H3-Tab": tab,
+                    "X-H3-Add-Recent": "1",
+                },
+                body: file,
+            });
+            const refreshBtn = document.getElementById(`${tab}_h3_recent_refresh`);
+            if (refreshBtn && !refreshBtn.disabled) {
+                refreshBtn.click();
+            }
+            showQrToast("ok", `Added ${safeBasename(resp.basename || displayName)} to Recent latents.`);
+        } catch (err) {
+            showQrToast("warn", err.message || `Could not add ${displayName}.`);
+        }
+    }
+
+    function attachQrDropListeners(node, tab) {
+        if (!node || qrBoundTargets.has(node) || node.dataset.h3QrDropBound === "1") return;
+        qrBoundTargets.add(node);
+        node.dataset.h3QrDropBound = "1";
+        qrDepthByEl.set(node, 0);
+
+        node.addEventListener("dragenter", (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const next = (qrDepthByEl.get(node) || 0) + 1;
+            qrDepthByEl.set(node, next);
+            node.classList.add("h3-qr-drop-active");
+        });
+        node.addEventListener("dragover", (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "copy";
+            node.classList.add("h3-qr-drop-active");
+        });
+        node.addEventListener("dragleave", (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const next = Math.max(0, (qrDepthByEl.get(node) || 0) - 1);
+            qrDepthByEl.set(node, next);
+            if (next === 0) {
+                node.classList.remove("h3-qr-drop-active");
+            }
+        });
+        node.addEventListener("drop", (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            qrDepthByEl.set(node, 0);
+            node.classList.remove("h3-qr-drop-active");
+            const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+            if (file) {
+                handleQuickRouteDrop(tab, file);
+            }
+        });
+    }
+
+    function bindQuickRouteDropTargets() {
+        for (const tab of TABS) {
+            const row = document.getElementById(`${tab}_h3_quick_route_row`);
+            if (row) {
+                attachQrDropListeners(row, tab);
+            }
+            const picker = document.getElementById(`${tab}_h3_recent_latent`);
+            if (picker && !(row && row.contains(picker))) {
+                attachQrDropListeners(picker, tab);
+            }
+            const tabRoot = document.getElementById(`tab_${tab}`);
+            if (tabRoot) {
+                for (const extraRow of tabRoot.querySelectorAll(".h3-quick-route")) {
+                    attachQrDropListeners(extraRow, tab);
+                }
+            }
+        }
+    }
+
+    if (!window.__h3QrDropBlurBound) {
+        window.__h3QrDropBlurBound = true;
+        window.addEventListener("blur", clearQrDropHighlights);
+    }
+
     function syncBadges() {
         syncQueued = false;
+        bindQuickRouteDropTargets();
         for (const tab of TABS) {
             hydrateStatus(tab);
             const container = document.getElementById(`${tab}_h3_spot_repair_badge`);

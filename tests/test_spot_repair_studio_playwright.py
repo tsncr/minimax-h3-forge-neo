@@ -92,6 +92,7 @@ def _build_mock_html() -> str:
   window.__uiUpdateCbs = [];
   window.__forgeKeyLeaks = [];
   window.__bridgeSyncClicks = 0;
+  window.__recentRefreshClicks = 0;
   window.onUiLoaded = function (cb) {{ window.__uiLoadedCbs.push(cb); }};
   window.onUiUpdate = function (cb) {{ window.__uiUpdateCbs.push(cb); }};
   window.__fireUiLoaded = function () {{ window.__uiLoadedCbs.forEach((cb) => cb()); }};
@@ -108,6 +109,7 @@ def _build_mock_html() -> str:
 <body>
   <div id="forge-host">
     <section id="tab_txt2img">
+      <textarea id="txt2img_prompt">original prompt</textarea>
       <div id="txt2img_h3_prompt_bar" class="h3-prompt-bar">
         <div id="txt2img_h3_quick_route_row" class="h3-bar-row h3-quick-route">
           <div id="txt2img_h3_recent_latent" class="h3-quick-route-picker">
@@ -117,6 +119,7 @@ def _build_mock_html() -> str:
               </select>
             </div>
           </div>
+          <button type="button" id="txt2img_h3_recent_refresh" class="h3-quick-route-btn" onclick="window.__recentRefreshClicks += 1">↻</button>
           <button type="button" id="txt2img_h3_route_spot_repair" class="h3-quick-route-btn">→ Spot-Repair</button>
           <button type="button" id="txt2img_h3_sr_sync_bridge" hidden onclick="window.__bridgeSyncClicks += 1">sync</button>
         </div>
@@ -129,6 +132,7 @@ def _build_mock_html() -> str:
           <div id="img2img_h3_recent_latent" class="h3-quick-route-picker">
             <div class="wrap"><select></select></div>
           </div>
+          <button type="button" id="img2img_h3_recent_refresh" class="h3-quick-route-btn">↻</button>
           <button type="button" id="img2img_h3_route_spot_repair" class="h3-quick-route-btn">→ Spot-Repair</button>
           <button type="button" id="img2img_h3_sr_sync_bridge" hidden>sync</button>
         </div>
@@ -882,6 +886,78 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
         self.assertEqual(ins_fb["body"]["path"], "from_trim.h3full.safetensors")
         self.assertEqual(ce2, [])
         self.assertEqual(pe2, [])
+
+    def test_quick_route_drag_drop_highlight_add_recent_refresh_and_invalid_reject(self):
+        page, ce, pe, reqs = self._open_mock_studio(inspect_status=200)
+
+        # 1) Nested dragenter/dragleave keeps .h3-qr-drop-active until outer dragleave
+        states = page.evaluate("""() => {
+            const row = document.getElementById('txt2img_h3_quick_route_row');
+            const picker = document.getElementById('txt2img_h3_recent_latent');
+            const dt = new DataTransfer();
+            dt.items.add(new File(['ok'], 'clip.h3full.safetensors', { type: 'application/octet-stream' }));
+            row.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            const afterOuterEnter = row.classList.contains('h3-qr-drop-active');
+            picker.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            const afterInnerEnter = row.classList.contains('h3-qr-drop-active');
+            picker.dispatchEvent(new DragEvent('dragleave', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            const afterInnerLeave = row.classList.contains('h3-qr-drop-active');
+            row.dispatchEvent(new DragEvent('dragleave', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            const afterOuterLeave = row.classList.contains('h3-qr-drop-active');
+            return { afterOuterEnter, afterInnerEnter, afterInnerLeave, afterOuterLeave };
+        }""")
+        self.assertEqual(
+            states,
+            {
+                "afterOuterEnter": True,
+                "afterInnerEnter": True,
+                "afterInnerLeave": True,
+                "afterOuterLeave": False,
+            },
+        )
+
+        # 2) Invalid .txt and .mp4 drops rejected cleanly without uploading, refreshing, or touching prompt
+        for bad_name, mime in (("notes.txt", "text/plain"), ("video.mp4", "video/mp4")):
+            page.evaluate(
+                """([name, type]) => {
+                    const picker = document.getElementById('txt2img_h3_recent_latent');
+                    const dt = new DataTransfer();
+                    dt.items.add(new File(['bad'], name, { type }));
+                    picker.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                }""",
+                [bad_name, mime],
+            )
+            page.wait_for_function(
+                """(name) => (document.getElementById('h3-sr-qr-toast')?.textContent || '').includes(name)""",
+                arg=bad_name,
+            )
+            self.assertEqual(page.evaluate("() => document.getElementById('h3-sr-qr-toast').dataset.kind"), "warn")
+            self.assertEqual(page.input_value("#txt2img_prompt"), "original prompt")
+            self.assertEqual(page.evaluate("() => window.__recentRefreshClicks"), 0)
+            self.assertFalse(any(r["endpoint"] == "upload" for r in reqs))
+
+        # 3) Valid .h3full.safetensors drop sends X-H3-Add-Recent: 1 and clicks refresh button once
+        page.evaluate("""() => {
+            const picker = document.getElementById('txt2img_h3_recent_latent');
+            const dt = new DataTransfer();
+            dt.items.add(new File(['latent-bytes'], 'dropped recent.h3full.safetensors', { type: 'application/octet-stream' }));
+            picker.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            picker.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""")
+        page.wait_for_function("() => window.__recentRefreshClicks === 1")
+        upload_req = next(r for r in reqs if r["endpoint"] == "upload")
+        self.assertEqual(upload_req["headers"].get("content-type"), "application/octet-stream")
+        self.assertEqual(upload_req["headers"].get("x-h3-filename"), "dropped%20recent.h3full.safetensors")
+        self.assertEqual(upload_req["headers"].get("x-h3-tab"), "txt2img")
+        self.assertEqual(upload_req["headers"].get("x-h3-add-recent"), "1")
+        self.assertEqual(upload_req["size"], len(b"latent-bytes"))
+        self.assertFalse(
+            page.evaluate("() => document.getElementById('txt2img_h3_quick_route_row').classList.contains('h3-qr-drop-active')")
+        )
+        self.assertEqual(page.evaluate("() => document.getElementById('h3-sr-qr-toast').dataset.kind"), "ok")
+        self.assertEqual(page.input_value("#txt2img_prompt"), "original prompt")
+        self.assertEqual(ce, [])
+        self.assertEqual(pe, [])
 
 
 if __name__ == "__main__":

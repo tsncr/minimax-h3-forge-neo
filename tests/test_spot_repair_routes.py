@@ -860,6 +860,63 @@ class SpotRepairRoutesTests(unittest.TestCase):
                 self.assertEqual(r_bad.status_code, 400)
                 _assert_no_host_leak(self, r_bad.text, *self._forbidden_strings())
 
+    def test_upload_inplace_match_preserves_mp4_and_add_recent_auto_selects(self):
+        fake_gr = _fake_gradio_module()
+        companion_mp4 = self.root / "hero_scene.mp4"
+        companion_mp4.write_bytes(b"fake-mp4")
+        newer = self.root / "newer_clip.h3full.safetensors"
+        _write_full_ckpt(newer, frames=39, width=64, height=64, with_audio=False)
+        os.utime(self.ckpt, (1000, 1000))
+        os.utime(newer, (9000, 9000))
+
+        staging = self.root / recent_latents.UPLOAD_STAGING_DIRNAME
+        # 1) Exact match (basename + size + first-64KiB SHA-256) resolves in place with zero staged duplicate
+        res_match = self.client.post(
+            "/h3/spot_repair/upload",
+            content=self.ckpt.read_bytes(),
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-H3-Filename": self.ckpt.name,
+                "X-H3-Tab": "txt2img",
+                "X-H3-Add-Recent": "1",
+            },
+        )
+        self.assertEqual(res_match.status_code, 200, res_match.text)
+        mdata = res_match.json()
+        self.assertTrue(mdata["ok"])
+        self.assertTrue(mdata["has_mp4"])
+        self.assertEqual(mdata["basename"], self.ckpt.name)
+        self.assertEqual(list(staging.iterdir()), [])
+        _assert_no_host_leak(self, res_match.text, *self._forbidden_strings())
+
+        with _isolated_fake_gradio(fake_gr, ("ui_quick_route",)) as (ui_quick_route,):
+            ref = ui_quick_route.refresh_choices([self.root], current_value=str(newer))
+            self.assertEqual(ref["value"], str(self.ckpt))
+            self.assertEqual(ref["choices"][0][1], str(self.ckpt))
+
+            # 2) Outside-root upload (unique file) with X-H3-Add-Recent: 1 stages, appears #1, and auto-selects
+            res_ext = self.client.post(
+                "/h3/spot_repair/upload",
+                content=self.outside_ckpt.read_bytes(),
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-H3-Filename": "brand_new_drop.h3full.safetensors",
+                    "X-H3-Tab": "img2img",
+                    "X-H3-Add-Recent": "1",
+                },
+            )
+            self.assertEqual(res_ext.status_code, 200, res_ext.text)
+            _assert_no_host_leak(self, res_ext.text, *self._forbidden_strings())
+            staged_files = list(staging.iterdir())
+            self.assertEqual(len(staged_files), 1)
+            staged_path = str(staged_files[0].resolve())
+
+            listed = recent_latents.list_recent_latents([self.root])
+            self.assertEqual(listed[0][1], staged_path)
+            ref2 = ui_quick_route.refresh_choices([self.root], current_value=str(newer))
+            self.assertEqual(ref2["value"], staged_path)
+            self.assertEqual(ref2["choices"][0][1], staged_path)
+
 
 if __name__ == "__main__":
     unittest.main()

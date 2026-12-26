@@ -20,6 +20,7 @@ UPLOAD_STAGING_DIRNAME = ".h3_spot_repair_uploads"
 _LOCK = threading.Lock()
 # Ordered newest-first: list of (resolved_path_str, is_full)
 _RECENT: list[tuple[str, bool]] = []
+_SELECT_NEXT: str | None = None
 
 
 def _has_latent_suffix(name: str) -> bool:
@@ -104,10 +105,37 @@ def latest_saved(prefer_full: bool = True) -> str | None:
         return _RECENT[0][0]
 
 
+def request_select_next(path: str | Path | None) -> None:
+    """Request that the next `ui_quick_route.refresh_choices()` auto-select `path`."""
+    global _SELECT_NEXT
+    if path in (None, ""):
+        return
+    text = str(path).strip()
+    if not text or "\x00" in text:
+        return
+    try:
+        resolved = str(Path(text).resolve(strict=False))
+    except (OSError, ValueError, RuntimeError):
+        return
+    with _LOCK:
+        _SELECT_NEXT = resolved
+
+
+def pop_select_next() -> str | None:
+    """Return and clear any pending auto-select path requested via `request_select_next()`."""
+    global _SELECT_NEXT
+    with _LOCK:
+        val = _SELECT_NEXT
+        _SELECT_NEXT = None
+        return val
+
+
 def clear_recent() -> None:
     """Clear the in-memory recent latent tracker (intended for tests)."""
+    global _SELECT_NEXT
     with _LOCK:
         _RECENT.clear()
+        _SELECT_NEXT = None
 
 
 def resolve_recent_latent(path_str: str | Path | None, allowed_roots) -> str:
@@ -223,18 +251,6 @@ def _scan_root_latents(roots: list[Path]) -> list[tuple[float, str]]:
     return [(mtime, path_str) for path_str, mtime in found.items()]
 
 
-def _is_in_staging_dir(resolved_path: Path, roots: list[Path]) -> bool:
-    for root in roots:
-        if resolved_path.is_relative_to(root):
-            try:
-                rel_parts = resolved_path.relative_to(root).parts
-            except ValueError:
-                continue
-            if UPLOAD_STAGING_DIRNAME in rel_parts:
-                return True
-    return False
-
-
 def list_recent_latents(allowed_roots, *, limit: int = 50) -> list[tuple[str, str]]:
     """Return newest-first `(privacy_safe_label, resolved_path)` choices for recent H3 latents."""
     cap = max(0, int(limit))
@@ -253,10 +269,7 @@ def list_recent_latents(allowed_roots, *, limit: int = 50) -> list[tuple[str, st
     for path_str, _is_full in tracked:
         try:
             resolved = resolve_recent_latent(path_str, roots)
-            resolved_path = Path(resolved)
-            if _is_in_staging_dir(resolved_path, roots):
-                continue
-            mtime = resolved_path.stat().st_mtime
+            mtime = Path(resolved).stat().st_mtime
         except (OSError, H3Error):
             continue
         prev = by_path.get(resolved)
