@@ -228,12 +228,13 @@ class Panel(MediaFields, ContinuationFields, AccelFields):
         # the order integration.panel_media unpacks, then the Blank reference (integration.PANEL_BLANK), the last
         # frame (integration.PANEL_FRAMES), Better sound (integration.PANEL_BETTER_SOUND), Continuation
         # (integration.PANEL_CONTINUATION), Start/End anchor selectors (integration.PANEL_ANCHORS), Speed/2-Stage
-        # (integration.PANEL_ACCEL), Save full stitched latent (integration.PANEL_CONT_SAVE_FULL), and
-        # Ignore latent LoRAs (integration.PANEL_HIRES_OVERRIDE_LORAS)
+        # (integration.PANEL_ACCEL), Save full stitched latent (integration.PANEL_CONT_SAVE_FULL),
+        # Ignore latent LoRAs (integration.PANEL_HIRES_OVERRIDE_LORAS), and Temporal De-Smear (integration.PANEL_DESMEAR)
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
-                *self.continuation_inputs, *self.accel_inputs, self.cont_save_full, self.hires_override_loras]
+                *self.continuation_inputs, *self.accel_inputs, self.cont_save_full, self.hires_override_loras,
+                *self.desmear_inputs]
 
     @property
     def frame_infotext_fields(self):

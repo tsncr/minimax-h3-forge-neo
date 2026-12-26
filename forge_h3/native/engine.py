@@ -658,8 +658,15 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             pinned = getattr(generation, "pinned_audio", None)
             audio = pinned.to(device=audio.device, dtype=torch.float32) if pinned is not None else audio / generation.audio_scale
             capture = bool(getattr(self, "capture_latents", False))
+            skip_capture = bool(getattr(generation, "skip_latent_capture", False))
             if capture:
-                generation.video_latent = video.detach().cpu().float()
+                override_video = getattr(generation, "captured_video_latent", None)
+                if skip_capture:
+                    generation.video_latent = None
+                elif override_video is not None:
+                    generation.video_latent = override_video.detach().cpu().float()
+                else:
+                    generation.video_latent = video.detach().cpu().float()
                 generation.audio_latent = None
 
             video_vae = self.forge_objects.vae
@@ -682,6 +689,17 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
                 frames = pixels[0].float()
+            hold_map = getattr(generation, "hold_map", None)
+            if hold_map and generation.shapes.video[2] > 1:
+                from ..temporal_desmear import hold_map_frame_indices
+
+                starts = hold_map_frame_indices(hold_map)
+                if not starts or starts[-1] >= frames.shape[1]:
+                    raise H3Error(
+                        f"Temporal De-Smear hold map expects {starts[-1] + 1 if starts else 0} frames, "
+                        f"but VAE decoded {frames.shape[1]}."
+                    )
+                frames = frames[:, starts].contiguous()
             if generation.shapes.video[2] == 1:
                 # on the VAE's device: a 16 MP still is two small matrix products there
                 frames = self.still_frames(frames)
@@ -691,7 +709,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             if generation.shapes.video[2] > 1 and self.audio_vae is not None:
                 if getattr(self, "better_sound", False):
                     audio = self._redo_sound(frames, audio)
-                if capture:
+                if capture and not skip_capture:
                     generation.audio_latent = audio.detach().cpu().float()
                 memory_management.load_model_gpu(self.audio_vae.patcher)
                 waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))

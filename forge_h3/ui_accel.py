@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gradio as gr
 
-from . import detail, extend, video_hires
+from . import detail, extend, temporal_desmear, video_hires
 from .native.veda import bridge as veda_bridge
 
 
@@ -50,6 +50,14 @@ class AccelFields:
                 label="Attention",
                 elem_id=f"{self.tab}_h3_attention_mode",
                 elem_classes=["h3-seg"],
+            )
+            self.desmear_mode = gr.Dropdown(
+                choices=list(temporal_desmear.MODE_CHOICES),
+                value=temporal_desmear.MODE_OFF,
+                label="De-Smear",
+                elem_id=f"{self.tab}_h3_desmear_mode",
+                scale=1,
+                min_width=140,
             )
         with gr.Row(
             visible=False,
@@ -147,6 +155,28 @@ class AccelFields:
                 elem_id=f"{self.tab}_h3_hires_lora_note",
             )
             gr.Markdown(
+                "**Temporal De-Smear (4×)** detects fast-motion 17-frame blocks directly in latent space, "
+                "expands only the active bursts (`1x`–`4x`), runs a short masked Pass-2 repair with static "
+                "blocks and audio pinned, then collapses back to exact 24 fps. Combines with `2-Stage` "
+                "(runs before spatial upscale) and `From latent`. Place "
+                "`minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors` in "
+                "`models/latent_upscale_models` or `models/h3_temporal_models`."
+            )
+            self.desmear_steps = gr.Slider(
+                minimum=temporal_desmear.MIN_STEPS,
+                maximum=temporal_desmear.MAX_STEPS,
+                step=1,
+                value=temporal_desmear.DEFAULT_STEPS,
+                label="De-Smear repair steps",
+                elem_id=f"{self.tab}_h3_desmear_steps",
+            )
+            _, initial_desmear_note = temporal_desmear.model_status()
+            self.desmear_model_note = gr.Markdown(
+                initial_desmear_note,
+                visible=bool(initial_desmear_note),
+                elem_id=f"{self.tab}_h3_desmear_model_note",
+            )
+            gr.Markdown(
                 "**Veda Sparse Attention** skips ~90% of video attention tiles using a tiny 275 MB "
                 "distilled predictor (auto-downloaded into `models/veda` on first run) with text, "
                 "keyframes, and audio kept dense. Requires `triton-windows` on Windows / `triton` on Linux. "
@@ -190,8 +220,8 @@ class AccelFields:
     def accel_inputs(self):
         """Exact PANEL_ACCEL slice order (12 inputs, appended after PANEL_ANCHORS).
 
-        `self.hires_override_loras` is intentionally appended separately at the end of `ui.Panel.inputs`
-        (index 58) to keep `PANEL_ACCEL = slice(45, 57)` and `PANEL_CONT_SAVE_FULL = 57` backward-compatible.
+        `self.hires_override_loras` (index 58) and `self.desmear_inputs` (indices 59..60) are appended
+        separately at the end of `ui.Panel.inputs` to keep `PANEL_ACCEL = slice(45, 57)` backward-compatible.
         """
         return [
             self.hires_scale,
@@ -208,6 +238,11 @@ class AccelFields:
             self.hires_source_latent,
         ]
 
+    @property
+    def desmear_inputs(self):
+        """Exact PANEL_DESMEAR slice order (indices 59..60, appended at the end of ui.Panel.inputs)."""
+        return [self.desmear_mode, self.desmear_steps]
+
     def bind_accel(self, native_frames, components):
         """Wire live status updates and refiner strength defaults for 2-Stage & Attention."""
         width_comp = components.get(f"{self.tab}_width")
@@ -222,6 +257,8 @@ class AccelFields:
             hires_strength,
             hires_source_latent,
             hires_override_loras,
+            desmear_mode,
+            desmear_steps,
             frames,
             width,
             height,
@@ -249,7 +286,9 @@ class AccelFields:
                     hires_override_loras,
                 )
             )
+            desmear = temporal_desmear.parse_settings((desmear_mode, desmear_steps))
             lora_found, lora_note = regen_lora_status()
+            desmear_found, desmear_note = temporal_desmear.model_status()
             has_start_latent = str(start_mode or "") == extend.ANCHOR_LATENT
             has_end_latent = str(end_mode or "") == extend.ANCHOR_LATENT
             try:
@@ -270,6 +309,18 @@ class AccelFields:
                 end_latent_path=extend.extract_file_path(cont_to) if has_end_latent else "",
                 overlap_frames=ov_frames,
             )
+            if desmear.active:
+                if desmear_found:
+                    summary = f"{summary} · De-Smear: {desmear.label()}" if summary else f"De-Smear: {desmear.label()}"
+                else:
+                    warnings.append(
+                        f"Missing `{temporal_desmear.PRIMARY_NAME}` in `models/latent_upscale_models` or "
+                        f"`models/{temporal_desmear.EXTRA_FOLDER}`"
+                    )
+                if control_model or control_video or control_mask:
+                    warnings.append("Temporal De-Smear is not compatible with Fun ControlNet")
+                if guide_video or guide_audio:
+                    warnings.append("Temporal De-Smear is not compatible with Guide video/audio")
             attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
             if attn == veda_bridge.ATTN_VEDA:
                 ok, veda_msg = veda_bridge.probe_veda_status(mode)
@@ -288,6 +339,7 @@ class AccelFields:
             return (
                 gr.update(value=text, visible=bool(text)),
                 gr.update(value=lora_note, visible=bool(lora_note)),
+                gr.update(value=desmear_note, visible=bool(desmear_note)),
                 gr.update(visible=settings.is_from_latent),
                 gr.update(visible=settings.is_from_latent),
                 gr.update(visible=settings.active),
@@ -305,6 +357,8 @@ class AccelFields:
             self.hires_strength,
             self.hires_source_latent,
             self.hires_override_loras,
+            self.desmear_mode,
+            self.desmear_steps,
             native_frames,
             width_comp if width_comp is not None else gr.State(0),
             height_comp if height_comp is not None else gr.State(0),
@@ -322,6 +376,7 @@ class AccelFields:
         accel_outputs = [
             self.accel_status,
             self.hires_lora_note,
+            self.desmear_model_note,
             self.hires_source_latent,
             self.hires_override_loras,
             self.hires_opts_row,
@@ -347,6 +402,8 @@ class AccelFields:
             self.hires_strength,
             self.hires_source_latent,
             self.hires_override_loras,
+            self.desmear_mode,
+            self.desmear_steps,
             native_frames,
             self.control_model,
             self.control_video,

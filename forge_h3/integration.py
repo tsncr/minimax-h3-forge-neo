@@ -18,6 +18,7 @@ from . import (
     infotext,
     keyframes,
     references,
+    temporal_desmear,
     video_hires,
     video_save,
 )
@@ -67,9 +68,10 @@ _encode_window_conditioning = continuation_runner.encode_window_conditioning
 
 # StableDiffusionProcessing.distilled_cfg_scale when a request does not set it
 API_DEFAULT_DISTILLED_CFG = 3.5
-# Append-only positional ABI for `ui.Panel.inputs` (indices 0..58).
+# Append-only positional ABI for `ui.Panel.inputs` (indices 0..60).
 # Never reorder or insert into earlier slices — older API callers and scripts may pass shorter lists.
-# New controls are appended at the end (e.g. `PANEL_CONT_SAVE_FULL = 57`, `PANEL_HIRES_OVERRIDE_LORAS = 58`).
+# New controls are appended at the end (e.g. `PANEL_CONT_SAVE_FULL = 57`, `PANEL_HIRES_OVERRIDE_LORAS = 58`,
+# `PANEL_DESMEAR = slice(59, 61)`).
 # After Output, audio, Audio shift and the 22 media inputs `panel_media` takes:
 PANEL_BLANK = slice(25, 28)
 # then its Last frame and the frame instruction box
@@ -87,6 +89,8 @@ PANEL_ACCEL = slice(45, 57)
 PANEL_CONT_SAVE_FULL = 57
 # then Ignore latent LoRAs checkbox (ui_accel.py), default False
 PANEL_HIRES_OVERRIDE_LORAS = 58
+# then Temporal De-Smear mode and repair steps (ui_accel.py), default ("Off", 2)
+PANEL_DESMEAR = slice(59, 61)
 
 
 def _pad_slice(values, sl: slice) -> list:
@@ -314,7 +318,8 @@ def panel_accel(values) -> dict:
         full_layers=str(veda_full_layers or ""),
         verbose=bool(veda_verbose),
     )
-    return {"video_hires": vh, "attention_mode": attn, "veda_options": veda_opts}
+    desmear = temporal_desmear.parse_settings(_pad_slice(values, PANEL_DESMEAR))
+    return {"video_hires": vh, "attention_mode": attn, "veda_options": veda_opts, "desmear": desmear}
 
 
 def control_model_path(value):
@@ -434,7 +439,7 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                    guide=None, ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                    last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None,
                    first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
-                   attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None):
+                   attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
     p.h3_request = None
     p.h3_better_sound = bool(better_sound)
@@ -445,7 +450,7 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                         continuation=continuation, first_frame=first_frame,
                         first_frame_scale=first_frame_scale, last_frame_scale=last_frame_scale,
                         video_hires_settings=video_hires_settings,
-                        attention_mode=attention_mode, veda_options=veda_options)
+                        attention_mode=attention_mode, veda_options=veda_options, desmear=desmear)
     except H3Error as error:
         set_pending_error(error)
         raise
@@ -460,7 +465,7 @@ def script_before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, *me
         before_process(p, output, include_audio, audio_shift, **panel_media(media), **panel_frames(values),
                        better_sound=panel_better_sound(values), continuation=panel_continuation(values),
                        video_hires_settings=accel["video_hires"], attention_mode=accel["attention_mode"],
-                       veda_options=accel["veda_options"])
+                       veda_options=accel["veda_options"], desmear=accel["desmear"])
     except H3Error as error:
         print(f"[MiniMax H3] {error}")
 
@@ -509,6 +514,8 @@ def _reset_h3_processing_state(p, attention_mode, veda_options) -> None:
     p.h3_video_hires_source = None
     p.h3_video_hires_windows = None
     p.h3_video_hires_prompts = None
+    p.h3_desmear = None
+    p.h3_desmear_model = None
     p.h3_continuation_full_result = None
     p.h3_attention_mode = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     p.h3_veda_options = veda_options
@@ -560,7 +567,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
                     ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                     last_frame=None, frame_instruction=False, continuation=None, first_frame=None,
                     first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
-                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None):
+                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None):
     _reset_h3_processing_state(p, attention_mode, veda_options)
     info = select_h3(p)
     if info is None:
@@ -708,6 +715,29 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
             p.h3_video_hires = video_hires_settings
             p.h3_video_hires_draft = draft_dims
             p.h3_video_hires_files = _resolve_video_hires_files(video_hires_settings)
+    if not still and desmear is not None and desmear.active and request.output == "Video":
+        if bool(control):
+            raise H3Error("Temporal De-Smear is not compatible with Fun ControlNet. Set De-Smear to Off.")
+        if p.h3_guide is not None:
+            raise H3Error("Temporal De-Smear is not compatible with Guide video/audio. Set De-Smear to Off.")
+        if (
+            p.h3_continuation is not None
+            and p.h3_continuation.windows > 1
+            and p.h3_video_hires is not None
+            and p.h3_video_hires.scale in video_hires.SCALE_FACTORS
+        ):
+            raise H3Error(
+                "Temporal De-Smear with multi-window continuation requires 2-Stage: Off "
+                "(or draft to .h3full and apply De-Smear + upscale via From latent)."
+            )
+        desmear_model = temporal_desmear.find_model()
+        if not desmear_model:
+            raise H3Error(
+                f"Temporal De-Smear requires `{temporal_desmear.PRIMARY_NAME}` (~661 MB, CC BY-NC 4.0). "
+                f"Place it in `models/latent_upscale_models` or `models/{temporal_desmear.EXTRA_FOLDER}`."
+            )
+        p.h3_desmear = desmear
+        p.h3_desmear_model = desmear_model
     if not still and p.h3_attention_mode == veda_bridge.ATTN_VEDA:
         ok, veda_msg = veda_bridge.probe_veda_status(request.mode)
         if not ok:
@@ -897,6 +927,9 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     vh = getattr(p, "h3_video_hires", None)
     if vh is not None and vh.active:
         p.extra_generation_params[video_hires.INFOTEXT] = vh.label()
+    desmear_cfg = getattr(p, "h3_desmear", None)
+    if desmear_cfg is not None and desmear_cfg.active:
+        p.extra_generation_params[temporal_desmear.INFOTEXT] = desmear_cfg.label()
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
     if request.output == "Video" and attn_mode != veda_bridge.ATTN_DEFAULT:
         p.extra_generation_params[video_hires.ATTN_INFOTEXT] = attn_mode
@@ -1004,6 +1037,9 @@ def before_sampling(p, noise):
     continuation = getattr(p, "h3_continuation", None)
     vh = getattr(p, "h3_video_hires", None)
     vh_draft = getattr(p, "h3_video_hires_draft", None)
+    desmear = getattr(p, "h3_desmear", None)
+    desmear_model = getattr(p, "h3_desmear_model", None)
+    desmear_active = bool(desmear is not None and desmear.active and desmear_model and request.output == "Video")
     base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
     p.h3_reserve_low_rank_fn = _reserve_low_rank
     if vh is not None and vh.is_from_latent and request.output == "Video":
@@ -1021,6 +1057,8 @@ def before_sampling(p, noise):
             reserve_video_fn=_reserve_video,
             reserve_low_rank_fn=_reserve_low_rank,
             base_unet=base_unet,
+            desmear=desmear if desmear_active else None,
+            desmear_model=desmear_model if desmear_active else None,
         )
     elif vh is not None and vh_draft is not None and request.output == "Video":
         draft_w, draft_h = vh_draft
@@ -1037,11 +1075,20 @@ def before_sampling(p, noise):
             reserve_video_fn=_reserve_video,
             reserve_low_rank_fn=_reserve_low_rank,
             base_unet=base_unet,
+            desmear=desmear if desmear_active else None,
+            desmear_model=desmear_model if desmear_active else None,
         )
     else:
         shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
-        if continuation is not None and continuation.windows > 1:
+        if (continuation is not None and continuation.windows > 1) or desmear_active:
             _capture_continuation_sample(p)
+        if desmear_active:
+            temporal_desmear.install_desmear_hook(
+                p, request, desmear, engine, desmear_model,
+                setup_attention_fn=_set_sparse_attention,
+                reserve_video_fn=_reserve_video,
+                reserve_low_rank_fn=_reserve_low_rank,
+            )
     if detail_pass:
         _start_detail_pass(p, plan, draft)
     elif plan is not None:
@@ -1508,6 +1555,8 @@ def postprocess(p, processed):
         p.h3_video_hires_source = None
         p.h3_video_hires_windows = None
         p.h3_video_hires_prompts = None
+        p.h3_desmear = None
+        p.h3_desmear_model = None
         engine.release_generation()
 
 
@@ -1684,6 +1733,9 @@ def _write_video_sidecar(
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
     if vh is not None and vh.active:
         sidecar["video_hires"] = vh.label()
+    desmear_cfg = getattr(p, "h3_desmear", None)
+    if desmear_cfg is not None and desmear_cfg.active:
+        sidecar["temporal_desmear"] = desmear_cfg.label()
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
     if attn_mode != veda_bridge.ATTN_DEFAULT:
         sidecar["attention_mode"] = attn_mode
@@ -1727,6 +1779,8 @@ def _write_video(p, processed, request, generation):
 
     vh = getattr(p, "h3_video_hires", None)
     vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
+    desmear = getattr(p, "h3_desmear", None)
+    desmear_model = getattr(p, "h3_desmear_model", None)
     if vh is not None and vh.is_from_latent and len(vh_windows) > 1:
         upscaler_path, regen_lora = p.h3_video_hires_files
         (frames, audio, last_video_latent, last_audio_latent,
@@ -1752,6 +1806,8 @@ def _write_video(p, processed, request, generation):
             setup_attention_fn=_set_sparse_attention,
             reserve_video_fn=_reserve_video,
             reserve_low_rank_fn=_reserve_low_rank,
+            desmear=(desmear if (desmear is not None and desmear.active and desmear_model) else None),
+            desmear_model=(desmear_model if (desmear is not None and desmear.active and desmear_model) else None),
         )
     elif continuation is not None and continuation.windows > 1:
         (frames, audio, last_video_latent, last_audio_latent,

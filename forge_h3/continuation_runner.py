@@ -401,6 +401,8 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                     reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
                     base_unet=base_unet,
                     cond_override=(cur_c, cur_uc, orig_kwargs.get("image_conditioning")),
+                    desmear=getattr(p, "h3_desmear", None),
+                    desmear_model=getattr(p, "h3_desmear_model", None),
                 )
             else:
                 shape = engine.prepare(request.frames, request.width, request.height, win_seed)
@@ -436,6 +438,45 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                     engine.stage2_hook = None
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
+            desmear = getattr(p, "h3_desmear", None)
+            desmear_model = getattr(p, "h3_desmear_model", None)
+            if win_saved_vh is None and desmear is not None and desmear.active and desmear_model:
+                import torch as _torch
+
+                from . import temporal_desmear
+
+                orig_gen = engine.generation
+                orig_v, orig_a = orig_gen.shapes.unpack(samples[:1].float())
+                orig_v_cpu = orig_v.detach().cpu().float()
+                orig_a_cpu = (orig_a / orig_gen.audio_scale).detach().cpu().float()
+                repaired_v, holds = temporal_desmear.desmear_latent(
+                    orig_v_cpu,
+                    orig_a_cpu if request.include_audio else None,
+                    p=p,
+                    engine=engine,
+                    settings=desmear,
+                    model_path=desmear_model,
+                    width=request.width,
+                    height=request.height,
+                    seed=win_seed,
+                    cur_c=cur_c,
+                    cur_uc=cur_uc,
+                    image_cond=orig_kwargs.get("image_conditioning"),
+                    setup_attention_fn=set_sparse_attention,
+                    reserve_video_fn=reserve_video or (lambda _p: None),
+                    reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
+                    init_dev=samples.device,
+                    init_dtype=samples.dtype,
+                )
+                if holds is not None:
+                    temporal_desmear.prepare_hold_decode(
+                        engine, holds, request.width, request.height, win_seed,
+                        orig_video_latent=orig_v_cpu,
+                        orig_audio_latent=orig_a_cpu,
+                        include_audio=request.include_audio,
+                    )
+                    zeros_a = _torch.zeros(engine.generation.shapes.audio, dtype=_torch.float32)
+                    samples = engine.generation.shapes.pack(repaired_v, zeros_a).to(device=samples.device, dtype=samples.dtype)
             engine.decode_first_stage(samples)
             if win_saved_vh is not None:
                 p.h3_video_hires_saved = None

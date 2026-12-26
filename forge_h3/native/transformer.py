@@ -209,12 +209,19 @@ class MiniMaxH3Model(nn.Module):
         if getattr(generation, "veda", None) is not None:
             options["minimax_h3_veda"] = generation.veda
         pinned_audio = getattr(generation, "pinned_audio", None)
+        pinned_video = getattr(generation, "pinned_video", None)
+        video_mask = getattr(generation, "video_denoise_mask", None)
         outputs = []
         # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
         with lora.low_rank(self):
             for i in range(x.shape[0]):
                 video, audio = shapes.unpack(x[i:i + 1])
                 stream_kwargs = {"minimax_payload": payload}
+                if video_mask is not None:
+                    m = video_mask.to(device=video.device, dtype=video.dtype)
+                    stream_kwargs["denoise_mask"] = m
+                    if pinned_video is not None:
+                        video = torch.where(m > 0, video, pinned_video.to(device=video.device, dtype=video.dtype))
                 if pinned_audio is not None and audio.numel():
                     stream_kwargs["pinned_audio"] = pinned_audio
                     stream_kwargs["audio_denoise_mask"] = torch.zeros(

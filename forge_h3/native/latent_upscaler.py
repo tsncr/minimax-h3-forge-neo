@@ -51,8 +51,13 @@ def is_upscaler(header: dict) -> bool:
     """A safetensors header (name -> {"shape": ...}) holding this upscaler's 3D layout."""
     conv_in = header.get("conv_in.weight")
     shape = tuple(conv_in.get("shape", ())) if isinstance(conv_in, dict) else ()
-    return shape == (CHANNELS, LATENT_CHANNELS, 3, 3, 3) and "out_blocks.17.dwconv.weight" not in header \
-        and "out_blocks.16.dwconv.weight" in header and "embed.0.weight" in header
+    return (
+        shape == (CHANNELS, LATENT_CHANNELS, 3, 3, 3)
+        and "out_blocks.17.dwconv.weight" not in header
+        and "out_blocks.16.dwconv.weight" in header
+        and "embed.0.weight" in header
+        and "t_embed.0.weight" not in header
+    )
 
 
 class ResBlock(nn.Module):

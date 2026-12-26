@@ -84,6 +84,14 @@ class Generation:
     veda: object | None = None
     # Clean Stage-1 audio latent pinned during 2-stage video refine (unscaled, audio_denoise_mask = 0)
     pinned_audio: torch.Tensor | None = None
+    # Clean frozen video tokens pinned during masked Temporal De-Smear Pass-2 repair (video_denoise_mask = 0)
+    pinned_video: torch.Tensor | None = None
+    video_denoise_mask: torch.Tensor | None = None
+    # Per-frame dilation hold map applied after video VAE decode to recover exact 24 fps frame count
+    hold_map: list[int] | None = None
+    # Optional override latent captured for .h3cont/.h3full saves when the decoded latent is temporally dilated
+    captured_video_latent: torch.Tensor | None = None
+    skip_latent_capture: bool = False
     # the Fun ControlNet runs of this request (fun_control.ControlRun), when the H3 panel's Control has a model and a video
     controls: list = field(default_factory=list)
     # MiniMax-H3-Image with the pDMD LoRA: each step weighs the output heads by the share of their grid interval it

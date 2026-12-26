@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from . import detail, extend
-from .contracts import FPS, H3Error
+from .contracts import FPS, H3, H3_IMAGE, H3Error
 from .native.layout import time_shift_sigma
 
 SCALE_OFF = "Off"
@@ -820,6 +820,141 @@ def _run_single_stage2_refine(
         # Keep pinned_audio on engine.generation until decode_first_stage finishes reading it.
 
 
+def _refine_video_chunked(
+    p,
+    engine,
+    settings: VideoHiresSettings,
+    *,
+    upscaled_video: torch.Tensor,
+    win_audio: torch.Tensor | None,
+    frames: int,
+    final_w: int,
+    final_h: int,
+    seed: int,
+    regen_lora: str | None,
+    base_unet,
+    cur_c,
+    cur_uc,
+    image_cond,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn,
+    init_dev,
+    init_dtype,
+    prepare_engine: bool = True,
+    shape=None,
+):
+    """Run `_run_single_stage2_refine`, auto-chunking when a dilated clip exceeds MAX_REFINE_VIDEO_TOKENS."""
+    max_lat = max_refine_latent_frames(final_w, final_h)
+    lat_t = int(upscaled_video.shape[2])
+    if lat_t <= max_lat:
+        return _run_single_stage2_refine(
+            p, engine, settings,
+            upscaled_video=upscaled_video, win_audio=win_audio,
+            frames=frames, final_w=final_w, final_h=final_h, seed=seed,
+            regen_lora=regen_lora, base_unet=base_unet,
+            cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+            setup_attention_fn=setup_attention_fn,
+            reserve_video_fn=reserve_video_fn,
+            reserve_low_rank_fn=reserve_low_rank_fn,
+            init_dev=init_dev, init_dtype=init_dtype,
+            prepare_engine=prepare_engine, shape=shape,
+        )
+    chunks = _chunk_latent_span(0, lat_t, max_lat, extend.DEFAULT_OVERLAP_FRAMES, seed=seed)
+    saved_first, saved_last, saved_guide = engine.first_frame, engine.last_frame, engine.guide_latents
+    has_pixel_guide = hasattr(engine, "guide")
+    saved_pixel_guide = getattr(engine, "guide", None) if has_pixel_guide else None
+    has_controls = hasattr(engine, "controls")
+    saved_controls = getattr(engine, "controls", None) if has_controls else None
+    acc_v = None
+    try:
+        engine.guide_latents = None
+        if has_pixel_guide:
+            engine.guide = None
+        if has_controls:
+            engine.controls = []
+        for idx, ch in enumerate(chunks):
+            engine.first_frame = saved_first if idx == 0 else None
+            engine.last_frame = saved_last if idx == len(chunks) - 1 else None
+            sv = upscaled_video[:, :, ch.start_lat:ch.end_lat]
+            sa = slice_source_audio_latent(win_audio, ch.start_lat, ch.frames) if win_audio is not None else None
+            ref = _run_single_stage2_refine(
+                p, engine, settings,
+                upscaled_video=sv, win_audio=sa,
+                frames=ch.frames, final_w=final_w, final_h=final_h, seed=seed + idx,
+                regen_lora=regen_lora, base_unet=base_unet,
+                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_dev, init_dtype=init_dtype,
+                prepare_engine=True,
+            )
+            if ref is None:
+                return None
+            rv, _ = engine.generation.shapes.unpack(ref[:1].float())
+            rv_cpu = rv.detach().cpu().float()
+            if acc_v is None:
+                acc_v = rv_cpu
+            else:
+                acc_v, _ = extend.append_latent_window(acc_v, None, rv_cpu, None, overlap_frames=ch.overlap_frames)
+    finally:
+        engine.first_frame = saved_first
+        engine.last_frame = saved_last
+        engine.guide_latents = saved_guide
+        if has_pixel_guide:
+            engine.guide = saved_pixel_guide
+        if has_controls:
+            engine.controls = saved_controls
+    if acc_v is None:
+        return None
+    from .native.streams import Generation, stream_shapes
+
+    engine.generation = Generation(
+        shapes=stream_shapes(frames, final_w, final_h, audio=getattr(engine, "variant", H3) != H3_IMAGE),
+        seed=seed,
+        audio_scale=engine.video_shift / engine.audio_shift,
+    )
+    zeros_a = torch.zeros(engine.generation.shapes.audio, dtype=torch.float32)
+    return engine.generation.shapes.pack(acc_v, zeros_a).to(device=init_dev, dtype=init_dtype)
+
+
+def _apply_desmear_if_active(
+    video: torch.Tensor,
+    audio: torch.Tensor | None,
+    *,
+    desmear,
+    desmear_model: str | None,
+    p,
+    engine,
+    width: int,
+    height: int,
+    seed: int,
+    cur_c,
+    cur_uc,
+    image_cond,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn,
+    init_dev,
+    init_dtype,
+) -> tuple[torch.Tensor, list[int] | None]:
+    if desmear is None or not desmear.active or not desmear_model:
+        return video, None
+    from . import temporal_desmear
+
+    return temporal_desmear.desmear_latent(
+        video, audio,
+        p=p, engine=engine, settings=desmear, model_path=desmear_model,
+        width=width, height=height, seed=seed,
+        cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+        setup_attention_fn=setup_attention_fn,
+        reserve_video_fn=reserve_video_fn,
+        reserve_low_rank_fn=reserve_low_rank_fn,
+        init_dev=init_dev, init_dtype=init_dtype,
+    )
+
+
 def make_stage2_hook(
     p,
     request,
@@ -836,11 +971,13 @@ def make_stage2_hook(
     reserve_low_rank_fn=None,
     base_unet=None,
     cond_override: tuple | None = None,
+    desmear=None,
+    desmear_model: str | None = None,
 ):
     """Build the single-shot `engine.stage2_hook(engine, stage1_samples)` callback for Stage 2 refine."""
 
     def hook(engine, stage1_samples):
-        from . import continuation_runner
+        from . import continuation_runner, temporal_desmear
         from .native.veda import bridge as veda_bridge
 
         if continuation_runner.is_interrupted():
@@ -854,18 +991,8 @@ def make_stage2_hook(
 
         draft_video, draft_audio = stage1_gen.shapes.unpack(stage1_samples[:1].float().cpu())
         draft_audio = draft_audio / stage1_gen.audio_scale
+        orig_draft_audio = draft_audio
 
-        final_w, final_h = request.width, request.height
-        target_h_lat, target_w_lat = final_h // 16, final_w // 16
-        print(
-            f"[MiniMax H3] 2-Stage upscale: {draft_w}x{draft_h} -> {final_w}x{final_h} "
-            f"({draft_video.shape[2]} latent frames)"
-        )
-        upscaled_video = _upscale_or_copy(draft_video, target_h_lat, target_w_lat, upscaler_path)
-
-        veda_bridge.finish_if_active(stage1_gen)
-
-        restore_full_res_state(engine, saved_state)
         if cond_override is not None:
             cur_c, cur_uc, image_cond = cond_override
         else:
@@ -874,28 +1001,60 @@ def make_stage2_hook(
                 raise H3Error("2-Stage refine could not capture Forge's conditioning from Stage 1.")
             cur_c, cur_uc, image_cond = _extract_captured_conditioning(call)
 
-        return _run_single_stage2_refine(
-            p,
-            engine,
-            settings,
-            upscaled_video=upscaled_video,
-            win_audio=draft_audio,
-            frames=request.frames,
-            final_w=final_w,
-            final_h=final_h,
-            seed=seed,
-            regen_lora=regen_lora,
-            base_unet=base_unet,
-            cur_c=cur_c,
-            cur_uc=cur_uc,
-            image_cond=image_cond,
+        veda_bridge.finish_if_active(stage1_gen)
+        draft_video, holds = _apply_desmear_if_active(
+            draft_video,
+            orig_draft_audio if request.include_audio else None,
+            desmear=desmear, desmear_model=desmear_model,
+            p=p, engine=engine, width=draft_w, height=draft_h, seed=seed,
+            cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
             setup_attention_fn=setup_attention_fn,
             reserve_video_fn=reserve_video_fn,
             reserve_low_rank_fn=reserve_low_rank_fn,
-            init_dev=stage1_samples.device,
-            init_dtype=stage1_samples.dtype,
-            prepare_engine=True,
+            init_dev=stage1_samples.device, init_dtype=stage1_samples.dtype,
         )
+
+        final_w, final_h = request.width, request.height
+        target_h_lat, target_w_lat = final_h // 16, final_w // 16
+        print(
+            f"[MiniMax H3] 2-Stage upscale: {draft_w}x{draft_h} -> {final_w}x{final_h} "
+            f"({draft_video.shape[2]} latent frames)"
+        )
+        upscaled_video = _upscale_or_copy(draft_video, target_h_lat, target_w_lat, upscaler_path)
+        restore_full_res_state(engine, saved_state)
+
+        refine_frames = sum(holds) if holds is not None else request.frames
+        refine_audio = (
+            temporal_desmear.stretch_audio_latent(
+                orig_draft_audio, holds, round(refine_frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+            )
+            if (holds is not None and request.include_audio)
+            else orig_draft_audio
+        )
+        saved_guide = engine.guide_latents
+        try:
+            if holds is not None:
+                engine.guide_latents = None
+            refined = _refine_video_chunked(
+                p, engine, settings,
+                upscaled_video=upscaled_video, win_audio=refine_audio,
+                frames=refine_frames, final_w=final_w, final_h=final_h, seed=seed,
+                regen_lora=regen_lora, base_unet=base_unet,
+                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=stage1_samples.device, init_dtype=stage1_samples.dtype,
+                prepare_engine=True,
+            )
+        finally:
+            engine.guide_latents = saved_guide
+
+        if refined is not None and holds is not None:
+            engine.generation.hold_map = holds
+            engine.generation.pinned_audio = orig_draft_audio if request.include_audio else None
+            engine.generation.skip_latent_capture = True
+        return refined
 
     return hook
 
@@ -914,6 +1073,8 @@ def install_from_latent_sampler(
     reserve_video_fn,
     reserve_low_rank_fn=None,
     base_unet=None,
+    desmear=None,
+    desmear_model: str | None = None,
 ) -> None:
     """Wrap Forge's sampler for Window 0 so Stage 1 is skipped and Stage 2 refines source_state directly."""
     sampler = getattr(p, "sampler", None)
@@ -929,6 +1090,8 @@ def install_from_latent_sampler(
 
     def _make_wrapper(name):
         def wrapped(*args, **kwargs):
+            from . import temporal_desmear
+
             _restore_all()
             call = {
                 "kind": name, "fn": originals[name], "args": args, "kwargs": kwargs,
@@ -951,6 +1114,20 @@ def install_from_latent_sampler(
             target_h_lat, target_w_lat = final_h // 16, final_w // 16
             win_video = source_state.video_latent[:, :, win0.start_lat:win0.end_lat]
             win_audio = slice_source_audio_latent(source_state.audio_latent, win0.start_lat, win0.frames)
+            orig_win_audio = win_audio
+
+            win_video, holds = _apply_desmear_if_active(
+                win_video,
+                orig_win_audio if request.include_audio else None,
+                desmear=desmear, desmear_model=desmear_model,
+                p=p, engine=engine, width=source_state.width, height=source_state.height, seed=seed,
+                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_ref.device, init_dtype=init_ref.dtype,
+            )
+
             action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
             print(
                 f"[MiniMax H3] From latent {action} window 1: "
@@ -958,35 +1135,44 @@ def install_from_latent_sampler(
                 f"({win_video.shape[2]} latent frames)"
             )
             upscaled_video = _upscale_or_copy(win_video, target_h_lat, target_w_lat, upscaler_path)
-            shape = (1, 1, engine.generation.shapes.video_size + (
-                math.prod(engine.generation.shapes.audio[1:])
-                if len(engine.generation.shapes.audio) >= 4 else 0
-            ))
-            refined = _run_single_stage2_refine(
-                p,
-                engine,
-                settings,
-                upscaled_video=upscaled_video,
-                win_audio=win_audio,
-                frames=win0.frames,
-                final_w=final_w,
-                final_h=final_h,
-                seed=seed,
-                regen_lora=regen_lora,
-                base_unet=base_unet,
-                cur_c=cur_c,
-                cur_uc=cur_uc,
-                image_cond=image_cond,
-                setup_attention_fn=setup_attention_fn,
-                reserve_video_fn=reserve_video_fn,
-                reserve_low_rank_fn=reserve_low_rank_fn,
-                init_dev=init_ref.device,
-                init_dtype=init_ref.dtype,
-                prepare_engine=False,
-                shape=shape,
+            refine_frames = sum(holds) if holds is not None else win0.frames
+            refine_audio = (
+                temporal_desmear.stretch_audio_latent(
+                    orig_win_audio, holds, round(refine_frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+                )
+                if (holds is not None and request.include_audio)
+                else orig_win_audio
             )
+            shape = None
+            if holds is None:
+                shape = (1, 1, engine.generation.shapes.video_size + (
+                    math.prod(engine.generation.shapes.audio[1:])
+                    if len(engine.generation.shapes.audio) >= 4 else 0
+                ))
+            saved_guide = engine.guide_latents
+            try:
+                if holds is not None:
+                    engine.guide_latents = None
+                refined = _refine_video_chunked(
+                    p, engine, settings,
+                    upscaled_video=upscaled_video, win_audio=refine_audio,
+                    frames=refine_frames, final_w=final_w, final_h=final_h, seed=seed,
+                    regen_lora=regen_lora, base_unet=base_unet,
+                    cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                    setup_attention_fn=setup_attention_fn,
+                    reserve_video_fn=reserve_video_fn,
+                    reserve_low_rank_fn=reserve_low_rank_fn,
+                    init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                    prepare_engine=(holds is not None), shape=shape,
+                )
+            finally:
+                engine.guide_latents = saved_guide
             if refined is None:
                 return torch.zeros_like(init_ref)
+            if holds is not None:
+                engine.generation.hold_map = holds
+                engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
+                engine.generation.skip_latent_capture = True
             return refined
 
         return wrapped
@@ -1024,9 +1210,11 @@ def run_from_latent_windows(
     setup_attention_fn,
     reserve_video_fn,
     reserve_low_rank_fn=None,
+    desmear=None,
+    desmear_model: str | None = None,
 ):
     """Refine and chain Windows 2..N of a `2-Stage: From latent` job, pinning each refined high-res tail."""
-    from . import continuation_runner
+    from . import continuation_runner, temporal_desmear
 
     call = getattr(p, "h3_continuation_sample_call", None)
     if not call:
@@ -1098,9 +1286,13 @@ def run_from_latent_windows(
             if base_unet is not None:
                 engine.forge_objects.unet = base_unet
 
-            tail_guide = extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
+            tail_guide = extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames) if last_video_latent is not None else None
             is_bridge = bool(continuation is not None and continuation.is_bridge and deferred_end_head is not None)
-            guide_latents = [tail_guide, deferred_end_head] if (is_bridge and is_last) else tail_guide
+            guide_latents = (
+                ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
+                if (is_bridge and is_last)
+                else tail_guide
+            )
             engine.first_frame = None
             engine.last_frame = deferred_last if is_last else None
             continuation_runner.set_engine_guide(engine, None)
@@ -1120,6 +1312,19 @@ def run_from_latent_windows(
 
             win_video = source_state.video_latent[:, :, win.start_lat:win.end_lat]
             win_audio = slice_source_audio_latent(source_state.audio_latent, win.start_lat, win.frames)
+            orig_win_audio = win_audio
+            win_video, holds = _apply_desmear_if_active(
+                win_video,
+                orig_win_audio if request.include_audio else None,
+                desmear=desmear, desmear_model=desmear_model,
+                p=p, engine=engine, width=source_state.width, height=source_state.height, seed=win_seed,
+                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_ref.device, init_dtype=init_ref.dtype,
+            )
+
             action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
             print(
                 f"[MiniMax H3] From latent {action} window {idx + 1}/{len(windows)}: "
@@ -1127,28 +1332,36 @@ def run_from_latent_windows(
                 f"{win.frames}f, overlap {win.overlap_frames}f"
             )
             upscaled_video = _upscale_or_copy(win_video, target_h_lat, target_w_lat, upscaler_path)
-            refined = _run_single_stage2_refine(
-                p,
-                engine,
-                settings,
-                upscaled_video=upscaled_video,
-                win_audio=win_audio,
-                frames=win.frames,
-                final_w=final_w,
-                final_h=final_h,
-                seed=win_seed,
-                regen_lora=regen_lora,
-                base_unet=base_unet,
-                cur_c=cur_c,
-                cur_uc=cur_uc,
-                image_cond=image_cond,
-                setup_attention_fn=setup_attention_fn,
-                reserve_video_fn=reserve_video_fn,
-                reserve_low_rank_fn=reserve_low_rank_fn,
-                init_dev=init_ref.device,
-                init_dtype=init_ref.dtype,
-                prepare_engine=True,
+            refine_frames = sum(holds) if holds is not None else win.frames
+            refine_audio = (
+                temporal_desmear.stretch_audio_latent(
+                    orig_win_audio, holds, round(refine_frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+                )
+                if (holds is not None and request.include_audio)
+                else orig_win_audio
             )
+            saved_guide = engine.guide_latents
+            try:
+                if holds is not None:
+                    engine.guide_latents = None
+                refined = _refine_video_chunked(
+                    p, engine, settings,
+                    upscaled_video=upscaled_video, win_audio=refine_audio,
+                    frames=refine_frames, final_w=final_w, final_h=final_h, seed=win_seed,
+                    regen_lora=regen_lora, base_unet=base_unet,
+                    cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                    setup_attention_fn=setup_attention_fn,
+                    reserve_video_fn=reserve_video_fn,
+                    reserve_low_rank_fn=reserve_low_rank_fn,
+                    init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                    prepare_engine=True,
+                )
+            finally:
+                engine.guide_latents = saved_guide
+            if refined is not None and holds is not None:
+                engine.generation.hold_map = holds
+                engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
+                engine.generation.skip_latent_capture = True
             if refined is None or continuation_runner.is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
