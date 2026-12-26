@@ -24,10 +24,13 @@ import torch
 import torch.nn.functional as F
 
 _applied_log = set()
-# token rows per piece of a low-rank update: the update of a whole clip is tokens x output rows (32 000 x 28 672 for
+# Token rows per piece of a low-rank update: the update of a whole clip is tokens x output rows (32 000 x 28 672 for
 # mlp.fc1 at 1344x768, 124 frames: 1.8 GB in bf16), next to the layer's own output of the same size; in pieces of this many
-# rows it stays under half a gigabyte, which the script reserves (integration._reserve_low_rank)
+# rows it stays under half a gigabyte, which the script reserves (integration._reserve_low_rank).
 ROWS = 8192
+# Total unique LoRA weight budget (at compute precision) allowed to stay cached in GPU VRAM across quantized layers.
+# Small LoRAs (8-step Acc, style LoRAs) stay resident; giant LoRAs (e.g. 6.2 GB rank-576 Regenerate 2K) stream per layer.
+CACHE_BUDGET_BYTES = 1024 * 1024 * 1024
 
 
 def piece_bytes(out_features: int, element_size: int = 2) -> int:
@@ -45,6 +48,51 @@ def _add_update(out, low, up, scale, row):
     for start in range(0, target.shape[0], ROWS):
         target[start:start + ROWS] += F.linear(low[start:start + ROWS], up).mul_(scale).to(out.dtype)
     return out
+
+
+def _move_terms(raw_terms, device, dtype):
+    """Move `(down, up, scale, row)` terms to `(device, dtype)`, sharing moved `down` tensors by source identity."""
+    moved_downs = {}
+    moved = []
+    for down, up, scale, row in raw_terms:
+        down_id = id(down)
+        moved_down = moved_downs.get(down_id)
+        if moved_down is None:
+            moved_down = moved_downs[down_id] = down.to(device, dtype)
+        moved.append((moved_down, up.to(device, dtype), scale, row))
+    return moved
+
+
+def _terms_weight_bytes(terms, seen: set[int] | None = None, element_size: int = 2) -> int:
+    """Unique tensor bytes required by `(down, up, scale, row)` terms at `element_size` bytes per element."""
+    if seen is None:
+        seen = set()
+    total = 0
+    for term in terms:
+        down, up = term[0], term[1]
+        for tensor in (down, up):
+            tid = id(tensor)
+            if tid in seen:
+                continue
+            seen.add(tid)
+            total += int(tensor.numel()) * int(element_size)
+    return total
+
+
+def _patch_weight_bytes(entries, seen: set[int], element_size: int = 2) -> int:
+    """Unique LoRA tensor bytes inside a Forge patch list (handles `OnlineLoRAPatch` wrappers and raw patch tuples)."""
+    if not isinstance(entries, (list, tuple)):
+        return 0
+    total = 0
+    for item in entries:
+        sub_entries = _patch_entries(item)
+        if sub_entries is not None:
+            total += _patch_weight_bytes(sub_entries, seen, element_size)
+            continue
+        plain = _plain_lora(item) if isinstance(item, (list, tuple)) else None
+        if plain is not None:
+            total += _terms_weight_bytes(plain, seen, element_size)
+    return total
 
 
 class SwapHalves:
@@ -138,6 +186,7 @@ class LowRankForward:
         self.key = None     # identities of the patches (and LoRA entries) the terms come from
         self.terms = []     # (down, up, scale, row) as Forge stores them; row None for every output row
         self.active = False
+        self.cache_on_device = True
         self._cache = {}    # (device, dtype) -> [(down, up, scale, row)] ready for the input
 
     def set_terms(self, key, terms):
@@ -151,11 +200,10 @@ class LowRankForward:
         key = (x.device, x.dtype)
         terms = self._cache.get(key)
         if terms is None:
-            terms = [(down.to(x.device, x.dtype), up.to(x.device, x.dtype), scale, row)
-                     for down, up, scale, row in self.terms]
-            # a layer offloaded to system RAM moves its LoRA to the GPU at each call, as Forge's LowVramPatch does
+            terms = _move_terms(self.terms, x.device, x.dtype)
+            # Offloaded layers and oversized LoRAs stream weights per call instead of pinning them in VRAM.
             weight = getattr(self.module, "weight", None)
-            if weight is None or weight.device == x.device:
+            if self.cache_on_device and (weight is None or weight.device == x.device):
                 self._cache = {key: terms}
         projected = {}  # the fused q/k/v terms and the two halves of a SwapHalves share their down projection
         for down, up, scale, row in terms:
@@ -172,12 +220,17 @@ def _quantized_layers(diffusion_model):
 
 
 def reserve_bytes(unet) -> int:
-    """Working memory to reserve for the on-the-fly low-rank updates of this UNet patcher's LoRAs: two pieces (the piece
-    and a cast of it) of the widest quantized layer they patch; 0 when they patch none. Forge sizes the sampling memory
-    from the packed latent alone and would leave no room for them."""
+    """Working memory to reserve for on-the-fly low-rank LoRA updates on quantized layers: two activation pieces of
+    the widest patched quantized layer, plus either the full unique LoRA weights (when within `CACHE_BUDGET_BYTES`) or
+    the single largest layer's weights (when streaming)."""
     diffusion_model = getattr(getattr(unet, "model", None), "diffusion_model", None)
-    keys = set(getattr(unet, "weight_wrapper_patches", None) or {}) | set(getattr(unet, "patches", None) or {})
+    wrapper_patches = getattr(unet, "weight_wrapper_patches", None) or {}
+    model_patches = getattr(unet, "patches", None) or {}
+    keys = set(wrapper_patches) | set(model_patches)
     widest = 0
+    seen: set[int] = set()
+    total_lora_bytes = 0
+    max_layer_bytes = 0
     for key in keys:
         if not (isinstance(key, str) and key.startswith("diffusion_model.") and key.endswith(".weight")):
             continue
@@ -188,7 +241,20 @@ def reserve_bytes(unet) -> int:
                 break
         if module is not None and getattr(module, "layout_type", None) is not None:
             widest = max(widest, int(getattr(module, "out_features", 0) or 0))
-    return 2 * piece_bytes(widest) if widest else 0
+            layer_seen: set[int] = set()
+            layer_bytes = (
+                _patch_weight_bytes(wrapper_patches.get(key), layer_seen)
+                + _patch_weight_bytes(model_patches.get(key), layer_seen)
+            )
+            max_layer_bytes = max(max_layer_bytes, layer_bytes)
+            total_lora_bytes += (
+                _patch_weight_bytes(wrapper_patches.get(key), seen)
+                + _patch_weight_bytes(model_patches.get(key), seen)
+            )
+    if not widest:
+        return 0
+    weight_reserve = total_lora_bytes if total_lora_bytes <= CACHE_BUDGET_BYTES else max_layer_bytes
+    return 2 * piece_bytes(widest) + weight_reserve
 
 
 @contextlib.contextmanager
@@ -198,9 +264,11 @@ def low_rank(diffusion_model):
     swapped = []
     for module in _quantized_layers(diffusion_model):
         functions = module.weight_function
-        if not functions or getattr(module, "bias_function", None):
-            continue
         hook = module.__dict__.get("forward")
+        if not functions or getattr(module, "bias_function", None):
+            if isinstance(hook, LowRankForward) and hook._cache:
+                hook._cache = {}
+            continue
         plain = _plain_loras(functions, module)
         if plain is None:
             continue
@@ -213,9 +281,19 @@ def low_rank(diffusion_model):
         module.weight_function = []
         hook.active = True
         swapped.append((module, functions, hook))
-    if swapped and len(swapped) not in _applied_log:
-        _applied_log.add(len(swapped))
-        print(f"[MiniMax H3] on-the-fly LoRA: {len(swapped)} quantized layers keep their quantized matmul, with the LoRA as a low-rank term")
+    if swapped:
+        seen: set[int] = set()
+        total_weight_bytes = sum(_terms_weight_bytes(hook.terms, seen) for _, _, hook in swapped)
+        allow_cache = total_weight_bytes <= CACHE_BUDGET_BYTES
+        for _, _, hook in swapped:
+            hook.cache_on_device = allow_cache
+            if not allow_cache and hook._cache:
+                hook._cache = {}
+        log_key = (len(swapped), allow_cache)
+        if log_key not in _applied_log:
+            _applied_log.add(log_key)
+            mode = "" if allow_cache else ", streaming weights"
+            print(f"[MiniMax H3] on-the-fly LoRA: {len(swapped)} quantized layers keep their quantized matmul, with the LoRA as a low-rank term{mode}")
     try:
         yield len(swapped)
     finally:
