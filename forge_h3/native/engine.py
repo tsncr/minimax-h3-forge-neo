@@ -30,7 +30,7 @@ from ..contracts import (
 )
 from ..frame_line import add as add_frame_line
 from ..resize import area_resize_to, scaled_size
-from . import dit, fun_control, h3_image, pdmd, ph3, sol_vae
+from . import dit, fun_control, h3_image, pdmd, ph3, progress, sol_vae
 from .layout import FRAME_RESCALE
 from .model import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3
 from .streams import Generation, stream_shapes
@@ -640,6 +640,11 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
     def decode_first_stage(self, x: torch.Tensor):
         # Intentionally omit @torch.inference_mode(): Stage-2 sampling & ModelPatcher moves inside stage2_hook
         # break under inference_mode (zombie Parameter version counters). Enter inference_mode only after it returns.
+        generation = getattr(self, "generation", None)
+        if generation is not None and generation.shapes.video[2] > 1 and progress.is_interrupted():
+            self.stage2_hook = None
+            generation.frames = None
+            return torch.zeros((1, 3, 1, 1), device=self.forge_objects.vae.device)
         hook = getattr(self, "stage2_hook", None)
         if hook is not None:
             self.stage2_hook = None

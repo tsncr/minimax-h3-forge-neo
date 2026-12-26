@@ -173,7 +173,8 @@ class ControlRun:
         return self.strength != 0 and self.sigma_end <= sigma <= self.sigma_start
 
 
-def apply_controls(runs, blocks, h, t_emb, mod_segments, rope_freqs, transformer_options, layout):
+def apply_controls(runs, blocks, h, t_emb, mod_segments, rope_freqs, transformer_options, layout, *,
+                   fallback_latent=None):
     """The DiT block loop with each active control stream next to it (ComfyUI before_block / after_block). Several
     runs add their skips into the same blocks, as chained ComfyUI control patches do; each keeps its own stream."""
     # the control blocks run dense: the H3 sparse path keeps statistics per DiT block; and in the ControlNet's own
@@ -185,6 +186,9 @@ def apply_controls(runs, blocks, h, t_emb, mod_segments, rope_freqs, transformer
     audio_pos = layout.audio_pos.to(h.device)
     tracker = progress.current()
     for i, block in enumerate(blocks):
+        if tracker is not None:
+            tracker.pace()
+        progress.raise_if_interrupted(fallback_latent)
         transformer_options["block_index"] = i
         pristine = h.clone() if i in starts else None
         h = block(h, t_emb, mod_segments, rope_freqs, transformer_options)

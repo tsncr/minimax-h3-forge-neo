@@ -11,13 +11,54 @@ its live preview and API read, is not touched.
 import threading
 
 INTERVAL = 0.5
+MAX_IN_FLIGHT_BLOCKS = 2
 
 _tracker = None
+
+
+class _FallbackInterruptedException(BaseException):
+    pass
 
 
 def current():
     """The tracker of the running sampling, or None."""
     return _tracker
+
+
+def _state_or_none(state):
+    if state is not None:
+        return state
+    try:
+        from modules import shared
+        return shared.state
+    except (ImportError, AttributeError):
+        return None
+
+
+def is_interrupted(state=None) -> bool:
+    """Return True when Forge's global interrupt or skip flag is raised."""
+    state = _state_or_none(state)
+    if state is None:
+        return False
+    return bool(getattr(state, "interrupted", False) or getattr(state, "skipped", False))
+
+
+def _interrupted_exception_type():
+    try:
+        from modules.sd_samplers_common import InterruptedException
+        return InterruptedException
+    except (ImportError, AttributeError):
+        return _FallbackInterruptedException
+
+
+def raise_if_interrupted(fallback_latent=None, state=None) -> None:
+    """Raise Forge's InterruptedException when interrupted or skipped, guarding step-0 current_latent."""
+    state = _state_or_none(state)
+    if state is None or not is_interrupted(state):
+        return
+    if fallback_latent is not None and getattr(state, "current_latent", None) is None:
+        state.current_latent = fallback_latent.detach()
+    raise _interrupted_exception_type()()
 
 
 def _cuda_event(device):
@@ -52,6 +93,18 @@ class Tracker:
         """One more block was handed to the GPU."""
         if self._call is not None:
             self._call["events"].append(self._event(self._call["device"]))
+
+    def pace(self, max_in_flight: int = MAX_IN_FLIGHT_BLOCKS) -> None:
+        """Keep at most `max_in_flight` blocks queued on the GPU so interrupts take effect within 1-2 blocks."""
+        call = self._call
+        if call is None or max_in_flight <= 0:
+            return
+        events = call["events"]
+        if len(events) < max_in_flight:
+            return
+        event = events[-max_in_flight]
+        if event is not None and hasattr(event, "synchronize"):
+            event.synchronize()
 
     def text(self) -> str:
         call = self._call

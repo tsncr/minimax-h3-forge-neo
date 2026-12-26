@@ -792,7 +792,7 @@ def _run_masked_repair_segment(
         finally:
             patches.end_sampling()
             veda_bridge.finish_if_active(generation)
-        if refined is None:
+        if refined is None or continuation_runner.is_interrupted():
             return seg_v
         refined_v, _ = generation.shapes.unpack(refined[:1].float())
         return torch.where(seg_m > 0, refined_v.detach().cpu().float(), seg_v.detach().cpu().float())
@@ -845,7 +845,7 @@ def desmear_latent(
     if not bool((crop_m > 0).any()):
         return dilated_v, holds
 
-    from . import video_hires
+    from . import continuation_runner, video_hires
 
     saved_first = engine.first_frame
     saved_last = engine.last_frame
@@ -879,11 +879,15 @@ def desmear_latent(
                 reserve_low_rank_fn=reserve_low_rank_fn,
                 init_dev=init_dev, init_dtype=init_dtype,
             )
+            if continuation_runner.is_interrupted():
+                return video_latent, None
         else:
             # Sub-chunk long dilated bursts within MAX_REFINE_VIDEO_TOKENS so Full 4x never OOMs.
             chunks = video_hires._chunk_latent_span(0, crop_t, max_lat, extend.DEFAULT_OVERLAP_FRAMES, seed=seed)
             acc = None
             for idx, ch in enumerate(chunks):
+                if continuation_runner.is_interrupted():
+                    return video_latent, None
                 sv = crop_v[:, :, ch.start_lat:ch.end_lat]
                 sm = crop_m[:, :, ch.start_lat:ch.end_lat]
                 sa = video_hires.slice_source_audio_latent(crop_a, ch.start_lat, ch.frames) if crop_a is not None else None
@@ -898,6 +902,8 @@ def desmear_latent(
                         reserve_low_rank_fn=reserve_low_rank_fn,
                         init_dev=init_dev, init_dtype=init_dtype,
                     )
+                    if continuation_runner.is_interrupted():
+                        return video_latent, None
                 else:
                     rep = sv
                 if acc is None:

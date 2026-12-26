@@ -216,7 +216,7 @@ class MiniMaxH3Model(nn.Module):
         with lora.low_rank(self):
             for i in range(x.shape[0]):
                 video, audio = shapes.unpack(x[i:i + 1])
-                stream_kwargs = {"minimax_payload": payload}
+                stream_kwargs = {"minimax_payload": {**payload, "fallback_latent": x[i:i + 1]}}
                 if video_mask is not None:
                     m = video_mask.to(device=video.device, dtype=video.dtype)
                     stream_kwargs["denoise_mask"] = m
@@ -418,12 +418,16 @@ class MiniMaxH3Model(nn.Module):
         if tracker is not None:
             tracker.begin(1.0 - t_v, transformer_options.get("sample_sigmas"), len(self.blocks), device)
         controls = [run for run in payload.get("controls", ()) if run.active(float(sigma_v))]
+        fallback_latent = payload.get("fallback_latent")
         if controls:
             # the Fun ControlNet streams run next to its blocks (native/fun_control.py)
             h = fun_control.apply_controls(controls, self.blocks, h, t_emb, mod_segments, rope_freqs,
-                                           transformer_options, layout)
+                                           transformer_options, layout, fallback_latent=fallback_latent)
         else:
             for i, block in enumerate(self.blocks):
+                if tracker is not None:
+                    tracker.pace()
+                progress.raise_if_interrupted(fallback_latent)
                 transformer_options["block_index"] = i
                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options)
                 if tracker is not None:
