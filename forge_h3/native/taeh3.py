@@ -402,35 +402,39 @@ class PreviewDecoder(nn.Module):
     @torch.no_grad()
     def forward(self, sample):
         # Use no_grad() rather than inference_mode() so Forge's taesd_decode (.mul_(2).sub_(1)) can mutate the output.
+        from . import oom_diag
         from .streams import preview_frame
         weight = self.decoder[1].weight
         shapes = self.shapes_of()
         rows, cols = parse_preview_grid(self.grid_of()) if self.grid_of is not None else (1, 1)
         if not self.temporal:
             try:
-                if (
-                    rows * cols > 1
-                    and shapes is not None
-                    and sample.shape[-1] == shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod())
-                ):
-                    video, _ = shapes.unpack(sample[:1])
-                    if video.shape[2] > 1:
-                        canvas = None
-                        tile_h = tile_w = 0
-                        for cell_idx, idx in enumerate(storyboard_frame_indices(video.shape[2], rows * cols)):
-                            frame = self.decoder(video[:, :, idx].to(weight.device, weight.dtype)).clamp(0, 1)
-                            if canvas is None:
-                                canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols)
-                            _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, STORYBOARD_GAP)
-                        self._last_error = None
-                        return canvas
-                frame = preview_frame(sample, shapes)
-                out = self.decoder(frame.to(weight.device, weight.dtype)).clamp(0, 1)
+                with oom_diag.phase("taeh3_preview"):
+                    if (
+                        rows * cols > 1
+                        and shapes is not None
+                        and sample.shape[-1] == shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod())
+                    ):
+                        video, _ = shapes.unpack(sample[:1])
+                        if video.shape[2] > 1:
+                            canvas = None
+                            tile_h = tile_w = 0
+                            for cell_idx, idx in enumerate(storyboard_frame_indices(video.shape[2], rows * cols)):
+                                frame = self.decoder(video[:, :, idx].to(weight.device, weight.dtype)).clamp(0, 1)
+                                if canvas is None:
+                                    canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols)
+                                _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, STORYBOARD_GAP)
+                            self._last_error = None
+                            return canvas
+                    frame = preview_frame(sample, shapes)
+                    out = self.decoder(frame.to(weight.device, weight.dtype)).clamp(0, 1)
                 self._last_error = None
                 return out
             except ValueError:
                 raise
             except Exception as e:
+                if "out of memory" in str(e).lower() or isinstance(e, getattr(torch, "OutOfMemoryError", ())):
+                    oom_diag.report_if_oom(e, force=True)
                 msg = f"{type(e).__name__}: {e}"
                 if msg != self._last_error:
                     self._last_error = msg
@@ -439,17 +443,20 @@ class PreviewDecoder(nn.Module):
         if shapes is None or sample.shape[-1] != shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod()):
             raise ValueError("[MiniMax H3] the preview latent does not belong to the current H3 generation")
         try:
-            video, _ = shapes.unpack(sample[:1])
-            video = video.to(weight.device, weight.dtype)
-            if rows * cols > 1 and video.shape[2] > 1:
-                out = decode_storyboard(self.decoder, video, rows, cols)
-            else:
-                out = decode_middle(self.decoder, video)
+            with oom_diag.phase("taeh3_preview"):
+                video, _ = shapes.unpack(sample[:1])
+                video = video.to(weight.device, weight.dtype)
+                if rows * cols > 1 and video.shape[2] > 1:
+                    out = decode_storyboard(self.decoder, video, rows, cols)
+                else:
+                    out = decode_middle(self.decoder, video)
             self._last_error = None
             return out
         except ValueError:
             raise
         except Exception as e:
+            if "out of memory" in str(e).lower() or isinstance(e, getattr(torch, "OutOfMemoryError", ())):
+                oom_diag.report_if_oom(e, force=True)
             msg = f"{type(e).__name__}: {e}"
             if msg != self._last_error:
                 self._last_error = msg

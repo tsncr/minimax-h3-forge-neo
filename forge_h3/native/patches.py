@@ -24,6 +24,7 @@ from . import (
     gguf_vision,
     h3_image,
     model,
+    oom_diag,
     ph3,
     platos_key,
     progress,
@@ -593,6 +594,11 @@ def apply() -> None:
         hook_image_data()
     except Exception as e:
         logger.warning(f"[MiniMax H3] could not hook image_data for H3 metadata drop: {e}")
+
+    try:
+        oom_diag.install()
+    except Exception as e:
+        logger.warning(f"[MiniMax H3] could not install OOM diagnostics: {e}")
 
     _applied = True
     print(f"[MiniMax H3] native backend enabled (torch {torch.__version__}, {os.path.basename(model.CONFIG_DIR)})")

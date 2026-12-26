@@ -324,7 +324,15 @@ def low_rank(diffusion_model):
             ),
             None,
         )
-        allow_cache = total_weight_bytes <= cache_budget_bytes(device=dev)
+        budget = cache_budget_bytes(device=dev)
+        allow_cache = total_weight_bytes <= budget
+        _LAST_STATS.clear()
+        _LAST_STATS.update({
+            "layers": len(swapped),
+            "weight_bytes": total_weight_bytes,
+            "cached": allow_cache,
+            "budget_bytes": budget,
+        })
         for _, _, hook in swapped:
             hook.cache_on_device = allow_cache
             if not allow_cache and hook._cache:
@@ -340,3 +348,11 @@ def low_rank(diffusion_model):
         for module, functions, hook in swapped:
             module.weight_function = functions
             hook.active = False
+
+
+_LAST_STATS: dict[str, int | bool] = {}
+
+
+def last_stats() -> dict[str, int | bool]:
+    """Return pure-numeric LoRA cache/streaming stats from the most recent `low_rank` call."""
+    return dict(_LAST_STATS)

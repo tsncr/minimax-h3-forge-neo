@@ -773,7 +773,10 @@ def _upscale_or_copy(video_latent: torch.Tensor, target_h_lat: int, target_w_lat
     """Upscale video_latent via LatentUpscaler3D, or return a float32 CPU copy if already at target size."""
     if video_latent.shape[-2] == target_h_lat and video_latent.shape[-1] == target_w_lat:
         return video_latent.detach().cpu().float().contiguous()
-    return detail.upscale_latent(video_latent, target_h_lat, target_w_lat, upscaler_path)
+    from .native import oom_diag
+
+    with oom_diag.phase("latent_upscale"):
+        return detail.upscale_latent(video_latent, target_h_lat, target_w_lat, upscaler_path)
 
 
 def _select_refine_unet(engine, settings: VideoHiresSettings, base_unet) -> None:
@@ -889,12 +892,15 @@ def _run_single_stage2_refine(
             f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
             f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}"
         )
+        from .native import oom_diag
+
         patches.begin_sampling()
         try:
-            refined = sampler.sample_img2img(
-                p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                steps=s2_steps, image_conditioning=image_cond,
-            )
+            with oom_diag.phase("stage2_refine"):
+                refined = sampler.sample_img2img(
+                    p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
+                    steps=s2_steps, image_conditioning=image_cond,
+                )
         finally:
             patches.end_sampling()
         if continuation_runner.is_interrupted():

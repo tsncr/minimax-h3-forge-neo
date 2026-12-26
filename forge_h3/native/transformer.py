@@ -18,7 +18,7 @@ import torch.nn as nn
 from ..blank_reference import active as blank_active
 from ..blank_reference import blank_split
 from ..contracts import raise_pending_error
-from . import fun_control, half, kernels, lora, progress
+from . import fun_control, half, kernels, lora, oom_diag, progress
 from .dit import (
     SEGMENT_TAG,
     DiTBlock,
@@ -419,19 +419,20 @@ class MiniMaxH3Model(nn.Module):
             tracker.begin(1.0 - t_v, transformer_options.get("sample_sigmas"), len(self.blocks), device)
         controls = [run for run in payload.get("controls", ()) if run.active(float(sigma_v))]
         fallback_latent = payload.get("fallback_latent")
-        if controls:
-            # the Fun ControlNet streams run next to its blocks (native/fun_control.py)
-            h = fun_control.apply_controls(controls, self.blocks, h, t_emb, mod_segments, rope_freqs,
-                                           transformer_options, layout, fallback_latent=fallback_latent)
-        else:
-            for i, block in enumerate(self.blocks):
-                if tracker is not None:
-                    tracker.pace()
-                progress.raise_if_interrupted(fallback_latent)
-                transformer_options["block_index"] = i
-                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options)
-                if tracker is not None:
-                    tracker.block()
+        with oom_diag.phase("dit_blocks"):
+            if controls:
+                # the Fun ControlNet streams run next to its blocks (native/fun_control.py)
+                h = fun_control.apply_controls(controls, self.blocks, h, t_emb, mod_segments, rope_freqs,
+                                               transformer_options, layout, fallback_latent=fallback_latent)
+            else:
+                for i, block in enumerate(self.blocks):
+                    if tracker is not None:
+                        tracker.pace()
+                    progress.raise_if_interrupted(fallback_latent)
+                    transformer_options["block_index"] = i
+                    h = block(h, t_emb, mod_segments, rope_freqs, transformer_options)
+                    if tracker is not None:
+                        tracker.block()
 
         # target streams are single contiguous segments (audio then video, last two; the image model has no audio)
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")

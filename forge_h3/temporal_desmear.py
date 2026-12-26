@@ -783,12 +783,15 @@ def _run_masked_repair_segment(
             f"[MiniMax H3] De-Smear repair: {seg_frames}f at {width}x{height}, {s2_steps} Euler steps, "
             f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
         )
+        from .native import oom_diag
+
         patches.begin_sampling()
         try:
-            refined = sampler.sample_img2img(
-                p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                steps=s2_steps, image_conditioning=image_cond,
-            )
+            with oom_diag.phase("desmear_repair"):
+                refined = sampler.sample_img2img(
+                    p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
+                    steps=s2_steps, image_conditioning=image_cond,
+                )
         finally:
             patches.end_sampling()
             veda_bridge.finish_if_active(generation)
@@ -835,7 +838,10 @@ def desmear_latent(
     dil_str = "/".join(f"{d}x" for d in block_dilations)
     print(f"[MiniMax H3] De-Smear ({settings.mode}): blocks [{dil_str}] ({world_len}f → {dilated_frames}f, {t_dil} tok)")
 
-    expanded = expand_blocks(video_latent, block_dilations, world_len, model_path)
+    from .native import oom_diag
+
+    with oom_diag.phase("desmear_upscale"):
+        expanded = expand_blocks(video_latent, block_dilations, world_len, model_path)
     dilated_v, video_mask = build_video_mask(video_latent, expanded, holds)
     dilated_aud_t = round(dilated_frames / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)
     stretched_a = stretch_audio_latent(audio_latent, holds, dilated_aud_t)

@@ -30,7 +30,7 @@ from ..contracts import (
 )
 from ..frame_line import add as add_frame_line
 from ..resize import area_resize_to, scaled_size
-from . import dit, fun_control, h3_image, pdmd, ph3, progress, sol_vae
+from . import dit, fun_control, h3_image, oom_diag, pdmd, ph3, progress, sol_vae
 from .layout import FRAME_RESCALE
 from .model import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3
 from .streams import Generation, stream_shapes
@@ -701,7 +701,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                 else:
                     memory_management.load_models_gpu([video_vae.patcher],
                                                       memory_required=video_decode_memory(generation.shapes))
-                pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
+                with oom_diag.phase("video_vae_decode"):
+                    pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
                 if not finite(pixels):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
@@ -732,7 +733,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                 if capture and not skip_capture:
                     generation.audio_latent = audio.detach().cpu().float()
                 memory_management.load_model_gpu(self.audio_vae.patcher)
-                waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
+                with oom_diag.phase("audio_vae_decode"):
+                    waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
                 generation.waveform = waveform[0].float().cpu()
 
             return generation.frames[:1].mul(2.0).sub(1.0)
