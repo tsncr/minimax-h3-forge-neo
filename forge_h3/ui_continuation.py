@@ -1,9 +1,16 @@
 """The panel's unified Start/End stitching bar, finer continuation accordion, and bar wiring mixin."""
 
+from pathlib import Path
+
 import gradio as gr
 
 from . import extend, keyframes
 from .contracts import GENERATED_SOUNDTRACK, STILL_VARIANTS, H3Error
+
+TRIM_MODE_FIRST = "Keep first half"
+TRIM_MODE_SECOND = "Keep second half (front-trim)"
+TRIM_MODE_EXCISE = "Excise middle (Bridge splice)"
+TRIM_MODES = (TRIM_MODE_FIRST, TRIM_MODE_SECOND, TRIM_MODE_EXCISE)
 
 
 class ContinuationFields:
@@ -156,37 +163,79 @@ class ContinuationFields:
                 elem_id=f"{self.tab}_h3_cont_prompts",
             )
             start_hidden(self.cont_prompts)
-            with gr.Accordion("Trim / Salvage latent (keep first half)", open=False,
+            with gr.Accordion("Trim / Salvage / Splice latent", open=False,
                               elem_id=f"{self.tab}_h3_trim_acc"):
                 gr.Markdown(
-                    "Slice off a bad back half of a `.h3cont` or `.h3full` latent on H3's causal `17k + 5` frame grid. "
-                    "Companion MP4 is trimmed to match when present so stitching stays aligned."
+                    "Trim or splice a `.h3cont` or `.h3full` latent on H3's causal `17k + 5` frame grid "
+                    "(keep first half, front-trim a bad start, or excise a bad middle for 1-click Bridge). "
+                    "Companion MP4s are trimmed to match when present so stitching stays aligned."
                 )
                 self.trim_source = gr.File(
                     file_types=[".safetensors"],
                     label="Latent to trim (.h3cont / .h3full.safetensors)",
                     elem_id=f"{self.tab}_h3_trim_source",
                 )
-                self.trim_frames = gr.Slider(
-                    minimum=extend.MIN_TRIM_FRAMES,
-                    maximum=124,
-                    step=17,
-                    value=56,
-                    label="Keep first N frames (H3 17k+5 grid)",
-                    interactive=False,
-                    elem_id=f"{self.tab}_h3_trim_frames",
+                self.trim_mode = gr.Radio(
+                    list(TRIM_MODES),
+                    value=TRIM_MODE_FIRST,
+                    label="Trim / splice mode",
+                    elem_id=f"{self.tab}_h3_trim_mode",
                 )
-                # Prevent Forge's ui-config.json from caching a stale slider range/value across sessions.
-                self.trim_frames.do_not_save_to_config = True
-                self.trim_preview = gr.Image(
+                self.trim_mode.do_not_save_to_config = True
+                self.trim_filmstrip = gr.Image(
                     type="pil",
                     interactive=False,
-                    label="Cutoff frame (last kept frame)",
-                    height=180,
+                    label="Cut-point filmstrip (17k+5 grid)",
+                    height=220,
                     visible=False,
-                    elem_id=f"{self.tab}_h3_trim_preview",
+                    elem_id=f"{self.tab}_h3_trim_filmstrip",
                 )
-                start_hidden(self.trim_preview)
+                self.trim_filmstrip.do_not_save_to_config = True
+                start_hidden(self.trim_filmstrip)
+                with gr.Row():
+                    self.trim_frames = gr.Slider(
+                        minimum=extend.MIN_TRIM_FRAMES,
+                        maximum=124,
+                        step=17,
+                        value=56,
+                        label="Keep first N frames (H3 17k+5 grid)",
+                        interactive=False,
+                        elem_id=f"{self.tab}_h3_trim_frames",
+                    )
+                    # Prevent Forge's ui-config.json from caching a stale slider range/value across sessions.
+                    self.trim_frames.do_not_save_to_config = True
+                    self.trim_end_frame = gr.Slider(
+                        minimum=17,
+                        maximum=119,
+                        step=17,
+                        value=34,
+                        label="Resume from frame N (front-trim, 17·m)",
+                        interactive=False,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_trim_end_frame",
+                    )
+                    self.trim_end_frame.do_not_save_to_config = True
+                    start_hidden(self.trim_end_frame)
+                with gr.Row():
+                    self.trim_preview = gr.Image(
+                        type="pil",
+                        interactive=False,
+                        label="Cutoff frame (last kept frame)",
+                        height=180,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_trim_preview",
+                    )
+                    start_hidden(self.trim_preview)
+                    self.trim_preview_right = gr.Image(
+                        type="pil",
+                        interactive=False,
+                        label="Resume frame (first kept tail frame)",
+                        height=180,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_trim_preview_right",
+                    )
+                    self.trim_preview_right.do_not_save_to_config = True
+                    start_hidden(self.trim_preview_right)
                 with gr.Row():
                     self.trim_save_btn = gr.Button(
                         "Trim & Save", variant="secondary", elem_id=f"{self.tab}_h3_trim_save"
@@ -194,6 +243,22 @@ class ContinuationFields:
                     self.trim_load_btn = gr.Button(
                         "Trim & Load as Start anchor", variant="primary", elem_id=f"{self.tab}_h3_trim_load"
                     )
+                    self.trim_load_end_btn = gr.Button(
+                        "Trim & Load as End anchor",
+                        variant="secondary",
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_trim_load_end",
+                    )
+                    self.trim_load_end_btn.do_not_save_to_config = True
+                    start_hidden(self.trim_load_end_btn)
+                    self.trim_bridge_btn = gr.Button(
+                        "Excise & Load into Bridge",
+                        variant="primary",
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_trim_bridge",
+                    )
+                    self.trim_bridge_btn.do_not_save_to_config = True
+                    start_hidden(self.trim_bridge_btn)
                 self.trim_status = gr.Markdown("", visible=False, elem_id=f"{self.tab}_h3_trim_status")
                 start_hidden(self.trim_status)
 
@@ -394,92 +459,291 @@ class ContinuationFields:
                 show_progress=False,
             )
 
-        def _trim_preview(file_obj, keep_frames: int):
+        def _norm_trim_mode(mode_val) -> str:
+            return mode_val if mode_val in TRIM_MODES else TRIM_MODE_FIRST
+
+        def _trim_preview_at(file_obj, frame_index: int):
             roots, ffmpeg, taesd_folder = _latent_preview_env()
             return extend.extract_latent_preview_frame(
                 file_obj,
-                frame_index=max(0, int(keep_frames) - 1),
+                frame_index=max(0, int(frame_index)),
                 allowed_roots=roots,
                 ffmpeg=ffmpeg,
                 taesd_folder=taesd_folder,
             )
 
-        def on_trim_source_change(file_obj):
+        def _trim_filmstrip(file_obj):
+            roots, ffmpeg, taesd_folder = _latent_preview_env()
+            sheet, _indices = extend.extract_trim_filmstrip(
+                file_obj,
+                allowed_roots=roots,
+                ffmpeg=ffmpeg,
+                taesd_folder=taesd_folder,
+            )
+            return sheet
+
+        def _trim_visibility(mode: str):
+            is_first = mode == TRIM_MODE_FIRST
+            is_second = mode == TRIM_MODE_SECOND
+            is_excise = mode == TRIM_MODE_EXCISE
+            return is_first, is_second, is_excise
+
+        def _default_trim_values(valid_left: list[int], valid_right: list[int]) -> tuple[int, int]:
+            default_left = valid_left[len(valid_left) // 2] if valid_left else extend.MIN_TRIM_FRAMES
+            default_right = valid_right[len(valid_right) // 2] if valid_right else 17
+            return default_left, default_right
+
+        def _default_excise_pair(valid_left: list[int], valid_right: list[int]) -> tuple[int, int] | None:
+            if not valid_left or not valid_right:
+                return None
+            pick_left = valid_left[len(valid_left) // 3]
+            after = [r for r in valid_right if r > pick_left]
+            if after:
+                return pick_left, after[len(after) // 2]
+            for left_f in valid_left:
+                after = [r for r in valid_right if r > left_f]
+                if after:
+                    return left_f, after[0]
+            return None
+
+        def _clamp_choice(raw_val, valid: list[int], fallback: int) -> int:
+            try:
+                candidate = int(raw_val)
+            except (TypeError, ValueError):
+                return fallback
+            return candidate if candidate in valid else fallback
+
+        def _format_saved_basenames(*paths: str) -> str:
+            names = [f"`{Path(p).name}`" for p in paths if p]
+            return f"Saved {', '.join(names)}" if names else "Saved."
+
+        def _trim_status_msg(summary, mode: str, keep: int, end_start: int) -> str:
+            src_info = f"Source: {summary.width}×{summary.height}, {summary.frames}f ({summary.frames / 24.0:.2f} s)"
+            if mode == TRIM_MODE_SECOND:
+                tail_len = max(0, summary.frames - end_start)
+                return (
+                    f"{src_info} → drop first **{end_start}f**, keep tail **{tail_len}f** "
+                    f"({tail_len / 24.0:.2f} s)"
+                )
+            if mode == TRIM_MODE_EXCISE:
+                if end_start <= keep:
+                    return (
+                        f"⚠️ {src_info} — Resume frame (**{end_start}f**) must be greater than "
+                        f"cut start (**{keep}f**)."
+                    )
+                right_len = max(0, summary.frames - end_start)
+                gap = end_start - keep
+                return (
+                    f"{src_info} → Left **{keep}f** + Right **{right_len}f** "
+                    f"(excise **[{keep}, {end_start})**, {gap}f / {gap / 24.0:.2f} s)"
+                )
+            return f"{src_info} → keeping first **{keep}f** ({keep / 24.0:.2f} s)"
+
+        def _trim_controls_for(
+            file_obj,
+            mode_val,
+            *,
+            keep_val=None,
+            end_val=None,
+            refresh_filmstrip: bool = False,
+        ):
+            mode = _norm_trim_mode(mode_val)
+            is_first, is_second, is_excise = _trim_visibility(mode)
+            show_left_ctrl = is_first or is_excise
+            show_right_ctrl = is_second or is_excise
+            left_label = "Keep left up to frame N (17k+5)" if is_excise else "Keep first N frames (H3 17k+5 grid)"
+            right_label = (
+                "Resume right from frame N (17·m)"
+                if is_excise
+                else "Keep tail starting at frame N (17·m)"
+            )
+            left_prev_label = "Left cutoff frame (last kept left frame)" if is_excise else "Cutoff frame (last kept frame)"
+            right_prev_label = (
+                "Resume frame (first kept tail frame)"
+                if is_excise
+                else "First kept tail frame"
+            )
+            film_update = gr.update(value=None, visible=False) if refresh_filmstrip else gr.update()
+
+            def _empty_or_err(msg: str = "", show_status: bool = False):
+                return (
+                    gr.update(interactive=False, visible=show_left_ctrl, label=left_label),
+                    gr.update(interactive=False, visible=show_right_ctrl, label=right_label),
+                    film_update,
+                    gr.update(value=None, visible=False, label=left_prev_label),
+                    gr.update(value=None, visible=False, label=right_prev_label),
+                    gr.update(visible=True),
+                    gr.update(visible=is_first or is_second),
+                    gr.update(visible=is_second),
+                    gr.update(visible=is_excise),
+                    gr.update(value=msg, visible=show_status),
+                )
+
+            if not extend.extract_file_path(file_obj):
+                return _empty_or_err("", False)
+            try:
+                summary = extend.inspect_checkpoint(file_obj)
+            except H3Error as exc:
+                return _empty_or_err(f"⚠️ {exc}", True)
+
+            valid_left = extend.valid_trim_frame_counts(summary.frames)
+            valid_right = extend.valid_front_trim_starts(summary.frames)
+            if refresh_filmstrip:
+                sheet = _trim_filmstrip(file_obj)
+                film_update = gr.update(value=sheet, visible=sheet is not None)
+
+            default_left, default_right = _default_trim_values(valid_left, valid_right)
+            if is_excise:
+                pair = _default_excise_pair(valid_left, valid_right)
+                if pair is None:
+                    return (
+                        gr.update(interactive=False, visible=True, label=left_label),
+                        gr.update(interactive=False, visible=True, label=right_label),
+                        film_update,
+                        gr.update(value=None, visible=False, label=left_prev_label),
+                        gr.update(value=None, visible=False, label=right_prev_label),
+                        gr.update(visible=True),
+                        gr.update(visible=False),
+                        gr.update(visible=False),
+                        gr.update(visible=True),
+                        gr.update(
+                            value=f"Latent is too short ({summary.frames}f) to excise a middle segment (minimum 56f).",
+                            visible=True,
+                        ),
+                    )
+                default_left, default_right = pair
+
+            if is_first and not valid_left:
+                return _empty_or_err(f"Already minimum length ({summary.frames}f) — nothing to trim.", True)
+            if is_second and not valid_right:
+                return _empty_or_err(f"Already minimum length ({summary.frames}f) — nothing to front-trim.", True)
+
+            keep = _clamp_choice(keep_val, valid_left, default_left) if valid_left else default_left
+            end_start = _clamp_choice(end_val, valid_right, default_right) if valid_right else default_right
+            if is_excise:
+                if keep_val is None and end_val is None:
+                    keep, end_start = default_left, default_right
+                elif end_start <= keep:
+                    after = [r for r in valid_right if r > keep]
+                    if after:
+                        end_start = after[0]
+                    else:
+                        keep, end_start = default_left, default_right
+
+            left_slider = (
+                gr.update(
+                    minimum=valid_left[0],
+                    maximum=valid_left[-1],
+                    step=17,
+                    value=keep,
+                    interactive=True,
+                    visible=show_left_ctrl,
+                    label=left_label,
+                )
+                if valid_left
+                else gr.update(interactive=False, visible=show_left_ctrl, label=left_label)
+            )
+            right_slider = (
+                gr.update(
+                    minimum=valid_right[0],
+                    maximum=valid_right[-1],
+                    step=17,
+                    value=end_start,
+                    interactive=True,
+                    visible=show_right_ctrl,
+                    label=right_label,
+                )
+                if valid_right
+                else gr.update(interactive=False, visible=show_right_ctrl, label=right_label)
+            )
+
+            left_img = _trim_preview_at(file_obj, max(0, keep - 1)) if show_left_ctrl else None
+            right_img = _trim_preview_at(file_obj, max(0, end_start)) if show_right_ctrl else None
+            msg = _trim_status_msg(summary, mode, keep, end_start)
+            return (
+                left_slider,
+                right_slider,
+                film_update,
+                gr.update(value=left_img, visible=left_img is not None, label=left_prev_label),
+                gr.update(value=right_img, visible=right_img is not None, label=right_prev_label),
+                gr.update(visible=True),
+                gr.update(visible=is_first or is_second),
+                gr.update(visible=is_second),
+                gr.update(visible=is_excise),
+                gr.update(value=msg, visible=True),
+            )
+
+        def on_trim_source_change(file_obj, mode_val):
+            return _trim_controls_for(file_obj, mode_val, refresh_filmstrip=True)
+
+        def on_trim_mode_change(file_obj, mode_val, keep_frames, end_frame):
+            return _trim_controls_for(
+                file_obj,
+                mode_val,
+                keep_val=keep_frames,
+                end_val=end_frame,
+                refresh_filmstrip=False,
+            )
+
+        def on_trim_sliders_change(file_obj, mode_val, keep_frames, end_frame):
             if not extend.extract_file_path(file_obj):
                 return (
-                    gr.update(interactive=False),
+                    gr.update(value=None, visible=False),
                     gr.update(value=None, visible=False),
                     gr.update(value="", visible=False),
                 )
             try:
                 summary = extend.inspect_checkpoint(file_obj)
-            except H3Error as exc:
-                return (
-                    gr.update(interactive=False),
-                    gr.update(value=None, visible=False),
-                    gr.update(value=f"⚠️ {exc}", visible=True),
-                )
-            valid = extend.valid_trim_frame_counts(summary.frames)
-            if not valid:
-                return (
-                    gr.update(interactive=False),
-                    gr.update(value=None, visible=False),
-                    gr.update(
-                        value=f"Already minimum length ({summary.frames}f) — nothing to trim.",
-                        visible=True,
-                    ),
-                )
-            default_keep = valid[len(valid) // 2]
-            img = _trim_preview(file_obj, default_keep)
-            msg = (
-                f"Source: {summary.width}×{summary.height}, {summary.frames}f "
-                f"({summary.frames / 24.0:.2f} s) → keeping first **{default_keep}f** "
-                f"({default_keep / 24.0:.2f} s)"
-            )
+                keep = int(keep_frames)
+                end_start = int(end_frame)
+            except (H3Error, TypeError, ValueError):
+                return gr.update(), gr.update(), gr.update()
+            mode = _norm_trim_mode(mode_val)
+            is_first, is_second, is_excise = _trim_visibility(mode)
+            left_img = _trim_preview_at(file_obj, max(0, keep - 1)) if (is_first or is_excise) else None
+            right_img = _trim_preview_at(file_obj, max(0, end_start)) if (is_second or is_excise) else None
+            msg = _trim_status_msg(summary, mode, keep, end_start)
             return (
-                gr.update(minimum=valid[0], maximum=valid[-1], step=17, value=default_keep, interactive=True),
-                gr.update(value=img, visible=img is not None),
+                gr.update(value=left_img, visible=left_img is not None),
+                gr.update(value=right_img, visible=right_img is not None),
                 gr.update(value=msg, visible=True),
             )
 
-        def on_trim_frames_change(file_obj, keep_frames):
-            if not extend.extract_file_path(file_obj):
-                return gr.update(value=None, visible=False), gr.update(value="", visible=False)
-            try:
-                summary = extend.inspect_checkpoint(file_obj)
-                keep = int(keep_frames)
-            except (H3Error, TypeError, ValueError):
-                return gr.update(), gr.update()
-            img = _trim_preview(file_obj, keep)
-            msg = (
-                f"Source: {summary.width}×{summary.height}, {summary.frames}f "
-                f"({summary.frames / 24.0:.2f} s) → keeping first **{keep}f** "
-                f"({keep / 24.0:.2f} s)"
-            )
-            return gr.update(value=img, visible=img is not None), gr.update(value=msg, visible=True)
-
-        def _do_trim(file_obj, keep_frames):
-            from pathlib import Path
-
+        def _do_trim_single(file_obj, mode_val, keep_frames, end_frame):
             roots, ffmpeg, _taesd = _latent_preview_env()
-            saved_ckpt, saved_mp4 = extend.trim_checkpoint(
-                file_obj, int(keep_frames), allowed_roots=roots, ffmpeg=ffmpeg
-            )
-            parts = [f"`{Path(saved_ckpt).name}`"]
-            if saved_mp4:
-                parts.append(f"`{Path(saved_mp4).name}`")
-            return saved_ckpt, f"Saved {', '.join(parts)}"
+            mode = _norm_trim_mode(mode_val)
+            if mode == TRIM_MODE_SECOND:
+                saved_ckpt, saved_mp4 = extend.trim_checkpoint_tail(
+                    file_obj, int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg
+                )
+            else:
+                saved_ckpt, saved_mp4 = extend.trim_checkpoint(
+                    file_obj, int(keep_frames), allowed_roots=roots, ffmpeg=ffmpeg
+                )
+            return saved_ckpt, _format_saved_basenames(saved_ckpt, saved_mp4)
 
-        def on_trim_save(file_obj, keep_frames):
+        def _do_excise(file_obj, keep_frames, end_frame):
+            roots, ffmpeg, _taesd = _latent_preview_env()
+            (left_ckpt, left_mp4), (right_ckpt, right_mp4) = extend.excise_checkpoint_middle(
+                file_obj, int(keep_frames), int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg
+            )
+            msg = _format_saved_basenames(left_ckpt, left_mp4, right_ckpt, right_mp4)
+            return left_ckpt, right_ckpt, msg
+
+        def on_trim_save(file_obj, mode_val, keep_frames, end_frame):
             try:
-                _saved_ckpt, msg = _do_trim(file_obj, keep_frames)
+                mode = _norm_trim_mode(mode_val)
+                if mode == TRIM_MODE_EXCISE:
+                    _left, _right, msg = _do_excise(file_obj, keep_frames, end_frame)
+                else:
+                    _saved_ckpt, msg = _do_trim_single(file_obj, mode, keep_frames, end_frame)
                 return gr.update(value=f"✅ {msg}", visible=True)
             except (H3Error, TypeError, ValueError) as exc:
                 return gr.update(value=f"⚠️ {exc}", visible=True)
 
-        def on_trim_load(file_obj, keep_frames):
+        def on_trim_load(file_obj, mode_val, keep_frames, end_frame):
             try:
-                saved_ckpt, msg = _do_trim(file_obj, keep_frames)
+                saved_ckpt, msg = _do_trim_single(file_obj, mode_val, keep_frames, end_frame)
                 return (
                     gr.update(value=f"✅ {msg} — loaded into Start anchor.", visible=True),
                     gr.update(value=extend.ANCHOR_LATENT),
@@ -492,30 +756,96 @@ class ContinuationFields:
                     gr.update(),
                 )
 
+        def on_trim_load_end(file_obj, mode_val, keep_frames, end_frame):
+            try:
+                saved_ckpt, msg = _do_trim_single(file_obj, mode_val, keep_frames, end_frame)
+                return (
+                    gr.update(value=f"✅ {msg} — loaded into End anchor.", visible=True),
+                    gr.update(value=extend.ANCHOR_LATENT),
+                    saved_ckpt,
+                )
+            except (H3Error, TypeError, ValueError) as exc:
+                return (
+                    gr.update(value=f"⚠️ {exc}", visible=True),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        def on_trim_bridge(file_obj, keep_frames, end_frame):
+            try:
+                left_ckpt, right_ckpt, msg = _do_excise(file_obj, keep_frames, end_frame)
+                return (
+                    gr.update(value=f"✅ {msg} — loaded into Bridge (Start + End anchors).", visible=True),
+                    gr.update(value=extend.ANCHOR_LATENT),
+                    left_ckpt,
+                    gr.update(value=extend.ANCHOR_LATENT),
+                    right_ckpt,
+                )
+            except (H3Error, TypeError, ValueError) as exc:
+                return (
+                    gr.update(value=f"⚠️ {exc}", visible=True),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        trim_ctrl_outputs = [
+            self.trim_frames,
+            self.trim_end_frame,
+            self.trim_filmstrip,
+            self.trim_preview,
+            self.trim_preview_right,
+            self.trim_save_btn,
+            self.trim_load_btn,
+            self.trim_load_end_btn,
+            self.trim_bridge_btn,
+            self.trim_status,
+        ]
         self.trim_source.change(
             on_trim_source_change,
-            inputs=[self.trim_source],
-            outputs=[self.trim_frames, self.trim_preview, self.trim_status],
+            inputs=[self.trim_source, self.trim_mode],
+            outputs=trim_ctrl_outputs,
             queue=False,
             show_progress=False,
         )
-        self.trim_frames.change(
-            on_trim_frames_change,
-            inputs=[self.trim_source, self.trim_frames],
-            outputs=[self.trim_preview, self.trim_status],
+        self.trim_mode.change(
+            on_trim_mode_change,
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+            outputs=trim_ctrl_outputs,
             queue=False,
             show_progress=False,
         )
+        for slider in (self.trim_frames, self.trim_end_frame):
+            slider.change(
+                on_trim_sliders_change,
+                inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+                outputs=[self.trim_preview, self.trim_preview_right, self.trim_status],
+                queue=False,
+                show_progress=False,
+            )
         self.trim_save_btn.click(
             on_trim_save,
-            inputs=[self.trim_source, self.trim_frames],
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
             outputs=[self.trim_status],
             queue=False,
         )
         self.trim_load_btn.click(
             on_trim_load,
-            inputs=[self.trim_source, self.trim_frames],
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
             outputs=[self.trim_status, self.start_mode, self.cont_from],
+            queue=False,
+        )
+        self.trim_load_end_btn.click(
+            on_trim_load_end,
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+            outputs=[self.trim_status, self.end_mode, self.cont_to],
+            queue=False,
+        )
+        self.trim_bridge_btn.click(
+            on_trim_bridge,
+            inputs=[self.trim_source, self.trim_frames, self.trim_end_frame],
+            outputs=[self.trim_status, self.start_mode, self.cont_from, self.end_mode, self.cont_to],
             queue=False,
         )
 

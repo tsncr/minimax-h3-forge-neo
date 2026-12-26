@@ -1900,6 +1900,19 @@ def valid_trim_frame_counts(total_frames: int) -> list[int]:
     return out
 
 
+def valid_front_trim_starts(total_frames: int) -> list[int]:
+    """Return all phase-aligned front-trim start offsets `17*m` (`m >= 1`) yielding a valid `17k + 5` tail `>= 22f`."""
+    total = int(total_frames)
+    if total < MIN_TRIM_FRAMES + 17 or (total - 5) % 17 != 0:
+        return []
+    out = []
+    drop = 17
+    while total - drop >= MIN_TRIM_FRAMES:
+        out.append(drop)
+        drop += 17
+    return out
+
+
 def _trim_window_specs(window_specs, keep_lat_t: int) -> list[dict]:
     trimmed: list[dict] = []
     for spec in window_specs or ():
@@ -1920,6 +1933,31 @@ def _trim_window_specs(window_specs, keep_lat_t: int) -> list[dict]:
             )
         )
     return trimmed
+
+
+def _shift_and_trim_window_specs(window_specs, drop_lat_t: int) -> list[dict]:
+    drop = int(drop_lat_t)
+    shifted: list[dict] = []
+    for spec in window_specs or ():
+        start_lat = int(spec.get("start_lat", 0))
+        end_lat = int(spec.get("end_lat", 0))
+        if end_lat <= drop:
+            continue
+        new_start = max(0, start_lat - drop)
+        new_end = end_lat - drop
+        if new_end <= new_start:
+            continue
+        overlap = 0 if new_start == 0 else int(spec.get("overlap_frames", 0) or 0)
+        shifted.append(
+            window_spec_entry(
+                new_start,
+                new_end,
+                overlap_frames=overlap,
+                prompt=str(spec.get("prompt", "") or ""),
+                seed=int(spec.get("seed", 0) or 0),
+            )
+        )
+    return shifted
 
 
 def _trim_base_stem(ckpt: Path, prev_video: Path | None) -> str:
@@ -1959,16 +1997,26 @@ def _pick_trim_output_dir(
     return ckpt_dir
 
 
-def _unique_trim_paths(out_dir: Path, stem: str, keep_frames: int, suffix: str) -> tuple[Path, Path]:
-    base = f"{stem}_trim{keep_frames}f"
+def _unique_tagged_paths(out_dir: Path, stem: str, tag: str, suffix: str) -> tuple[Path, Path]:
+    base = f"{stem}_{tag}"
     idx = 1
     while True:
-        tag = base if idx == 1 else f"{base}_{idx}"
-        out_ckpt = out_dir / f"{tag}{suffix}"
-        out_mp4 = out_dir / f"{tag}.mp4"
+        cur = base if idx == 1 else f"{base}_{idx}"
+        out_ckpt = out_dir / f"{cur}{suffix}"
+        out_mp4 = out_dir / f"{cur}.mp4"
         if not out_ckpt.exists() and not out_mp4.exists():
             return out_ckpt, out_mp4
         idx += 1
+
+
+def _unique_trim_paths(out_dir: Path, stem: str, keep_frames: int, suffix: str) -> tuple[Path, Path]:
+    return _unique_tagged_paths(out_dir, stem, f"trim{keep_frames}f", suffix)
+
+
+def _video_prefix_frames(state: ContinuationState | CheckpointSummary) -> int:
+    if state.is_full or state.total_frames <= state.frames or state.direction == DIRECTION_BACKWARD:
+        return 0
+    return max(0, int(state.total_frames) - int(state.frames))
 
 
 def _default_relative_paths() -> bool:
@@ -1978,6 +2026,116 @@ def _default_relative_paths() -> bool:
         return bool(getattr(shared.opts, "h3_relative_paths", True))
     except Exception:
         return True
+
+
+def _load_trim_context(
+    path_or_file,
+    *,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    action_label: str = "trim",
+) -> tuple[ContinuationState, Path | None, Path, str, str]:
+    raw = extract_file_path(path_or_file)
+    if not raw:
+        raise H3Error(f"Select a .h3cont.safetensors or .h3full.safetensors file to {action_label}.")
+    ckpt = Path(raw)
+    state = load_checkpoint(ckpt)
+    prev_video, _note = resolve_previous_video(state, allowed_roots=allowed_roots)
+    if prev_video is None:
+        prev_video = sibling_video_for(ckpt)
+    out_dir = _pick_trim_output_dir(ckpt, prev_video, output_dir, allowed_roots=allowed_roots)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    suffix = FULL_SUFFIX if state.is_full else SUFFIX
+    stem = _trim_base_stem(ckpt, prev_video)
+    return state, prev_video, out_dir, stem, suffix
+
+
+def _save_sliced_checkpoint(
+    state: ContinuationState,
+    *,
+    video_latent: torch.Tensor,
+    audio_latent: torch.Tensor | None,
+    frames: int,
+    window_specs: list[dict],
+    prev_video: Path | None,
+    out_dir: Path,
+    stem: str,
+    tag: str,
+    suffix: str,
+    trim_mp4_fn,
+    mp4_total_frames: int,
+    allowed_roots=(),
+    relative_paths: bool | None = None,
+    log_label: str = "Trim latent",
+) -> tuple[str, str]:
+    out_ckpt, out_mp4 = _unique_tagged_paths(out_dir, stem, tag, suffix)
+    trimmed_mp4 = ""
+    if prev_video is not None and prev_video.is_file():
+        try:
+            trim_mp4_fn(prev_video, out_mp4)
+            trimmed_mp4 = str(out_mp4)
+        except Exception as exc:
+            print(f"[MiniMax H3] {log_label}: companion MP4 could not be trimmed ({exc}); saving latent only.")
+
+    use_relative = _default_relative_paths() if relative_paths is None else bool(relative_paths)
+    stored_prev = portable_video_path(
+        trimmed_mp4,
+        base_dir=out_ckpt.parent,
+        allowed_roots=allowed_roots,
+        relative=use_relative,
+    )
+    saved_path = save_checkpoint(
+        out_ckpt,
+        video_latent,
+        audio_latent,
+        frames=frames,
+        width=state.width,
+        height=state.height,
+        seed=state.seed,
+        previous_video=stored_prev,
+        window_index=state.window_index,
+        total_frames=(mp4_total_frames if trimmed_mp4 else frames),
+        is_full=state.is_full,
+        window_specs=window_specs,
+        direction=state.direction,
+    )
+    return saved_path, trimmed_mp4
+
+
+def _slice_head_tensors(state: ContinuationState, keep_frames: int) -> tuple[torch.Tensor, torch.Tensor | None, list[dict]]:
+    keep_lat_t = latent_frames(keep_frames)
+    trimmed_video = state.video_latent[:, :, :keep_lat_t].contiguous()
+    trimmed_audio = None
+    if state.audio_latent is not None:
+        keep_aud_t = max(
+            1,
+            min(int(state.audio_latent.shape[-1]), round(keep_frames / float(FPS) * AUDIO_LATENTS_PER_SECOND)),
+        )
+        trimmed_audio = state.audio_latent[:, :, :, :keep_aud_t].contiguous()
+    trimmed_specs = _trim_window_specs(state.window_specs, keep_lat_t)
+    return trimmed_video, trimmed_audio, trimmed_specs
+
+
+def _slice_tail_tensors(state: ContinuationState, start_frame: int) -> tuple[int, torch.Tensor, torch.Tensor | None, list[dict]]:
+    remaining = state.frames - start_frame
+    drop_lat_t = int(state.video_latent.shape[2]) - latent_frames(remaining)
+    if drop_lat_t <= 0 or drop_lat_t % len(FRAME_PER_TOKEN) != 0:
+        raise H3Error(
+            f"Front-trim at frame {start_frame} is not phase-aligned for a {state.frames}f latent "
+            f"(latent drop {drop_lat_t} must be a positive multiple of {len(FRAME_PER_TOKEN)})."
+        )
+    trimmed_video = state.video_latent[:, :, drop_lat_t:].contiguous()
+    validate_video_latent(trimmed_video, "Trimmed tail video latent")
+    trimmed_audio = None
+    if state.audio_latent is not None:
+        total_aud_t = int(state.audio_latent.shape[-1])
+        keep_aud_t = max(1, min(total_aud_t, round(remaining / float(FPS) * AUDIO_LATENTS_PER_SECOND)))
+        drop_aud_t = round(start_frame / float(FPS) * AUDIO_LATENTS_PER_SECOND)
+        # Prevent rounding from starving the tail (e.g. 56f->22f: 93 - 57 = 36 < 37 steps).
+        drop_aud_t = max(0, min(drop_aud_t, total_aud_t - keep_aud_t))
+        trimmed_audio = state.audio_latent[:, :, :, drop_aud_t:].contiguous()
+    trimmed_specs = _shift_and_trim_window_specs(state.window_specs, drop_lat_t)
+    return remaining, trimmed_video, trimmed_audio, trimmed_specs
 
 
 def trim_checkpoint(
@@ -1993,73 +2151,334 @@ def trim_checkpoint(
 
     Returns `(trimmed_latent_path, trimmed_mp4_path)` where `trimmed_mp4_path` is `""` if no MP4 was trimmed.
     """
-    raw = extract_file_path(path_or_file)
-    if not raw:
-        raise H3Error("Select a .h3cont.safetensors or .h3full.safetensors file to trim.")
-    ckpt = Path(raw)
-    state = load_checkpoint(ckpt)
+    state, prev_video, out_dir, stem, suffix = _load_trim_context(
+        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="trim"
+    )
     keep = int(keep_frames)
     valid = valid_trim_frame_counts(state.frames)
     if keep not in valid:
         choices = ", ".join(str(v) for v in valid) if valid else "none (already minimum length)"
         raise H3Error(f"Cannot trim {state.frames}f latent to {keep}f. Valid H3 grid targets: {choices}.")
 
-    keep_lat_t = latent_frames(keep)
-    trimmed_video = state.video_latent[:, :, :keep_lat_t].contiguous()
-    trimmed_audio = None
-    if state.audio_latent is not None:
-        keep_aud_t = max(
-            1,
-            min(int(state.audio_latent.shape[-1]), round(keep / float(FPS) * AUDIO_LATENTS_PER_SECOND)),
-        )
-        trimmed_audio = state.audio_latent[:, :, :, :keep_aud_t].contiguous()
-    trimmed_specs = _trim_window_specs(state.window_specs, keep_lat_t)
+    trimmed_video, trimmed_audio, trimmed_specs = _slice_head_tensors(state, keep)
+    prefix = _video_prefix_frames(state)
+    mp4_keep_frames = max(keep, prefix + keep) if prefix else keep
 
-    prev_video, _note = resolve_previous_video(state, allowed_roots=allowed_roots)
-    if prev_video is None:
-        prev_video = sibling_video_for(ckpt)
+    def _trim_head_mp4(src: Path, dst: Path) -> None:
+        from . import media
 
-    if state.is_full or state.total_frames <= state.frames or state.direction == DIRECTION_BACKWARD:
-        mp4_keep_frames = keep
-    else:
-        mp4_keep_frames = max(keep, (state.total_frames - state.frames) + keep)
+        media.trim_video(src, dst, mp4_keep_frames, ffmpeg=ffmpeg)
 
-    out_dir = _pick_trim_output_dir(ckpt, prev_video, output_dir, allowed_roots=allowed_roots)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    suffix = FULL_SUFFIX if state.is_full else SUFFIX
-    stem = _trim_base_stem(ckpt, prev_video)
-    out_ckpt, out_mp4 = _unique_trim_paths(out_dir, stem, keep, suffix)
-
-    trimmed_mp4 = ""
-    if prev_video is not None and prev_video.is_file():
-        try:
-            from . import media
-
-            media.trim_video(prev_video, out_mp4, mp4_keep_frames, ffmpeg=ffmpeg)
-            trimmed_mp4 = str(out_mp4)
-        except Exception as exc:
-            print(f"[MiniMax H3] Trim latent: companion MP4 could not be trimmed ({exc}); saving latent only.")
-
-    use_relative = _default_relative_paths() if relative_paths is None else bool(relative_paths)
-    stored_prev = portable_video_path(
-        trimmed_mp4,
-        base_dir=out_ckpt.parent,
-        allowed_roots=allowed_roots,
-        relative=use_relative,
-    )
-    saved_path = save_checkpoint(
-        out_ckpt,
-        trimmed_video,
-        trimmed_audio,
+    return _save_sliced_checkpoint(
+        state,
+        video_latent=trimmed_video,
+        audio_latent=trimmed_audio,
         frames=keep,
-        width=state.width,
-        height=state.height,
-        seed=state.seed,
-        previous_video=stored_prev,
-        window_index=state.window_index,
-        total_frames=(mp4_keep_frames if trimmed_mp4 else keep),
-        is_full=state.is_full,
         window_specs=trimmed_specs,
-        direction=state.direction,
+        prev_video=prev_video,
+        out_dir=out_dir,
+        stem=stem,
+        tag=f"trim{keep}f",
+        suffix=suffix,
+        trim_mp4_fn=_trim_head_mp4,
+        mp4_total_frames=mp4_keep_frames,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        log_label="Trim latent",
     )
-    return saved_path, trimmed_mp4
+
+
+def trim_checkpoint_tail(
+    path_or_file,
+    start_frame: int,
+    *,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    relative_paths: bool | None = None,
+) -> tuple[str, str]:
+    """Drop the first `start_frame` frames (`17*m`) from a `.h3cont`/`.h3full` latent, keeping the phase-aligned tail.
+
+    Returns `(trimmed_latent_path, trimmed_mp4_path)` where `trimmed_mp4_path` is `""` if no MP4 was trimmed.
+    """
+    state, prev_video, out_dir, stem, suffix = _load_trim_context(
+        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="front-trim"
+    )
+    start = int(start_frame)
+    valid = valid_front_trim_starts(state.frames)
+    if start not in valid:
+        choices = ", ".join(str(v) for v in valid) if valid else "none (already minimum length)"
+        raise H3Error(f"Cannot front-trim {state.frames}f latent from frame {start}. Valid starts: {choices}.")
+
+    remaining, trimmed_video, trimmed_audio, trimmed_specs = _slice_tail_tensors(state, start)
+    mp4_start = _video_prefix_frames(state) + start
+
+    def _trim_tail_mp4(src: Path, dst: Path) -> None:
+        from . import media
+
+        media.trim_video_range(src, dst, mp4_start, None, ffmpeg=ffmpeg)
+
+    return _save_sliced_checkpoint(
+        state,
+        video_latent=trimmed_video,
+        audio_latent=trimmed_audio,
+        frames=remaining,
+        window_specs=trimmed_specs,
+        prev_video=prev_video,
+        out_dir=out_dir,
+        stem=stem,
+        tag=f"tail{remaining}f",
+        suffix=suffix,
+        trim_mp4_fn=_trim_tail_mp4,
+        mp4_total_frames=remaining,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        log_label="Front-trim latent",
+    )
+
+
+def excise_checkpoint_middle(
+    path_or_file,
+    cut_start: int,
+    cut_end: int,
+    *,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    relative_paths: bool | None = None,
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Excise `[cut_start, cut_end)` from a latent, saving both Left and Right Bridge-ready checkpoints + MP4s.
+
+    Returns `((left_ckpt, left_mp4), (right_ckpt, right_mp4))`.
+    """
+    state, prev_video, out_dir, stem, suffix = _load_trim_context(
+        path_or_file, output_dir=output_dir, allowed_roots=allowed_roots, action_label="excise"
+    )
+    c_start = int(cut_start)
+    c_end = int(cut_end)
+    valid_left = valid_trim_frame_counts(state.frames)
+    valid_right = valid_front_trim_starts(state.frames)
+    if not any(r > left for left in valid_left for r in valid_right):
+        raise H3Error(f"Latent is too short ({state.frames}f) to excise a middle segment (minimum 56f).")
+    if c_start not in valid_left:
+        choices = ", ".join(str(v) for v in valid_left) if valid_left else "none"
+        raise H3Error(f"Invalid cut start ({c_start}f) for {state.frames}f latent. Valid Left cuts: {choices}.")
+    if c_end not in valid_right:
+        choices = ", ".join(str(v) for v in valid_right) if valid_right else "none"
+        raise H3Error(f"Invalid resume frame ({c_end}f) for {state.frames}f latent. Valid Right starts: {choices}.")
+    if c_end <= c_start:
+        raise H3Error(f"Resume frame ({c_end}f) must be greater than cut start ({c_start}f).")
+
+    prefix = _video_prefix_frames(state)
+    left_v, left_a, left_specs = _slice_head_tensors(state, c_start)
+    left_mp4_keep = max(c_start, prefix + c_start) if prefix else c_start
+
+    def _trim_left_mp4(src: Path, dst: Path) -> None:
+        from . import media
+
+        media.trim_video(src, dst, left_mp4_keep, ffmpeg=ffmpeg)
+
+    left_result = _save_sliced_checkpoint(
+        state,
+        video_latent=left_v,
+        audio_latent=left_a,
+        frames=c_start,
+        window_specs=left_specs,
+        prev_video=prev_video,
+        out_dir=out_dir,
+        stem=stem,
+        tag=f"left{c_start}f",
+        suffix=suffix,
+        trim_mp4_fn=_trim_left_mp4,
+        mp4_total_frames=left_mp4_keep,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        log_label="Excise latent (left)",
+    )
+
+    right_frames, right_v, right_a, right_specs = _slice_tail_tensors(state, c_end)
+    right_mp4_start = prefix + c_end
+
+    def _trim_right_mp4(src: Path, dst: Path) -> None:
+        from . import media
+
+        media.trim_video_range(src, dst, right_mp4_start, None, ffmpeg=ffmpeg)
+
+    right_result = _save_sliced_checkpoint(
+        state,
+        video_latent=right_v,
+        audio_latent=right_a,
+        frames=right_frames,
+        window_specs=right_specs,
+        prev_video=prev_video,
+        out_dir=out_dir,
+        stem=stem,
+        tag=f"right{right_frames}f",
+        suffix=suffix,
+        trim_mp4_fn=_trim_right_mp4,
+        mp4_total_frames=right_frames,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        log_label="Excise latent (right)",
+    )
+    return left_result, right_result
+
+
+def _sample_filmstrip_frames(total_frames: int, max_tiles: int) -> list[int]:
+    total = max(1, int(total_frames))
+    last = total - 1
+    candidates = sorted({0, *valid_trim_frame_counts(total), last})
+    cap = max(2, int(max_tiles or 12))
+    if len(candidates) <= cap:
+        return candidates
+    sampled: list[int] = []
+    seen: set[int] = set()
+    for i in range(cap):
+        idx = round(i * (len(candidates) - 1) / (cap - 1))
+        val = candidates[idx]
+        if val not in seen:
+            seen.add(val)
+            sampled.append(val)
+    return sampled
+
+
+def _filmstrip_tiles_from_video(video_path: Path, sampled: list[int], *, prefix: int, ffmpeg: str = ""):
+    try:
+        from . import media
+
+        media.find_ffmpeg(ffmpeg)
+    except Exception:
+        return None
+    tiles = []
+    for frame_idx in sampled:
+        try:
+            img = media.read_frame(video_path, which="first", frame_index=prefix + frame_idx, ffmpeg=ffmpeg)
+        except Exception:
+            return None
+        if img is None:
+            return None
+        tiles.append(img)
+    return tiles
+
+
+def _filmstrip_tiles_from_taeh3(ckpt_path: Path, sampled: list[int], taesd_folder: str):
+    if not taesd_folder:
+        return None
+    try:
+        from PIL import Image
+        from safetensors import safe_open
+
+        from .native import taeh3
+
+        taeh3_path = taeh3.path_in(taesd_folder)
+        if not taeh3_path or not Path(taeh3_path).is_file():
+            return None
+        with safe_open(str(ckpt_path), framework="pt", device="cpu") as reader:
+            if "video_latent" not in reader.keys():
+                return None
+            lat = reader.get_tensor("video_latent").float().cpu()
+        if lat.ndim != 5 or lat.shape[2] < 1:
+            return None
+        with torch.inference_mode(False):
+            model = _TAEH3_PREVIEW_CACHE.get(taeh3_path)
+            if model is None:
+                model = taeh3.load(taeh3_path, lambda: None, device="cpu")
+                _TAEH3_PREVIEW_CACHE.clear()
+                _TAEH3_PREVIEW_CACHE[taeh3_path] = model
+            with torch.no_grad():
+                if getattr(model, "temporal", True):
+                    raw_frames = taeh3._decode_frames_streaming(model.decoder, lat, sampled, start_token=0)
+                    tensors = [frame[0] for frame in raw_frames]
+                else:
+                    tok_cache: dict[int, torch.Tensor] = {}
+                    tensors = []
+                    for idx in sampled:
+                        tok = min(int(lat.shape[2]) - 1, int(idx) // 4)
+                        if tok not in tok_cache:
+                            tok_cache[tok] = model.decoder(lat[:, :, tok]).clamp(0, 1)[0]
+                        tensors.append(tok_cache[tok])
+        tiles = []
+        for frame in tensors:
+            arr = frame.clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
+            tiles.append(Image.fromarray(arr, mode="RGB"))
+        return tiles
+    except Exception:
+        return None
+
+
+def _compose_filmstrip_sheet(tiles: list, sampled: list[int], *, tile_width: int = 224):
+    from PIL import Image, ImageDraw, ImageFont
+
+    if not tiles or len(tiles) != len(sampled):
+        return None
+    tw = max(64, int(tile_width or 224))
+    w0, h0 = tiles[0].size
+    th = max(24, round(tw * h0 / max(1, w0)))
+    cols = min(len(tiles), 6)
+    rows = (len(tiles) + cols - 1) // cols
+    pad = 4
+    sheet_w = cols * tw + (cols + 1) * pad
+    sheet_h = rows * th + (rows + 1) * pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 18, 22))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+    banner_h = min(20, max(14, th // 6))
+
+    for i, (tile, frame_idx) in enumerate(zip(tiles, sampled, strict=True)):
+        row, col = divmod(i, cols)
+        x = pad + col * (tw + pad)
+        y = pad + row * (th + pad)
+        resized = tile.resize((tw, th), resample) if tile.size != (tw, th) else tile
+        sheet.paste(resized, (x, y))
+        draw.rectangle([x, y + th - banner_h, x + tw, y + th], fill=(10, 10, 14))
+        label = f"f{frame_idx} · {frame_idx / float(FPS):.1f}s"
+        draw.text((x + 4, y + th - banner_h + 2), label, fill=(245, 245, 250), font=font)
+    return sheet
+
+
+def extract_trim_filmstrip(
+    path_or_file,
+    *,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    taesd_folder: str = "",
+    max_tiles: int = 12,
+    tile_width: int = 224,
+) -> tuple[object | None, list[int]]:
+    """Build a labeled contact-sheet PIL image sampling `17k + 5` cut points (plus frame 0 and last frame).
+
+    Prefers the companion MP4 via FFmpeg when available; falls back to single-pass token-streaming TAEH3 decode.
+    Returns `(image_or_none, sampled_frame_indices)` and degrades gracefully on missing decoder/video.
+    """
+    try:
+        raw = extract_file_path(path_or_file)
+        if not raw:
+            return None, []
+        ckpt = Path(raw)
+        if not ckpt.is_file():
+            return None, []
+        summary = inspect_checkpoint(ckpt)
+        sampled = _sample_filmstrip_frames(summary.frames, max_tiles=max_tiles)
+        if not sampled:
+            return None, []
+
+        tiles = None
+        video_path, _note = resolve_previous_video(summary, allowed_roots=allowed_roots)
+        if video_path is None:
+            video_path = sibling_video_for(ckpt)
+        if video_path is not None and video_path.is_file():
+            prefix = _video_prefix_frames(summary)
+            tiles = _filmstrip_tiles_from_video(video_path, sampled, prefix=prefix, ffmpeg=ffmpeg)
+
+        if tiles is None and taesd_folder:
+            tiles = _filmstrip_tiles_from_taeh3(ckpt, sampled, taesd_folder)
+
+        if not tiles:
+            return None, []
+        sheet = _compose_filmstrip_sheet(tiles, sampled, tile_width=tile_width)
+        if sheet is None:
+            return None, []
+        return sheet, sampled
+    except Exception:
+        return None, []

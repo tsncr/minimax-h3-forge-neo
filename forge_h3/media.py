@@ -445,6 +445,73 @@ def trim_video(src_path, dst_path, keep_frames: int, *, ffmpeg: str = "") -> Pat
     return target
 
 
+def trim_video_range(
+    src_path,
+    dst_path,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    *,
+    ffmpeg: str = "",
+) -> Path:
+    """Trim an MP4 to `[start_frame, end_frame)` on the 24 fps H3 grid (scaled for 48 fps sources)."""
+    start = int(start_frame)
+    if start < 0:
+        raise H3Error(f"Trim start frame must be >= 0; got {start}.")
+    end: int | None = None
+    if end_frame is not None:
+        end = int(end_frame)
+        if end <= start:
+            raise H3Error(f"Trim end frame ({end}) must be greater than start frame ({start}).")
+    source = Path(src_path).resolve()
+    if not source.is_file():
+        raise H3Error(f"Source video not found: {source.name}")
+    target = Path(dst_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    info = probe_video(source, ffmpeg=ffmpeg)
+    report = _report(source, ffmpeg)
+    fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", report)
+    src_fps = float(fps_match.group(1)) if fps_match else float(FPS)
+    if src_fps <= 0:
+        src_fps = float(FPS)
+    fps_scale = src_fps / float(FPS)
+    v_start = max(0, round(start * fps_scale))
+    v_filter = f"trim=start_frame={v_start}"
+    if end is not None:
+        v_end = max(v_start + 1, round(end * fps_scale))
+        v_filter += f":end_frame={v_end}"
+    v_filter += ",setpts=PTS-STARTPTS"
+    with _scratch_folder(target.parent, ".h3-trim-") as scratch:
+        encoded = scratch / "trimmed.mp4"
+        command = [executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-vf", v_filter]
+        if info.has_audio:
+            start_secs = start / float(FPS)
+            a_filter = f"atrim=start={start_secs:.6f}"
+            if end is not None:
+                end_secs = end / float(FPS)
+                a_filter += f":end={end_secs:.6f}"
+            a_filter += ",asetpts=PTS-STARTPTS"
+            command += ["-af", a_filter, "-c:a", "aac", "-b:a", "192k"]
+        else:
+            command += ["-an"]
+        command += [
+            "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, check=False, timeout=600,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video trim failed: {exc}") from exc
+        if result.returncode != 0 or not encoded.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 video trim failed: " + detail)
+        os.replace(encoded, target)
+    return target
+
+
 def strip_metadata(src_path, dst_path, *, ffmpeg: str = "") -> Path:
     """Losslessly copy an MP4 with all container metadata stripped for share-safe exports."""
     source = Path(src_path).resolve()
