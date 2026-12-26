@@ -287,10 +287,12 @@ def convert_lora(lora: dict) -> tuple[dict, dict]:
 
 def lora_patches(path: str) -> dict:
     """The LoRA as Forge's patch dict for the extension's DiT."""
+    import torch
     from backend.patcher.lora import load_lora
     from backend.utils import load_torch_file
 
-    converted, key_map = convert_lora(load_torch_file(path))
+    with torch.inference_mode(False):
+        converted, key_map = convert_lora(load_torch_file(path))
     patches, unmatched = load_lora(converted, key_map)
     if unmatched:
         print(f"[MiniMax H3] Regenerate 2K LoRA: {len(unmatched)} tensors not used")
@@ -370,20 +372,24 @@ def _upscaler_model(path: str):
         device = memory_management.get_torch_device()
         use_bf16 = getattr(memory_management, "should_use_bf16", lambda *a, **k: False)(device)
         dtype = torch.bfloat16 if use_bf16 else torch.float16
-        model = latent_upscaler.build(load_torch_file(path), dtype)
-        _upscaler.update(path=path, patcher=ModelPatcher(model, load_device=device,
-                                                         offload_device=memory_management.unet_offload_device()))
+        with torch.inference_mode(False):
+            model = latent_upscaler.build(load_torch_file(path), dtype)
+            patcher = ModelPatcher(model, load_device=device,
+                                   offload_device=memory_management.unet_offload_device())
+        _upscaler.update(path=path, patcher=patcher)
     return _upscaler["patcher"]
 
 
 def upscale_latent(latent, height: int, width: int, path: str):
     """A phase-1 DiT latent [1, 24, 1, h, w] doubled to [1, 24, 1, height, width] (latent cells), on the CPU."""
+    import torch
     from backend import memory_management
 
     from .native import latent_upscaler
     patcher = _upscaler_model(path)
     model = patcher.model
-    memory_management.load_models_gpu([patcher], memory_required=latent_upscaler.working_memory(
-        latent.shape, height, width, model.conv_in.weight.dtype))
+    with torch.inference_mode(False):
+        memory_management.load_models_gpu([patcher], memory_required=latent_upscaler.working_memory(
+            latent.shape, height, width, model.conv_in.weight.dtype))
     device = model.conv_in.weight.device
     return latent_upscaler.upscale(model, latent.to(device), height, width).cpu()

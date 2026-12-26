@@ -274,6 +274,26 @@ class LatentUpscalerTests(unittest.TestCase):
         built = latent_upscaler.build(model.state_dict(), torch.float32)
         self.assertFalse(built.training)
 
+    def test_build_inside_inference_mode_survives_external_move(self):
+        from forge_h3.native import latent_upscaler
+        torch.manual_seed(0)
+        model = latent_upscaler.LatentUpscaler3D(channels=32, blocks=2).eval()
+        for p in model.parameters():
+            torch.nn.init.normal_(p, std=0.02)
+        with torch.inference_mode():
+            inf_sd = {k: v.clone() for k, v in model.state_dict().items()}
+            built = latent_upscaler.build(inf_sd, torch.bfloat16)
+        for p in built.parameters():
+            self.assertFalse(p.is_inference())
+            _ = p._version
+        built.to(dtype=torch.float32)
+        built.to(dtype=torch.bfloat16)
+        out = latent_upscaler.upscale(built, torch.randn(1, 24, 1, 4, 6), 8, 12)
+        self.assertEqual(tuple(out.shape), (1, 24, 1, 8, 12))
+        self.assertFalse(out.is_inference())
+        with torch.no_grad():
+            out += 0.0
+
 
 class FakeSampler:
     """Forge's KDiffusionSampler as far as the passes call it."""

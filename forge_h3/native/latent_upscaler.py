@@ -126,7 +126,7 @@ def _channel_stats(latent):
     return mean, std
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def upscale(model: LatentUpscaler3D, latent: torch.Tensor, height: int, width: int) -> torch.Tensor:
     """A DiT latent [B, 24, T, h, w] enlarged to [B, 24, T, height, width] (latent cells), in float32 on its device."""
     latent = latent.float()
@@ -139,10 +139,15 @@ def build(state_dict: dict, dtype=torch.bfloat16) -> LatentUpscaler3D:
     """The upscaler with the file's weights (its width and depth read from them), in eval mode."""
     channels = int(state_dict["conv_in.weight"].shape[0])
     blocks = len({key.split(".")[1] for key in state_dict if key.startswith("in_blocks.") and ".emb_layers." in key})
-    with torch.device("meta"):
-        model = LatentUpscaler3D(channels=channels, blocks=blocks)
-    model.load_state_dict({k: v.to(dtype) for k, v in state_dict.items()}, assign=True, strict=True)
-    return model.eval().requires_grad_(False)
+    with torch.inference_mode(False):
+        with torch.device("meta"):
+            model = LatentUpscaler3D(channels=channels, blocks=blocks)
+        model.load_state_dict(
+            {k: v.clone().to(dtype) if v.is_inference() else v.to(dtype) for k, v in state_dict.items()},
+            assign=True,
+            strict=True,
+        )
+        return model.eval().requires_grad_(False)
 
 
 def working_memory(latent_shape, height: int, width: int, dtype=torch.bfloat16) -> int:
