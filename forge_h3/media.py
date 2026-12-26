@@ -399,3 +399,47 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
             raise GenerationCancelled("H3 stitch cancelled.")
         os.replace(encoded, target)
     return str(target)
+
+
+def trim_video(src_path, dst_path, keep_frames: int, *, ffmpeg: str = "") -> Path:
+    """Trim an MP4 cleanly to the first `keep_frames` (on the 24 fps H3 grid, scaled for 48 fps sources)."""
+    keep = int(keep_frames)
+    if keep < 1:
+        raise H3Error(f"Trim frame count must be >= 1; got {keep}.")
+    source = Path(src_path).resolve()
+    if not source.is_file():
+        raise H3Error(f"Source video not found: {source.name}")
+    target = Path(dst_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    info = probe_video(source, ffmpeg=ffmpeg)
+    report = _report(source, ffmpeg)
+    fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", report)
+    src_fps = float(fps_match.group(1)) if fps_match else float(FPS)
+    if src_fps <= 0:
+        src_fps = float(FPS)
+    out_vframes = max(1, round(keep * src_fps / float(FPS)))
+    keep_secs = keep / float(FPS)
+    with _scratch_folder(target.parent, ".h3-trim-") as scratch:
+        encoded = scratch / "trimmed.mp4"
+        command = [executable, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+        if info.has_audio:
+            command += ["-af", f"atrim=end={keep_secs:.6f},asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            command += ["-an"]
+        command += [
+            "-frames:v", str(out_vframes), "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, check=False, timeout=600,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video trim failed: {exc}") from exc
+        if result.returncode != 0 or not encoded.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 video trim failed: " + detail)
+        os.replace(encoded, target)
+    return target

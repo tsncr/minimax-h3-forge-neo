@@ -156,6 +156,46 @@ class ContinuationFields:
                 elem_id=f"{self.tab}_h3_cont_prompts",
             )
             start_hidden(self.cont_prompts)
+            with gr.Accordion("Trim / Salvage latent (keep first half)", open=False,
+                              elem_id=f"{self.tab}_h3_trim_acc"):
+                gr.Markdown(
+                    "Slice off a bad back half of a `.h3cont` or `.h3full` latent on H3's causal `17k + 5` frame grid. "
+                    "Companion MP4 is trimmed to match when present so stitching stays aligned."
+                )
+                self.trim_source = gr.File(
+                    file_types=[".safetensors"],
+                    label="Latent to trim (.h3cont / .h3full.safetensors)",
+                    elem_id=f"{self.tab}_h3_trim_source",
+                )
+                self.trim_frames = gr.Slider(
+                    minimum=extend.MIN_TRIM_FRAMES,
+                    maximum=124,
+                    step=17,
+                    value=56,
+                    label="Keep first N frames (H3 17k+5 grid)",
+                    interactive=False,
+                    elem_id=f"{self.tab}_h3_trim_frames",
+                )
+                # Prevent Forge's ui-config.json from caching a stale slider range/value across sessions.
+                self.trim_frames.do_not_save_to_config = True
+                self.trim_preview = gr.Image(
+                    type="pil",
+                    interactive=False,
+                    label="Cutoff frame (last kept frame)",
+                    height=180,
+                    visible=False,
+                    elem_id=f"{self.tab}_h3_trim_preview",
+                )
+                start_hidden(self.trim_preview)
+                with gr.Row():
+                    self.trim_save_btn = gr.Button(
+                        "Trim & Save", variant="secondary", elem_id=f"{self.tab}_h3_trim_save"
+                    )
+                    self.trim_load_btn = gr.Button(
+                        "Trim & Load as Start anchor", variant="primary", elem_id=f"{self.tab}_h3_trim_load"
+                    )
+                self.trim_status = gr.Markdown("", visible=False, elem_id=f"{self.tab}_h3_trim_status")
+                start_hidden(self.trim_status)
 
     @property
     def continuation_inputs(self):
@@ -353,6 +393,131 @@ class ContinuationFields:
                 queue=False,
                 show_progress=False,
             )
+
+        def _trim_preview(file_obj, keep_frames: int):
+            roots, ffmpeg, taesd_folder = _latent_preview_env()
+            return extend.extract_latent_preview_frame(
+                file_obj,
+                frame_index=max(0, int(keep_frames) - 1),
+                allowed_roots=roots,
+                ffmpeg=ffmpeg,
+                taesd_folder=taesd_folder,
+            )
+
+        def on_trim_source_change(file_obj):
+            if not extend.extract_file_path(file_obj):
+                return (
+                    gr.update(interactive=False),
+                    gr.update(value=None, visible=False),
+                    gr.update(value="", visible=False),
+                )
+            try:
+                summary = extend.inspect_checkpoint(file_obj)
+            except H3Error as exc:
+                return (
+                    gr.update(interactive=False),
+                    gr.update(value=None, visible=False),
+                    gr.update(value=f"⚠️ {exc}", visible=True),
+                )
+            valid = extend.valid_trim_frame_counts(summary.frames)
+            if not valid:
+                return (
+                    gr.update(interactive=False),
+                    gr.update(value=None, visible=False),
+                    gr.update(
+                        value=f"Already minimum length ({summary.frames}f) — nothing to trim.",
+                        visible=True,
+                    ),
+                )
+            default_keep = valid[len(valid) // 2]
+            img = _trim_preview(file_obj, default_keep)
+            msg = (
+                f"Source: {summary.width}×{summary.height}, {summary.frames}f "
+                f"({summary.frames / 24.0:.2f} s) → keeping first **{default_keep}f** "
+                f"({default_keep / 24.0:.2f} s)"
+            )
+            return (
+                gr.update(minimum=valid[0], maximum=valid[-1], step=17, value=default_keep, interactive=True),
+                gr.update(value=img, visible=img is not None),
+                gr.update(value=msg, visible=True),
+            )
+
+        def on_trim_frames_change(file_obj, keep_frames):
+            if not extend.extract_file_path(file_obj):
+                return gr.update(value=None, visible=False), gr.update(value="", visible=False)
+            try:
+                summary = extend.inspect_checkpoint(file_obj)
+                keep = int(keep_frames)
+            except (H3Error, TypeError, ValueError):
+                return gr.update(), gr.update()
+            img = _trim_preview(file_obj, keep)
+            msg = (
+                f"Source: {summary.width}×{summary.height}, {summary.frames}f "
+                f"({summary.frames / 24.0:.2f} s) → keeping first **{keep}f** "
+                f"({keep / 24.0:.2f} s)"
+            )
+            return gr.update(value=img, visible=img is not None), gr.update(value=msg, visible=True)
+
+        def _do_trim(file_obj, keep_frames):
+            from pathlib import Path
+
+            roots, ffmpeg, _taesd = _latent_preview_env()
+            saved_ckpt, saved_mp4 = extend.trim_checkpoint(
+                file_obj, int(keep_frames), allowed_roots=roots, ffmpeg=ffmpeg
+            )
+            parts = [f"`{Path(saved_ckpt).name}`"]
+            if saved_mp4:
+                parts.append(f"`{Path(saved_mp4).name}`")
+            return saved_ckpt, f"Saved {', '.join(parts)}"
+
+        def on_trim_save(file_obj, keep_frames):
+            try:
+                _saved_ckpt, msg = _do_trim(file_obj, keep_frames)
+                return gr.update(value=f"✅ {msg}", visible=True)
+            except (H3Error, TypeError, ValueError) as exc:
+                return gr.update(value=f"⚠️ {exc}", visible=True)
+
+        def on_trim_load(file_obj, keep_frames):
+            try:
+                saved_ckpt, msg = _do_trim(file_obj, keep_frames)
+                return (
+                    gr.update(value=f"✅ {msg} — loaded into Start anchor.", visible=True),
+                    gr.update(value=extend.ANCHOR_LATENT),
+                    saved_ckpt,
+                )
+            except (H3Error, TypeError, ValueError) as exc:
+                return (
+                    gr.update(value=f"⚠️ {exc}", visible=True),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        self.trim_source.change(
+            on_trim_source_change,
+            inputs=[self.trim_source],
+            outputs=[self.trim_frames, self.trim_preview, self.trim_status],
+            queue=False,
+            show_progress=False,
+        )
+        self.trim_frames.change(
+            on_trim_frames_change,
+            inputs=[self.trim_source, self.trim_frames],
+            outputs=[self.trim_preview, self.trim_status],
+            queue=False,
+            show_progress=False,
+        )
+        self.trim_save_btn.click(
+            on_trim_save,
+            inputs=[self.trim_source, self.trim_frames],
+            outputs=[self.trim_status],
+            queue=False,
+        )
+        self.trim_load_btn.click(
+            on_trim_load,
+            inputs=[self.trim_source, self.trim_frames],
+            outputs=[self.trim_status, self.start_mode, self.cont_from],
+            queue=False,
+        )
 
         watched_bar = [
             self.start_mode, self.end_mode, self.cont_from, self.cont_to, self.cont_save, self.cont_stitch,
