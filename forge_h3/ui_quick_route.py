@@ -168,6 +168,20 @@ class QuickRouteFields:
                     elem_id=f"{self.tab}_h3_route_trim",
                     elem_classes=["h3-quick-route-btn"],
                 )
+                self.route_spot_repair_btn = gr.Button(
+                    "→ Spot-Repair",
+                    size="sm",
+                    scale=0,
+                    min_width=98,
+                    elem_id=f"{self.tab}_h3_route_spot_repair",
+                    elem_classes=["h3-quick-route-btn", "h3-spot-repair-trigger"],
+                )
+            self.spot_repair_badge = gr.Markdown(
+                "",
+                visible=True,
+                elem_id=f"{self.tab}_h3_spot_repair_badge",
+                elem_classes=["h3-spot-repair-badge"],
+            )
             self.quick_route_status = gr.Markdown(
                 "",
                 visible=False,
@@ -175,9 +189,15 @@ class QuickRouteFields:
                 elem_classes=["h3-bar-status", "h3-quick-route-status"],
             )
             start_hidden(self.quick_route_status)
+            with gr.Group(visible=False) as self.spot_repair_sync_group:
+                self.spot_repair_sync_bridge_btn = gr.Button(
+                    "Sync Spot-Repair Bridge",
+                    size="sm",
+                    elem_id=f"{self.tab}_h3_sr_sync_bridge",
+                )
 
     def bind_quick_route(self):
-        """Wire refresh and 1-click routing callbacks without changing `Panel.inputs`."""
+        """Wire refresh, 1-click routing, and hidden Spot-Repair Bridge sync callbacks without changing `Panel.inputs`."""
 
         def refresh_recent(current_value=None):
             return refresh_choices(allowed_video_roots(), current_value)
@@ -193,6 +213,9 @@ class QuickRouteFields:
 
         def route_to_trim(selected=None):
             return route_selected(selected, "trim", allowed_video_roots())
+
+        def sync_spot_repair_bridge():
+            return sync_armed_bridge(self.tab, allowed_video_roots())
 
         quiet = dict(queue=False, show_progress=False)
         self.recent_latent_refresh_btn.click(
@@ -225,6 +248,12 @@ class QuickRouteFields:
             outputs=[self.trim_source, self.quick_route_status],
             **quiet,
         )
+        self.spot_repair_sync_bridge_btn.click(
+            sync_spot_repair_bridge,
+            inputs=[],
+            outputs=[self.start_mode, self.cont_from, self.end_mode, self.cont_to, self.quick_route_status],
+            **quiet,
+        )
         root_block = getattr(gr.context.Context, "root_block", None)
         if root_block is not None:
             root_block.load(
@@ -233,3 +262,61 @@ class QuickRouteFields:
                 outputs=[self.recent_latent_picker],
                 **quiet,
             )
+
+
+def _job_field(job, key: str):
+    if isinstance(job, dict):
+        return job.get(key)
+    return getattr(job, key, None)
+
+
+def _job_mode(job) -> str | None:
+    if isinstance(job, dict):
+        if job.get("mode"):
+            return job.get("mode")
+        spec = job.get("spec")
+        return spec.get("mode") if isinstance(spec, dict) else getattr(spec, "mode", None)
+    spec = getattr(job, "spec", None)
+    if spec is not None and getattr(spec, "mode", None):
+        return spec.mode
+    return getattr(job, "mode", None)
+
+
+def sync_armed_bridge(tab: str, allowed_roots=()) -> tuple:
+    """Load an armed `bridge_bg_lock` Spot-Repair job's anchor checkpoints server-side with basename-only status."""
+    noop = (gr.update(), gr.update(), gr.update(), gr.update())
+    try:
+        from . import spot_repair
+
+        job = spot_repair.get_armed_job(tab)
+    except Exception:
+        return (*noop, gr.update(value="⚠️ No Spot-Repair Bridge job available.", visible=True))
+
+    if not job or _job_mode(job) != "bridge_bg_lock":
+        return (*noop, gr.update())
+
+    left_raw = _job_field(job, "left_ckpt")
+    right_raw = _job_field(job, "right_ckpt")
+    if not left_raw or not right_raw:
+        return (*noop, gr.update(value="⚠️ Armed Bridge job is missing anchor checkpoints.", visible=True))
+
+    roots = list(allowed_roots) if allowed_roots else allowed_video_roots()
+    try:
+        left_path = recent_latents.resolve_recent_latent(left_raw, roots)
+        right_path = recent_latents.resolve_recent_latent(right_raw, roots)
+    except H3Error as exc:
+        return (*noop, gr.update(value=f"⚠️ {exc}", visible=True))
+
+    left_name = Path(left_path).name
+    right_name = Path(right_path).name
+    status = gr.update(
+        value=f"Loaded Spot-Repair Bridge anchors `{left_name}` ↔ `{right_name}`.",
+        visible=True,
+    )
+    return (
+        gr.update(value=extend.ANCHOR_LATENT),
+        left_path,
+        gr.update(value=extend.ANCHOR_LATENT),
+        right_path,
+        status,
+    )

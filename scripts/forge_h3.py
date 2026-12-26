@@ -196,5 +196,14 @@ else:
     script_callbacks.on_before_ui(ui.reset)
     script_callbacks.on_after_component(ui.capture)
     script_callbacks.on_ui_tabs(ui.bind_all)
-    script_callbacks.on_app_started(ui.check_bindings)
+    def _on_app_started(demo=None, app=None, *_args):
+        ui.check_bindings(demo, app)
+        try:
+            from forge_h3 import spot_repair_routes
+
+            spot_repair_routes.register_routes(app)
+        except Exception as e:
+            print(f"[MiniMax H3] could not register Spot-Repair routes: {e}")
+
+    script_callbacks.on_app_started(_on_app_started)
     script_callbacks.on_script_unloaded(ui.reset)
