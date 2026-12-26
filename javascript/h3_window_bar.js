@@ -50,31 +50,164 @@
         return btn;
     }
 
+    const AUTO_REFRESH_COOLDOWN_MS = 1200;
+    const AUTO_REFRESH_DEBOUNCE_MS = 80;
+    const refreshState = new Map();
+    const observedTrimNodes = new WeakSet();
+    const observedAccNodes = new WeakMap();
+    const QUICK_ROUTE_TOOLTIPS = {
+        refresh: "Refresh recent saved H3 latents (.h3full / .h3cont)",
+        start: "Route selected recent latent (or latest saved if blank) to Start anchor",
+        end: "Route selected recent latent (or latest saved if blank) to End anchor",
+        from_latent: "Route selected recent latent (or latest saved if blank) to 2-Stage From latent",
+        trim: "Route selected recent latent (or latest saved if blank) to Trim / Salvage / Splice and open the panel",
+    };
+
+    function getRefreshEntry(tab) {
+        let state = refreshState.get(tab);
+        if (!state) {
+            state = { lastTriggerMs: 0, timer: null, lastStatusText: "" };
+            refreshState.set(tab, state);
+        }
+        return state;
+    }
+
+    function scheduleRecentRefresh(tab) {
+        const state = getRefreshEntry(tab);
+        if (state.timer !== null) {
+            window.clearTimeout(state.timer);
+            state.timer = null;
+        }
+        const elapsed = Date.now() - state.lastTriggerMs;
+        const delay = elapsed >= AUTO_REFRESH_COOLDOWN_MS
+            ? AUTO_REFRESH_DEBOUNCE_MS
+            : Math.max(AUTO_REFRESH_DEBOUNCE_MS, AUTO_REFRESH_COOLDOWN_MS - elapsed);
+        state.timer = window.setTimeout(() => {
+            state.timer = null;
+            const refreshBtn = document.getElementById(`${tab}_h3_recent_refresh`);
+            if (!refreshBtn || refreshBtn.disabled) return;
+            state.lastTriggerMs = Date.now();
+            refreshBtn.click();
+        }, delay);
+    }
+
+    function isAccordionExpanded(acc) {
+        if (!acc) return false;
+        const btn = acc.querySelector(":scope > button.label-wrap");
+        const body = acc.querySelector(":scope > div:not(.label-wrap)");
+        const bodyOpen = body ? window.getComputedStyle(body).display !== "none" : false;
+        return Boolean(
+            (btn && (btn.getAttribute("aria-expanded") === "true" || btn.classList.contains("open")))
+            || acc.classList.contains("open")
+            || bodyOpen
+        );
+    }
+
+    function observeAutoRefreshForTab(tab) {
+        if (typeof window.MutationObserver !== "function") return;
+        const trimStatus = document.getElementById(`${tab}_h3_trim_status`);
+        if (trimStatus && !observedTrimNodes.has(trimStatus)) {
+            observedTrimNodes.add(trimStatus);
+            const state = getRefreshEntry(tab);
+            state.lastStatusText = (trimStatus.textContent || "").trim();
+            const statusObs = new window.MutationObserver(() => {
+                const nextText = (trimStatus.textContent || "").trim();
+                if (!nextText || nextText === state.lastStatusText) return;
+                state.lastStatusText = nextText;
+                scheduleRecentRefresh(tab);
+            });
+            statusObs.observe(trimStatus, { childList: true, subtree: true, characterData: true });
+        }
+        for (const accId of [`${tab}_h3_panel`, `${tab}_h3_trim_acc`]) {
+            const acc = document.getElementById(accId);
+            if (!acc || observedAccNodes.has(acc)) continue;
+            const accState = { open: isAccordionExpanded(acc) };
+            observedAccNodes.set(acc, accState);
+            const accObs = new window.MutationObserver(() => {
+                const nowOpen = isAccordionExpanded(acc);
+                const opened = !accState.open && nowOpen;
+                accState.open = nowOpen;
+                if (opened) {
+                    scheduleRecentRefresh(tab);
+                }
+            });
+            accObs.observe(acc, { attributes: true, attributeFilter: ["class", "open", "aria-expanded"] });
+            const btn = acc.querySelector(":scope > button.label-wrap");
+            if (btn) {
+                accObs.observe(btn, { attributes: true, attributeFilter: ["class", "aria-expanded"] });
+            }
+        }
+    }
+
+    function applyQuickRouteTooltips(tab) {
+        const map = [
+            [`${tab}_h3_recent_refresh`, QUICK_ROUTE_TOOLTIPS.refresh],
+            [`${tab}_h3_route_start`, QUICK_ROUTE_TOOLTIPS.start],
+            [`${tab}_h3_route_end`, QUICK_ROUTE_TOOLTIPS.end],
+            [`${tab}_h3_route_from_latent`, QUICK_ROUTE_TOOLTIPS.from_latent],
+            [`${tab}_h3_route_trim`, QUICK_ROUTE_TOOLTIPS.trim],
+        ];
+        for (const [id, tip] of map) {
+            const btn = document.getElementById(id);
+            if (btn && !btn.title) {
+                btn.title = tip;
+            }
+        }
+    }
+
+    function openTrimAccordions(tab) {
+        ensureAccordionOpen(`${tab}_h3_panel`);
+        ensureAccordionOpen(`${tab}_h3_continuation`);
+        const trimAcc = ensureAccordionOpen(`${tab}_h3_trim_acc`);
+        if (trimAcc) {
+            setTimeout(() => {
+                trimAcc.scrollIntoView({ behavior: "smooth", block: "center" });
+            }, 60);
+        }
+    }
+
     function insertWindowSeparator(textarea) {
         if (!textarea) return;
         const raw = textarea.value || "";
         const trimmed = raw.replace(/\s+$/, "");
-        const next = trimmed ? `${trimmed}\n\n---\n\n` : "";
         if (!trimmed) {
             textarea.focus();
             return;
         }
-        const setter = Object.getOwnPropertyDescriptor(
-            window.HTMLTextAreaElement.prototype,
-            "value"
-        )?.set;
-        if (setter) {
-            setter.call(textarea, next);
-        } else {
-            textarea.value = next;
+        const insertion = "\n\n---\n\n";
+        textarea.focus();
+        textarea.setSelectionRange(trimmed.length, raw.length);
+        let inserted = false;
+        if (typeof document.execCommand === "function") {
+            try {
+                inserted = Boolean(document.execCommand("insertText", false, insertion));
+            } catch {
+                inserted = false;
+            }
         }
-        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        if (!inserted) {
+            if (typeof textarea.setRangeText === "function") {
+                textarea.setRangeText(insertion, trimmed.length, raw.length, "end");
+            } else {
+                const next = `${trimmed}${insertion}`;
+                const setter = Object.getOwnPropertyDescriptor(
+                    window.HTMLTextAreaElement.prototype,
+                    "value"
+                )?.set;
+                if (setter) {
+                    setter.call(textarea, next);
+                } else {
+                    textarea.value = next;
+                }
+            }
+            textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        }
         textarea.dispatchEvent(new Event("change", { bubbles: true }));
         if (typeof window.updateInput === "function") {
             window.updateInput(textarea);
         }
-        textarea.focus();
-        textarea.setSelectionRange(next.length, next.length);
+        const endPos = (textarea.value || "").length;
+        textarea.setSelectionRange(endPos, endPos);
         textarea.scrollTop = textarea.scrollHeight;
     }
 
@@ -183,6 +316,9 @@
 
     function mountTabs() {
         for (const tab of TABS) {
+            applyQuickRouteTooltips(tab);
+            observeAutoRefreshForTab(tab);
+
             const promptWrap = document.getElementById(`${tab}_prompt`);
             if (!promptWrap) continue;
             const textarea = promptWrap.querySelector("textarea");
@@ -220,6 +356,18 @@
             }
             mounted.set(tab, { ...parts, promptBar });
         }
+    }
+
+    if (!window.__h3QuickRouteTrimDelegated) {
+        window.__h3QuickRouteTrimDelegated = true;
+        document.addEventListener("click", (e) => {
+            const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+            if (!target || typeof target.closest !== "function") return;
+            const btn = target.closest("#txt2img_h3_route_trim, #img2img_h3_route_trim");
+            if (!btn || btn.disabled) return;
+            const tab = btn.id.startsWith("img2img_") ? "img2img" : "txt2img";
+            openTrimAccordions(tab);
+        });
     }
 
     function syncAll() {

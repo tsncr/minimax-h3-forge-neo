@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import gradio as gr
@@ -9,12 +10,25 @@ import gradio as gr
 from . import extend, recent_latents, video_hires
 from .contracts import H3Error
 
+EMPTY_PICKER_LABEL = "No recent latents yet — generate a clip or click ↻"
+
 _TARGET_LABELS = {
     "start": "Start anchor",
     "end": "End anchor",
     "from_latent": "From-latent",
     "trim": "Trim",
 }
+
+
+def _dropdown_placeholder_kwarg() -> dict:
+    """Pass `placeholder` only when the active Gradio Dropdown accepts it (safe on Gradio 4.x)."""
+    try:
+        params = inspect.signature(gr.Dropdown.__init__).parameters
+        if "placeholder" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {"placeholder": EMPTY_PICKER_LABEL}
+    except (TypeError, ValueError):
+        pass
+    return {}
 
 
 def allowed_video_roots() -> list[Path]:
@@ -33,11 +47,13 @@ def allowed_video_roots() -> list[Path]:
 def refresh_choices(allowed_roots, current_value: str | None = None, *, limit: int = 20) -> dict:
     """Build a Gradio dropdown update for `recent_latent_picker` keeping valid selection."""
     choices = recent_latents.list_recent_latents(allowed_roots, limit=limit)
+    if not choices:
+        return gr.update(choices=[(EMPTY_PICKER_LABEL, "")], value="")
     valid_values = {value for _label, value in choices}
     if current_value in valid_values:
         next_value = current_value
     else:
-        next_value = choices[0][1] if choices else None
+        next_value = choices[0][1]
     return gr.update(choices=choices, value=next_value)
 
 
@@ -64,6 +80,7 @@ def route_selected(selected: str | None, target: str, allowed_roots) -> tuple:
     - `"from_latent"` -> `(hires_scale_update, hires_source_latent_update, status_update)`
     - `"trim"` -> `(trim_source_update, status_update)`
     """
+    used_fallback = selected in (None, "")
     resolved, err = resolve_route_target(selected, allowed_roots)
     if resolved is None:
         status = gr.update(value=f"⚠️ {err}", visible=True)
@@ -73,7 +90,8 @@ def route_selected(selected: str | None, target: str, allowed_roots) -> tuple:
 
     name = Path(resolved).name
     label = _TARGET_LABELS.get(target, target)
-    status = gr.update(value=f"Routed `{name}` → {label}.", visible=True)
+    prefix = "Routed latest saved" if used_fallback else "Routed"
+    status = gr.update(value=f"{prefix} `{name}` → {label}.", visible=True)
     if target == "start":
         return gr.update(value=extend.ANCHOR_LATENT), resolved, status
     if target == "end":
@@ -96,8 +114,8 @@ class QuickRouteFields:
                 elem_classes=["h3-bar-row", "h3-quick-route"],
             ) as self.quick_route_row:
                 self.recent_latent_picker = gr.Dropdown(
-                    choices=[],
-                    value=None,
+                    choices=[(EMPTY_PICKER_LABEL, "")],
+                    value="",
                     allow_custom_value=False,
                     label="Recent latent",
                     show_label=False,
@@ -106,6 +124,7 @@ class QuickRouteFields:
                     min_width=180,
                     elem_id=f"{self.tab}_h3_recent_latent",
                     elem_classes=["h3-quick-route-picker"],
+                    **_dropdown_placeholder_kwarg(),
                 )
                 # Prevent Forge's ui-config.json from persisting ephemeral session paths/values.
                 self.recent_latent_picker.do_not_save_to_config = True

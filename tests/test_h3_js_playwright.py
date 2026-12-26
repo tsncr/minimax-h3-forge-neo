@@ -103,8 +103,24 @@ MOCK_GRADIO_HTML = f"""<!DOCTYPE html>
     <div id="txt2img_h3_panel" class="acc">
       <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('txt2img_h3_panel')">MiniMax H3</button>
       <div class="acc-body">
-        <div id="txt2img_h3_prompt_bar">
-          <span class="h3-existing-child">controls</span>
+        <div id="txt2img_h3_prompt_bar" class="h3-prompt-bar">
+          <div id="txt2img_h3_accel_row" class="h3-bar-row h3-accel-row">
+            <div id="txt2img_h3_desmear_mode">
+              <label>De-Smear</label>
+              <select><option selected>Off</option><option>Auto (1x–4x)</option></select>
+            </div>
+          </div>
+          <div id="txt2img_h3_quick_route_row" class="h3-bar-row h3-quick-route">
+            <div id="txt2img_h3_recent_latent" class="h3-quick-route-picker"><div class="wrap"><select></select></div></div>
+            <button type="button" id="txt2img_h3_recent_refresh" class="h3-quick-route-btn h3-quick-route-refresh">↻</button>
+            <button type="button" id="txt2img_h3_route_start" class="h3-quick-route-btn">→ Start</button>
+            <button type="button" id="txt2img_h3_route_end" class="h3-quick-route-btn">→ End</button>
+            <button type="button" id="txt2img_h3_route_from_latent" class="h3-quick-route-btn">→ From-latent</button>
+            <button type="button" id="txt2img_h3_route_trim" class="h3-quick-route-btn">→ Trim</button>
+          </div>
+          <div id="txt2img_h3_route_status" class="h3-bar-status h3-quick-route-status">
+            <p>Routed <code>demo_73f.h3full.safetensors</code> → Trim.</p>
+          </div>
         </div>
 
         <div id="txt2img_h3_accel" class="acc">
@@ -114,7 +130,15 @@ MOCK_GRADIO_HTML = f"""<!DOCTYPE html>
 
         <div id="txt2img_h3_continuation" class="acc">
           <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('txt2img_h3_continuation')">Continuation</button>
-          <div class="acc-body">Continuation content</div>
+          <div class="acc-body">
+            <div>Continuation content</div>
+            <div id="txt2img_h3_trim_acc" class="acc">
+              <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('txt2img_h3_trim_acc')">Trim / Salvage / Splice latent</button>
+              <div class="acc-body">
+                <div id="txt2img_h3_trim_status"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div id="txt2img_h3_start_frame">
@@ -160,7 +184,24 @@ MOCK_GRADIO_HTML = f"""<!DOCTYPE html>
     </div>
     <div id="img2img_width"><input type="number" value="640" /></div>
     <div id="img2img_height"><input type="number" value="640" /></div>
-    <div id="img2img_h3_prompt_bar"><span>i2i bar</span></div>
+    <div id="img2img_h3_prompt_bar" class="h3-prompt-bar">
+      <span>i2i bar</span>
+      <button type="button" id="img2img_h3_route_trim" class="h3-quick-route-btn">→ Trim</button>
+    </div>
+    <div id="img2img_h3_panel" class="acc">
+      <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('img2img_h3_panel')">MiniMax H3</button>
+      <div class="acc-body">
+        <div id="img2img_h3_continuation" class="acc">
+          <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('img2img_h3_continuation')">Continuation</button>
+          <div class="acc-body">
+            <div id="img2img_h3_trim_acc" class="acc">
+              <button type="button" class="label-wrap" aria-expanded="false" onclick="window.__toggleAcc('img2img_h3_trim_acc')">Trim / Salvage / Splice latent</button>
+              <div class="acc-body"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 
   <div id="unrelated_area"><textarea id="unrelated_textarea">keep me</textarea></div>
@@ -502,6 +543,209 @@ class H3PlaywrightDomTests(unittest.TestCase):
         )
         self.assertEqual(page.input_value("#unrelated_textarea"), "keep me")
 
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_structured_json_drop_emits_all_h3_params_with_quoting(self):
+        page, console_errors, page_errors = self._open_mock_page()
+        struct_json = json.dumps({
+            "prompt": "rainy neon alley",
+            "steps": 8,
+            "sampler": "Euler",
+            "width": 960,
+            "height": 576,
+            "frames": 73,
+            "include_audio": True,
+            "video_hires": "0.6x, 3 steps @ 0.72 (regen2k)",
+            "temporal_desmear": "Auto (1x–4x), 4 steps, 48 fps",
+            "attention_mode": "H3 Sparse",
+            "continuation": '2 windows, "cut": clean, overlap 22f, fade 4f',
+        })
+        page.evaluate("""(raw) => {
+            const ta = document.getElementById('txt2img_prompt_textarea');
+            const file = new File([raw], 'full_meta.json', { type: 'application/json' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            ta.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""", struct_json)
+        page.wait_for_function(
+            "() => document.getElementById('txt2img_prompt_textarea').value.includes('H3 Continuation:')"
+        )
+        reconstructed = page.input_value("#txt2img_prompt_textarea")
+        self.assertIn('H3 2-Stage: "0.6x, 3 steps @ 0.72 (regen2k)"', reconstructed)
+        self.assertIn('H3 De-Smear: "Auto (1x–4x), 4 steps, 48 fps"', reconstructed)
+        self.assertIn("H3 Attention: H3 Sparse", reconstructed)
+        self.assertIn('H3 Continuation: "2 windows, \\"cut\\": clean, overlap 22f, fade 4f"', reconstructed)
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_route_trim_auto_opens_nested_accordions_and_styles_code_pill(self):
+        page, console_errors, page_errors = self._open_mock_page()
+
+        # Close txt2img panel so all 3 nested accordions start collapsed.
+        page.evaluate("window.__toggleAcc('txt2img_h3_panel')")
+        for tab in ("txt2img", "img2img"):
+            before = page.evaluate(f"""() => ({{
+                panel: document.getElementById('{tab}_h3_panel').classList.contains('open'),
+                cont: document.getElementById('{tab}_h3_continuation').classList.contains('open'),
+                trim: document.getElementById('{tab}_h3_trim_acc').classList.contains('open'),
+            }})""")
+            self.assertEqual(before, {"panel": False, "cont": False, "trim": False}, tab)
+
+            page.click(f"#{tab}_h3_route_trim", force=True)
+            after = page.evaluate(f"""() => ({{
+                panel: document.getElementById('{tab}_h3_panel').classList.contains('open'),
+                cont: document.getElementById('{tab}_h3_continuation').classList.contains('open'),
+                trim: document.getElementById('{tab}_h3_trim_acc').classList.contains('open'),
+            }})""")
+            self.assertEqual(after, {"panel": True, "cont": True, "trim": True}, tab)
+
+        # Verify code pill styling on routed filename.
+        pill = page.evaluate("""() => {
+            const code = document.querySelector('#txt2img_h3_route_status code');
+            if (!code) return null;
+            const cs = getComputedStyle(code);
+            return { bg: cs.backgroundColor, radius: cs.borderRadius, border: cs.borderTopStyle };
+        }""")
+        self.assertIsNotNone(pill)
+        self.assertNotEqual(pill["bg"], "rgba(0, 0, 0, 0)")
+        self.assertEqual(pill["radius"], "4px")
+        self.assertEqual(pill["border"], "solid")
+
+        # Verify tooltips populated on quick-route buttons.
+        trim_tip = page.get_attribute("#txt2img_h3_route_trim", "title")
+        self.assertTrue(trim_tip and "latest saved" in trim_tip.lower())
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_add_window_separator_preserves_ctrl_z_undo_stack(self):
+        page, console_errors, page_errors = self._open_mock_page()
+        ta = page.locator("#img2img_prompt_textarea")
+        ta.click()
+        page.keyboard.type("First line second part")
+        page.keyboard.press("Control+z")
+        page.fill("#img2img_prompt_textarea", "Window one scene   ")
+        page.click("#img2img_h3_window_bar .h3-win-add")
+        self.assertEqual(page.input_value("#img2img_prompt_textarea"), "Window one scene\n\n---\n\n")
+        page.keyboard.press("Control+z")
+        after_undo = page.input_value("#img2img_prompt_textarea")
+        self.assertNotIn("First line", after_undo)
+        self.assertNotIn("---", after_undo)
+        self.assertTrue(after_undo.startswith("Window one scene"))
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_recent_latent_auto_refresh_on_trim_status_and_accordion_open(self):
+        page, console_errors, page_errors = self._open_mock_page()
+        page.evaluate("""() => {
+            window.__refreshClicks = 0;
+            document.getElementById('txt2img_h3_recent_refresh').addEventListener('click', () => {
+                window.__refreshClicks += 1;
+            });
+        }""")
+        # Rapid trim_status updates should coalesce into a single auto-refresh click.
+        page.evaluate("""() => {
+            const st = document.getElementById('txt2img_h3_trim_status');
+            st.textContent = 'Trimming...';
+            st.textContent = 'Saved clip_left.h3full.safetensors';
+        }""")
+        page.wait_for_timeout(250)
+        self.assertEqual(page.evaluate("() => window.__refreshClicks"), 1)
+
+        # Wait past cooldown, then open #txt2img_h3_trim_acc -> triggers 1 refresh; closing does not.
+        page.wait_for_timeout(1300)
+        page.evaluate("window.__toggleAcc('txt2img_h3_trim_acc')")
+        page.wait_for_timeout(250)
+        self.assertEqual(page.evaluate("() => window.__refreshClicks"), 2)
+        page.evaluate("window.__toggleAcc('txt2img_h3_trim_acc')")
+        page.wait_for_timeout(250)
+        self.assertEqual(page.evaluate("() => window.__refreshClicks"), 2)
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_compact_layout_desmear_nowrap_and_button_min_height_at_1280(self):
+        page, console_errors, page_errors = self._open_mock_page()
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        info = page.evaluate("""() => {
+            const dsLabel = document.querySelector('#txt2img_h3_desmear_mode > label');
+            const btns = [...document.querySelectorAll('#txt2img_h3_prompt_bar .h3-win-btn, #txt2img_h3_prompt_bar .h3-quick-route-btn')];
+            const bar = document.getElementById('txt2img_h3_prompt_bar');
+            const qr = document.getElementById('txt2img_h3_quick_route_row');
+            return {
+                desmearWhiteSpace: getComputedStyle(dsLabel).whiteSpace,
+                desmearH: dsLabel.getBoundingClientRect().height,
+                minBtnH: Math.min(...btns.map((b) => b.getBoundingClientRect().height)),
+                btnCount: btns.length,
+                barH: bar.getBoundingClientRect().height,
+                qrBottom: qr.getBoundingClientRect().bottom,
+            };
+        }""")
+        self.assertEqual(info["desmearWhiteSpace"], "nowrap")
+        self.assertLess(info["desmearH"], 24)
+        self.assertGreaterEqual(info["btnCount"], 7)
+        self.assertGreaterEqual(info["minBtnH"], 24)
+        self.assertLess(info["qrBottom"], 800)
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
+
+    def test_drop_drag_highlight_and_privacy_safe_toast(self):
+        page, console_errors, page_errors = self._open_mock_page()
+        secret_prompt = "SECRET_PROMPT_TOKEN_98765"
+        mp4_bytes = list(_build_mp4_with_comment(f"{secret_prompt}\nSteps: 8, H3 Frames: 22"))
+
+        # dragover highlights textarea; dragleave clears highlight.
+        over_state = page.evaluate("""([bytes]) => {
+            const ta = document.getElementById('txt2img_prompt_textarea');
+            const file = new File([new Uint8Array(bytes)], 'private_user_clip.mp4', { type: 'video/mp4' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            ta.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            const hasDuring = ta.classList.contains('h3-drop-active');
+            ta.dispatchEvent(new DragEvent('dragleave', { bubbles: true, cancelable: true, relatedTarget: document.body }));
+            const hasAfterLeave = ta.classList.contains('h3-drop-active');
+            return { hasDuring, hasAfterLeave };
+        }""", [mp4_bytes])
+        self.assertEqual(over_state, {"hasDuring": True, "hasAfterLeave": False})
+
+        # drop valid MP4 -> clears highlight, shows ok toast with zero prompt/filename text.
+        page.evaluate("""([bytes]) => {
+            const ta = document.getElementById('txt2img_prompt_textarea');
+            const file = new File([new Uint8Array(bytes)], 'private_user_clip.mp4', { type: 'video/mp4' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            ta.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            ta.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""", [mp4_bytes])
+        page.wait_for_function("() => document.querySelector('#h3-drop-toast.is-visible') !== null")
+        toast_ok = page.evaluate("""() => {
+            const t = document.getElementById('h3-drop-toast');
+            return {
+                text: t.textContent,
+                kind: t.dataset.kind,
+                highlightCleared: !document.getElementById('txt2img_prompt_textarea').classList.contains('h3-drop-active'),
+            };
+        }""")
+        self.assertTrue(toast_ok["highlightCleared"])
+        self.assertEqual(toast_ok["kind"], "ok")
+        self.assertIn("extracted", toast_ok["text"].lower())
+        self.assertNotIn(secret_prompt, toast_ok["text"])
+        self.assertNotIn("private_user_clip", toast_ok["text"])
+
+        # drop non-metadata JSON -> shows warn toast.
+        page.evaluate("""() => {
+            const ta = document.getElementById('txt2img_prompt_textarea');
+            const file = new File(['{"hello":"world"}'], 'secret_notes.json', { type: 'application/json' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            ta.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""")
+        page.wait_for_function(
+            "() => document.getElementById('h3-drop-toast')?.dataset.kind === 'warn'"
+        )
+        warn_text = page.evaluate("() => document.getElementById('h3-drop-toast').textContent")
+        self.assertIn("no h3 metadata", warn_text.lower())
+        self.assertNotIn("secret_notes", warn_text)
         self.assertEqual(console_errors, [])
         self.assertEqual(page_errors, [])
 

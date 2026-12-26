@@ -659,11 +659,98 @@ class QuickRouteAndPanelAbiTests(unittest.TestCase):
                 self.assertNotIn("value", bt_file)
                 self.assertIn("No recent latent", bt_status["value"])
 
+    def test_empty_state_placeholder_and_fallback_status_clarity(self):
+        fake_gr = _fake_gradio_module()
+        with _isolated_fake_gradio(fake_gr, ("ui_quick_route",)) as (ui_quick_route,):
+            with tempfile.TemporaryDirectory(prefix="alice_empty_") as tmp:
+                root = Path(tmp).resolve() / "outputs"
+                root.mkdir()
+                ref = ui_quick_route.refresh_choices([root], current_value=None)
+                self.assertEqual(ref["value"], "")
+                self.assertEqual(ref["choices"], [(ui_quick_route.EMPTY_PICKER_LABEL, "")])
+
+                ckpt = root / "fallback.h3full.safetensors"
+                ckpt.write_bytes(b"placeholder")
+                recent_latents.record_saved(ckpt, is_full=True)
+
+                # Explicit empty selection triggers fallback wording ("Routed latest saved ...")
+                _t_file, fb_status = ui_quick_route.route_selected("", "trim", [root])
+                self.assertIn("Routed latest saved", fb_status["value"])
+                self.assertIn("`fallback.h3full.safetensors`", fb_status["value"])
+                self.assertNotIn("alice", fb_status["value"].lower())
+
+                # Explicit valid selection uses standard wording ("Routed `...`")
+                _t_file2, sel_status = ui_quick_route.route_selected(str(ckpt), "trim", [root])
+                self.assertTrue(sel_status["value"].startswith("Routed `fallback.h3full.safetensors`"))
+
+    def test_js_python_reconstruct_infotext_parity(self):
+        import shutil
+        import subprocess
+
+        if not shutil.which("node"):
+            self.skipTest("node required for JS/Python parity test")
+        js_path = Path(__file__).resolve().parent.parent / "javascript" / "h3_drop_infotext.js"
+        payloads = [
+            {
+                "prompt": "ocean waves at dusk",
+                "negative_prompt": "blurry",
+                "steps": 8,
+                "sampler": "Euler",
+                "scheduler": "Simple",
+                "cfg": 1,
+                "seed": 42,
+                "width": 832,
+                "height": 480,
+                "frames": 73,
+                "fps": 24,
+                "include_audio": True,
+                "video_hires": "0.6x, 3 steps @ 0.72 (regen2k)",
+                "temporal_desmear": "Auto (1x–4x), 4 steps, 48 fps",
+                "attention_mode": "H3 Sparse",
+                "continuation": '3 windows, "quoted": seam, overlap 39f, fade 7f',
+            },
+            {
+                "prompt": "multiline\ncheck",
+                "frames": 1,
+                "seed": 7,
+                "video_hires": "0.5x\n2 steps @ 0.55 (current)",
+                "temporal_desmear": "   ",
+                "attention_mode": "Default",
+            },
+        ]
+        node_script = (
+            "const fs = require('fs');"
+            "const vm = require('vm');"
+            f"const code = fs.readFileSync({json.dumps(str(js_path))}, 'utf8');"
+            "const ctx = { TextDecoder, DataView, Uint8Array, ArrayBuffer, console, JSON, Number, String, Object, RegExp, Event };"
+            "ctx.globalThis = ctx;"
+            "vm.runInNewContext(code, ctx);"
+            f"const payloads = {json.dumps(payloads, ensure_ascii=False)};"
+            "process.stdout.write(JSON.stringify(payloads.map((p) => ctx.__h3DropInfotext.reconstructInfotext(p))));"
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        js_outputs = json.loads(proc.stdout)
+        for obj, js_text in zip(payloads, js_outputs):
+            with self.subTest(prompt=obj["prompt"]):
+                py_text = infotext.reconstruct_infotext(obj)
+                self.assertEqual(js_text, py_text)
+                if obj["frames"] > 1:
+                    py_kv = _parse_infotext_kv(py_text)
+                    js_kv = _parse_infotext_kv(js_text)
+                    for key in ("H3 2-Stage", "H3 De-Smear", "H3 Attention", "H3 Continuation"):
+                        self.assertEqual(js_kv[key], py_kv[key])
+                        self.assertEqual(js_kv[key], obj[{
+                            "H3 2-Stage": "video_hires",
+                            "H3 De-Smear": "temporal_desmear",
+                            "H3 Attention": "attention_mode",
+                            "H3 Continuation": "continuation",
+                        }[key]])
+
     def test_panel_inputs_abi_quick_route_placement_and_infotext_wiring(self):
         fake_gr = _fake_gradio_module()
         with _isolated_fake_gradio(
             fake_gr, ("ui_media", "ui_continuation", "ui_accel", "ui_quick_route", "ui")
-        ) as (_ui_media, _ui_continuation, _ui_accel, _ui_quick_route, ui), patch.object(
+        ) as (_ui_media, _ui_continuation, _ui_accel, ui_quick_route, ui), patch.object(
             temporal_desmear, "model_status", return_value=(False, "")
         ):
 
@@ -700,6 +787,9 @@ class QuickRouteAndPanelAbiTests(unittest.TestCase):
             self.assertIn(panel.quick_route_status, panel.prompt_bar.children)
             self.assertIs(panel.quick_route_status.visible, False)
             self.assertIs(panel.recent_latent_picker.allow_custom_value, False)
+            self.assertEqual(panel.recent_latent_picker.value, "")
+            self.assertEqual(panel.recent_latent_picker.choices, [(ui_quick_route.EMPTY_PICKER_LABEL, "")])
+            self.assertEqual(panel.recent_latent_picker.kwargs.get("placeholder"), ui_quick_route.EMPTY_PICKER_LABEL)
             self.assertTrue(getattr(panel.recent_latent_picker, "do_not_save_to_config", False))
             for comp in (
                 panel.recent_latent_picker,

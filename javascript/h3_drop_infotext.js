@@ -190,6 +190,13 @@
         return String(value).replace(/[\r\n]+/g, " ").trim().replace(/\s+/g, " ");
     }
 
+    const EXTRA_INFOTEXT_FIELDS = [
+        ["video_hires", "H3 2-Stage"],
+        ["temporal_desmear", "H3 De-Smear"],
+        ["attention_mode", "H3 Attention"],
+        ["continuation", "H3 Continuation"],
+    ];
+
     function reconstructInfotext(obj) {
         if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
         if (typeof obj.prompt !== "string") return null;
@@ -224,6 +231,18 @@
             parts.push("H3 Output: Video");
         } else if (isSafeInt(obj.frames) && obj.frames === 1) {
             parts.push("H3 Output: Still image");
+        }
+        for (const [jsonKey, infoKey] of EXTRA_INFOTEXT_FIELDS) {
+            const val = obj[jsonKey];
+            if (typeof val === "string") {
+                let cleaned = singleLine(val);
+                if (cleaned) {
+                    if (/[,:"]/.test(cleaned)) {
+                        cleaned = JSON.stringify(cleaned);
+                    }
+                    parts.push(`${infoKey}: ${cleaned}`);
+                }
+            }
         }
         if (!parts.length) return null;
         const lines = [obj.prompt];
@@ -316,19 +335,82 @@
     if (window.__h3DropInfotextInstalled) return;
     window.__h3DropInfotextInstalled = true;
 
+    let activeDragEl = null;
+    let toastTimer = null;
+
+    function setDragHighlight(el) {
+        if (activeDragEl === el) return;
+        clearDragHighlight();
+        if (el && el.classList) {
+            el.classList.add("h3-drop-active");
+            activeDragEl = el;
+        }
+    }
+
+    function clearDragHighlight() {
+        if (activeDragEl && activeDragEl.classList) {
+            activeDragEl.classList.remove("h3-drop-active");
+        }
+        activeDragEl = null;
+    }
+
+    function showDropToast(message, kind) {
+        if (typeof window === "undefined" || !window.document || !window.document.body) return;
+        let toast = window.document.getElementById("h3-drop-toast");
+        if (!toast) {
+            toast = window.document.createElement("div");
+            toast.id = "h3-drop-toast";
+            toast.className = "h3-drop-toast";
+            toast.setAttribute("role", "status");
+            toast.setAttribute("aria-live", "polite");
+            window.document.body.appendChild(toast);
+        }
+        toast.textContent = message;
+        toast.dataset.kind = kind || "info";
+        toast.classList.add("is-visible");
+        if (toastTimer !== null) {
+            window.clearTimeout(toastTimer);
+        }
+        toastTimer = window.setTimeout(() => {
+            toast.classList.remove("is-visible");
+            toastTimer = null;
+        }, 3000);
+    }
+
     window.document.addEventListener("dragover", (e) => {
         const target = e.composedPath ? e.composedPath()[0] : e.target;
-        if (!findPromptTextarea(target)) return;
+        const textarea = findPromptTextarea(target);
+        if (!textarea) {
+            clearDragHighlight();
+            return;
+        }
         const match = singleSupportedFile(e.dataTransfer);
-        if (!match) return;
+        if (!match) {
+            clearDragHighlight();
+            return;
+        }
         e.stopImmediatePropagation();
         e.preventDefault();
+        setDragHighlight(textarea);
         if (e.dataTransfer) {
             e.dataTransfer.dropEffect = "copy";
         }
     }, true);
 
+    window.document.addEventListener("dragleave", (e) => {
+        if (!activeDragEl) return;
+        const related = e.relatedTarget;
+        if (!related || !activeDragEl.contains(related)) {
+            clearDragHighlight();
+        }
+    }, true);
+
+    window.document.addEventListener("dragend", () => {
+        clearDragHighlight();
+    }, true);
+
     window.document.addEventListener("drop", async (e) => {
+        clearDragHighlight();
         const target = e.composedPath ? e.composedPath()[0] : e.target;
         const textarea = findPromptTextarea(target);
         if (!textarea) return;
@@ -339,7 +421,8 @@
         e.preventDefault();
 
         if (match.kind === "json" && match.file.size > MAX_JSON_BYTES) {
-            console.warn("[MiniMax H3] skipped oversized JSON metadata file:", match.file.name);
+            console.warn("[MiniMax H3] skipped oversized JSON metadata file (>2 MB)");
+            showDropToast("Skipped oversized JSON metadata file (>2 MB).", "warn");
             return;
         }
 
@@ -348,16 +431,23 @@
                 const comment = await readMp4CommentFromFile(match.file);
                 if (looksLikeInfotext(comment)) {
                     setTextareaValue(textarea, comment);
+                    showDropToast("H3 metadata extracted from MP4.", "ok");
+                } else {
+                    showDropToast("No H3 metadata found in dropped MP4.", "warn");
                 }
             } else if (match.kind === "json") {
                 const raw = await match.file.text();
                 const extracted = extractJsonInfotext(raw);
                 if (extracted) {
                     setTextareaValue(textarea, extracted);
+                    showDropToast("H3 metadata extracted from JSON.", "ok");
+                } else {
+                    showDropToast("No H3 metadata found in dropped JSON.", "warn");
                 }
             }
         } catch (err) {
             console.warn("[MiniMax H3] could not read dropped metadata:", err);
+            showDropToast("Could not read metadata from dropped file.", "warn");
         }
     }, true);
 })();
