@@ -67,6 +67,11 @@ STILL_TEXT_TOKENS = 1024
 # the image VAEs decode in 256-pixel tiles, up to four at a time (~128 MB each), into a float32 canvas
 STILL_DECODE_TILES = 4 * 128 * 1024 * 1024
 STILL_DECODE_FIXED = 256 * 1024 * 1024
+# MiniMaxH3VideoVAE.decode_temporal decodes 7-token (28-frame) temporal chunks in 256-pixel tiles;
+# keep enough VRAM free for the 3D tile activations plus two float32 chunk buffers (clip_dec + dec_overlap)
+# so Forge partially unloads KModel before decoding instead of OOM'ing on 24 GB GPUs.
+VIDEO_DECODE_TILES = 1536 * 1024 * 1024
+VIDEO_DECODE_FIXED = 512 * 1024 * 1024
 
 
 def _rows(latent) -> int:
@@ -133,6 +138,12 @@ def still_decode_memory(shapes) -> int:
     encoder leave VRAM when they must."""
     _, _, _, h, w = shapes.video
     return 3 * (h * 16) * (w * 16) * 4 * 2 + STILL_DECODE_TILES + STILL_DECODE_FIXED
+
+
+def video_decode_memory(shapes) -> int:
+    """Working VRAM (bytes) for MiniMaxH3VideoVAE.decode_temporal on one 7-token (28-frame) chunk."""
+    _, _, _, h, w = shapes.video
+    return 3 * 28 * (h * 16) * (w * 16) * 4 * 2 + VIDEO_DECODE_TILES + VIDEO_DECODE_FIXED
 
 
 def finite(tensor: torch.Tensor) -> bool:
@@ -688,7 +699,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     memory_management.load_models_gpu([video_vae.patcher],
                                                       memory_required=still_decode_memory(generation.shapes))
                 else:
-                    memory_management.load_model_gpu(video_vae.patcher)
+                    memory_management.load_models_gpu([video_vae.patcher],
+                                                      memory_required=video_decode_memory(generation.shapes))
                 pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
                 if not finite(pixels):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""

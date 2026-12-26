@@ -11,11 +11,14 @@ the packed latent into either the middle video frame or a multi-frame storyboard
 Which one a file holds is read from its tensor names.
 """
 
+import logging
 import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 # madebyollin/taehv at 62f7591 (its MIT license covers the decoder ported below)
 URL = "https://github.com/madebyollin/taehv/raw/62f7591f59dfbb4c3c02b7a621d180a9eeaba26c/safetensors/taeh3.safetensors"
@@ -142,10 +145,98 @@ def decode_video(model: nn.Sequential, latent: torch.Tensor) -> torch.Tensor:
     return F.pixel_shuffle(x, PATCH_SIZE).clamp(0, 1)
 
 
+def _decode_frames_streaming(
+    model: nn.Sequential,
+    latent: torch.Tensor,
+    frame_indices: list[int],
+    *,
+    start_token: int = 0,
+    on_frame=None,
+) -> list[torch.Tensor] | None:
+    """Decode only the requested output frames from `latent` [N, 24, T, h, w] one latent token at a time.
+
+    Mathematically identical to `decode_video` (when `start_token=0`), while holding only a single previous frame per
+    MemBlock and running the high-resolution tail layers only on requested output sub-frames.
+    """
+    n, _, t_total, h_lat, w_lat = latent.shape
+    up = time_upscale(model)
+    per_chunk = CHUNK_TOKENS * up - (up - 1)  # 17 frames per chunk, H3's grid
+
+    last_mem = max((i for i, b in enumerate(model) if isinstance(b, MemBlock)), default=-1)
+    temporal_blocks = list(model[:last_mem + 1])
+    tail_blocks = list(model[last_mem + 1:])
+    up_tail = 2 ** sum(b.stride == 2 for b in tail_blocks if isinstance(b, TGrow))
+
+    results: list[torch.Tensor | None] | None = None if on_frame is not None else [None] * len(frame_indices)
+    by_tok: dict[int, list[tuple[int, int, int]]] = {}
+    for out_pos, frame_idx in enumerate(frame_indices):
+        chunk, offset = divmod(frame_idx, per_chunk)
+        raw_idx = chunk * (CHUNK_TOKENS * up) + (up - 1) + offset
+        tok_idx, sub_idx = divmod(raw_idx, up)
+        if tok_idx >= t_total:
+            zero_frame = torch.zeros(
+                (n, 3, h_lat * 16, w_lat * 16),
+                device=latent.device,
+                dtype=latent.dtype,
+            )
+            if on_frame is not None:
+                on_frame(out_pos, zero_frame)
+            else:
+                results[out_pos] = zero_frame
+            continue
+        temp_sub, tail_sub = divmod(sub_idx, up_tail)
+        by_tok.setdefault(tok_idx, []).append((out_pos, temp_sub, tail_sub))
+
+    if by_tok:
+        max_tok = min(max(by_tok), t_total - 1)
+        past: dict[int, torch.Tensor] = {}
+        try:
+            for t in range(start_token, max_tok + 1):
+                x = latent[:, :, t]
+                k = 1
+                for idx, block in enumerate(temporal_blocks):
+                    if isinstance(block, MemBlock):
+                        frames = x.view(n, k, *x.shape[1:])
+                        prev = past.get(idx)
+                        if prev is None:
+                            prev = torch.zeros_like(frames[:, :1])
+                        past_seq = prev if k == 1 else torch.cat([prev, frames[:, :-1]], dim=1)
+                        past[idx] = frames[:, -1:]
+                        x = block(x, past_seq.reshape(x.shape))
+                        del frames, past_seq
+                    else:
+                        x = block(x)
+                        if isinstance(block, TGrow):
+                            k *= block.stride
+                targets_here = by_tok.get(t)
+                if targets_here is not None:
+                    x_temp = x.view(n, k, *x.shape[1:])
+                    by_temp: dict[int, list[tuple[int, int]]] = {}
+                    for out_pos, temp_sub, tail_sub in targets_here:
+                        by_temp.setdefault(temp_sub, []).append((out_pos, tail_sub))
+                    for temp_sub, tail_targets in by_temp.items():
+                        y = x_temp[:, temp_sub]
+                        for block in tail_blocks:
+                            y = block(y)
+                        y = y.view(n, up_tail, *y.shape[1:])
+                        for out_pos, tail_sub in tail_targets:
+                            frame = F.pixel_shuffle(y[:, tail_sub], PATCH_SIZE).clamp(0, 1)
+                            if on_frame is not None:
+                                on_frame(out_pos, frame)
+                            else:
+                                results[out_pos] = frame
+                        del y
+                    del x_temp
+                del x
+        finally:
+            past.clear()
+
+    return results
+
+
 def decode_middle(model: nn.Sequential, latent: torch.Tensor) -> torch.Tensor:
-    """The middle frame [N, 3, 16h, 16w] of an H3 video latent, the same as decode_video gives, decoding only the
-    five-token chunk that holds it and the chunks before it that reach its MemBlocks' memory: a constant cost
-    whatever the clip length."""
+    """The middle frame [N, 3, 16h, 16w] of an H3 video latent, the same as decode_video gives, streaming one latent
+    token at a time over only the warmup + target chunk: minimal constant VRAM whatever the clip length."""
     if latent.shape[2] == 1:
         # a single-frame still: one token repeated into a whole chunk, as the full VAE decodes it
         latent = latent.repeat(1, 1, CHUNK_TOKENS, 1, 1)
@@ -155,10 +246,7 @@ def decode_middle(model: nn.Sequential, latent: torch.Tensor) -> torch.Tensor:
     middle = (chunks * per_chunk - DROPPED_TOKENS * up) // 2
     chunk = middle // per_chunk
     start = max(chunk - WARMUP_CHUNKS, 0) * CHUNK_TOKENS
-    x = apply_parallel(model, latent[:, :, start:(chunk + 1) * CHUNK_TOKENS].movedim(2, 1))
-    x = F.pad(x, (0, 0, 0, 0, 0, 0, 0, -x.shape[1] % (CHUNK_TOKENS * up)))
-    frames = x.unflatten(1, (-1, CHUNK_TOKENS * up))[:, -1, up - 1:]
-    return F.pixel_shuffle(frames[:, middle - chunk * per_chunk], PATCH_SIZE).clamp(0, 1)
+    return _decode_frames_streaming(model, latent, [middle], start_token=start)[0]
 
 
 def parse_preview_grid(value: str | None) -> tuple[int, int]:
@@ -269,7 +357,7 @@ def decode_storyboard(
     max_edge: int = MAX_STORYBOARD_EDGE,
     gap: int = STORYBOARD_GAP,
 ) -> torch.Tensor:
-    """Decode `rows * cols` evenly spaced frames into a contact sheet using constant chunk-level memory."""
+    """Decode `rows * cols` evenly spaced frames into a contact sheet via single-token streaming."""
     if latent.shape[2] <= 1 or rows * cols <= 1:
         return decode_middle(model, latent)
     up = time_upscale(model)
@@ -280,25 +368,24 @@ def decode_storyboard(
         return decode_middle(model, latent)
 
     targets = storyboard_frame_indices(total_frames, rows * cols)
-    by_chunk: dict[int, list[tuple[int, int]]] = {}
-    for cell_idx, frame_idx in enumerate(targets):
-        chunk, offset = divmod(frame_idx, per_chunk)
-        by_chunk.setdefault(chunk, []).append((cell_idx, offset))
-
     canvas = None
     tile_h = tile_w = 0
-    for chunk in sorted(by_chunk):
-        start = max(chunk - WARMUP_CHUNKS, 0) * CHUNK_TOKENS
-        x = apply_parallel(model, latent[:, :, start:(chunk + 1) * CHUNK_TOKENS].movedim(2, 1))
-        x = F.pad(x, (0, 0, 0, 0, 0, 0, 0, -x.shape[1] % (CHUNK_TOKENS * up)))
-        chunk_frames = x.unflatten(1, (-1, CHUNK_TOKENS * up))[:, -1, up - 1:]
-        for cell_idx, offset in by_chunk[chunk]:
-            frame = F.pixel_shuffle(chunk_frames[:, offset], PATCH_SIZE).clamp(0, 1)
-            if canvas is None:
-                canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols, max_edge=max_edge, gap=gap)
-            _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, gap)
-        del x, chunk_frames
+
+    def on_frame(cell_idx: int, frame: torch.Tensor) -> None:
+        nonlocal canvas, tile_h, tile_w
+        if canvas is None:
+            canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols, max_edge=max_edge, gap=gap)
+        _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, gap)
+
+    _decode_frames_streaming(model, latent, targets, start_token=0, on_frame=on_frame)
     return canvas
+
+
+def _select_load_dtype(target_device: torch.device, ckpt_dtype: torch.dtype | None) -> torch.dtype | None:
+    """Keep fp16/bf16 preview weights half-precision on CUDA; leave CPU runs in float32."""
+    if target_device.type == "cuda" and ckpt_dtype in (torch.float16, torch.bfloat16):
+        return ckpt_dtype
+    return None
 
 
 class PreviewDecoder(nn.Module):
@@ -310,48 +397,81 @@ class PreviewDecoder(nn.Module):
         self.decoder = video_decoder() if temporal else decoder()
         self.shapes_of = shapes_of  # () -> the current generation's StreamShapes, or None
         self.grid_of = grid_of  # optional () -> live preview layout setting string; None keeps single middle frame
+        self._last_error: str | None = None
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(self, sample):
+        # Use no_grad() rather than inference_mode() so Forge's taesd_decode (.mul_(2).sub_(1)) can mutate the output.
         from .streams import preview_frame
         weight = self.decoder[1].weight
         shapes = self.shapes_of()
         rows, cols = parse_preview_grid(self.grid_of()) if self.grid_of is not None else (1, 1)
         if not self.temporal:
-            if (
-                rows * cols > 1
-                and shapes is not None
-                and sample.shape[-1] == shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod())
-            ):
-                video, _ = shapes.unpack(sample[:1])
-                if video.shape[2] > 1:
-                    canvas = None
-                    tile_h = tile_w = 0
-                    for cell_idx, idx in enumerate(storyboard_frame_indices(video.shape[2], rows * cols)):
-                        frame = self.decoder(video[:, :, idx].to(weight.device, weight.dtype)).clamp(0, 1)
-                        if canvas is None:
-                            canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols)
-                        _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, STORYBOARD_GAP)
-                    return canvas
-            frame = preview_frame(sample, shapes)
-            return self.decoder(frame.to(weight.device, weight.dtype)).clamp(0, 1)
+            try:
+                if (
+                    rows * cols > 1
+                    and shapes is not None
+                    and sample.shape[-1] == shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod())
+                ):
+                    video, _ = shapes.unpack(sample[:1])
+                    if video.shape[2] > 1:
+                        canvas = None
+                        tile_h = tile_w = 0
+                        for cell_idx, idx in enumerate(storyboard_frame_indices(video.shape[2], rows * cols)):
+                            frame = self.decoder(video[:, :, idx].to(weight.device, weight.dtype)).clamp(0, 1)
+                            if canvas is None:
+                                canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols)
+                            _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, STORYBOARD_GAP)
+                        self._last_error = None
+                        return canvas
+                frame = preview_frame(sample, shapes)
+                out = self.decoder(frame.to(weight.device, weight.dtype)).clamp(0, 1)
+                self._last_error = None
+                return out
+            except ValueError:
+                raise
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"
+                if msg != self._last_error:
+                    self._last_error = msg
+                    logger.warning(f"[MiniMax H3] taeh3 live preview failed: {msg}")
+                raise
         if shapes is None or sample.shape[-1] != shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod()):
             raise ValueError("[MiniMax H3] the preview latent does not belong to the current H3 generation")
-        video, _ = shapes.unpack(sample[:1])
-        if rows * cols > 1 and video.shape[2] > 1:
-            return decode_storyboard(self.decoder, video.to(weight.device, weight.dtype), rows, cols)
-        return decode_middle(self.decoder, video.to(weight.device, weight.dtype))
+        try:
+            video, _ = shapes.unpack(sample[:1])
+            video = video.to(weight.device, weight.dtype)
+            if rows * cols > 1 and video.shape[2] > 1:
+                out = decode_storyboard(self.decoder, video, rows, cols)
+            else:
+                out = decode_middle(self.decoder, video)
+            self._last_error = None
+            return out
+        except ValueError:
+            raise
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if msg != self._last_error:
+                self._last_error = msg
+                logger.warning(f"[MiniMax H3] taeh3 live preview failed: {msg}")
+            raise
 
 
 def load(path: str, shapes_of, device=None, grid_of=None) -> PreviewDecoder:
     from safetensors.torch import load_file
     state = load_file(path)
+    ckpt_dtype = next((v.dtype for v in state.values() if isinstance(v, torch.Tensor) and v.is_floating_point()), None)
     temporal = "decoder.1.weight" in state
     model = PreviewDecoder(shapes_of, temporal=temporal, grid_of=grid_of)
     if temporal:
         state = {k.removeprefix("decoder."): v for k, v in state.items() if k.startswith("decoder.")}
     model.decoder.load_state_dict(state)
-    return model.eval().requires_grad_(False).to(device or "cpu")
+    target_device = torch.device(device or "cpu")
+    target_dtype = _select_load_dtype(target_device, ckpt_dtype)
+    model = model.eval().requires_grad_(False)
+    if target_dtype is not None:
+        return model.to(device=target_device, dtype=target_dtype)
+    return model.to(device=target_device)
 
 
 def path_in(folder: str) -> str:

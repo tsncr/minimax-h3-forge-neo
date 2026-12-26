@@ -288,6 +288,12 @@ class ReserveVideoTests(unittest.TestCase):
                 engine.video_sampling_memory(gen_2k, attention_mode="veda"),
                 int(7.5 * 1024**3),
             )
+            shapes_960 = types.SimpleNamespace(video=(1, 24, 22, 36, 60))
+            mem_960 = engine.video_decode_memory(shapes_960)
+            mem_2k = engine.video_decode_memory(shapes_2k)
+            self.assertGreater(mem_960, int(2.0 * 1024**3))
+            self.assertGreater(mem_2k, mem_960)
+            self.assertGreater(mem_2k, int(3.0 * 1024**3))
 
 
 @unittest.skipIf(torch is None, "needs torch")

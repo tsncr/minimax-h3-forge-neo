@@ -75,7 +75,7 @@ class TAEH3StoryboardTests(unittest.TestCase):
                     cell = sheet[:, :, y0:y0 + 32, x0:x0 + 64]
                     self.assertLess(
                         float((full[:, target_idx] - cell).abs().max()),
-                        1e-3,
+                        2e-3,
                         f"frames={frames} grid={rows}x{cols} cell={cell_idx} target={target_idx}",
                     )
                 # Verify 2 px divider background.
@@ -83,6 +83,18 @@ class TAEH3StoryboardTests(unittest.TestCase):
                 v_gap = sheet[:, :, :, 64:64 + gap]
                 self.assertTrue(torch.allclose(h_gap, torch.full_like(h_gap, t.STORYBOARD_BG)))
                 self.assertTrue(torch.allclose(v_gap, torch.full_like(v_gap, t.STORYBOARD_BG)))
+
+        # Verify mathematically exact equivalence in float64 (eliminates fp32 batch=1 vs batch=T conv rounding).
+        dec64 = self.decoder.double()
+        lat64 = torch.randn(stream_shapes(22, 64, 32).video, dtype=torch.float64)
+        with torch.no_grad():
+            full64 = t.decode_video(dec64, lat64)
+            sheet64 = t.decode_storyboard(dec64, lat64, 2, 3)
+        for cell_idx, target_idx in enumerate(t.storyboard_frame_indices(22, 6)):
+            r, c = divmod(cell_idx, 3)
+            y0, x0 = r * (32 + gap), c * (64 + gap)
+            cell64 = sheet64[:, :, y0:y0 + 32, x0:x0 + 64]
+            self.assertLess(float((full64[:, target_idx] - cell64).abs().max()), 1e-10)
 
     def test_storyboard_caps_longest_edge_and_preserves_aspect(self):
         t = self.taeh3
@@ -154,6 +166,54 @@ class TAEH3StoryboardTests(unittest.TestCase):
                 current_grid = t.PREVIEW_GRID_2X2
                 img_still = preview(packed_still)
                 self.assertEqual(tuple(img_still.shape), (1, 3, 32, 64))
+
+                # Forge's taesd_decode mutates the returned tensor in-place outside inference_mode.
+                img_mut = img_2x2.mul_(2).sub_(1)
+                self.assertTrue(float(img_mut.min()) >= -1.0 and float(img_mut.max()) <= 1.0)
+
+    def test_streaming_decode_middle_matches_decode_video(self):
+        from forge_h3.native.streams import stream_shapes
+
+        t = self.taeh3
+        for frames in (22, 73, 124):
+            latent = torch.randn(stream_shapes(frames, 64, 32).video)
+            with torch.no_grad():
+                full = t.decode_video(self.decoder, latent)
+                middle = t.decode_middle(self.decoder, latent)
+            self.assertLess(
+                float((full[:, frames // 2] - middle).abs().max()),
+                1e-3,
+                f"frames={frames}",
+            )
+
+        # Single-frame still repeats into a chunk and decodes cleanly.
+        still = torch.randn(stream_shapes(1, 64, 32).video)
+        with torch.no_grad():
+            still_out = t.decode_middle(self.decoder, still)
+        self.assertEqual(tuple(still_out.shape), (1, 3, 32, 64))
+
+        dec64 = self.decoder.double()
+        lat64 = torch.randn(stream_shapes(22, 64, 32).video, dtype=torch.float64)
+        with torch.no_grad():
+            full64 = t.decode_video(dec64, lat64)
+            mid64 = t.decode_middle(dec64, lat64)
+        self.assertLess(float((full64[:, 11] - mid64).abs().max()), 1e-10)
+
+    @unittest.skipIf(save_file is None, "needs safetensors")
+    def test_load_dtype_policy_cpu_fp32_and_cuda_half(self):
+        t = self.taeh3
+        self.assertIsNone(t._select_load_dtype(torch.device("cpu"), torch.float16))
+        self.assertIsNone(t._select_load_dtype(torch.device("cpu"), torch.bfloat16))
+        self.assertEqual(t._select_load_dtype(torch.device("cuda", 0), torch.float16), torch.float16)
+        self.assertEqual(t._select_load_dtype(torch.device("cuda", 0), torch.bfloat16), torch.bfloat16)
+        self.assertIsNone(t._select_load_dtype(torch.device("cuda", 0), torch.float32))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp16_file = Path(tmp, "taeh3.safetensors")
+            state = {f"decoder.{k}": v.half() for k, v in self.decoder.state_dict().items()}
+            save_file(state, fp16_file)
+            loaded = t.load(str(fp16_file), lambda: None, device="cpu")
+            self.assertEqual(loaded.decoder[1].weight.dtype, torch.float32)
 
 
 if __name__ == "__main__":
