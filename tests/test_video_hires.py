@@ -1295,6 +1295,74 @@ class FromLatentTests(unittest.TestCase):
             # B6: acc_frames = 39 + (39 - 22) = 56; total = 50 + (56 - 22 cont_overlap) = 84.
             self.assertEqual(saved.total_frames, 84)
 
+    def test_format_planned_windows_summary(self):
+        import tempfile
+        from pathlib import Path
+
+        from forge_h3 import extend, video_hires
+
+        # Single window -> empty (no extra clutter)
+        single = [video_hires.LatentUpscaleWindow(0, 12, 39, source_window_index=0)]
+        self.assertEqual(video_hires.format_planned_windows_summary(single), "")
+
+        # Two unsplit windows
+        two_unsplit = [
+            video_hires.LatentUpscaleWindow(0, 12, 39, source_window_index=0),
+            video_hires.LatentUpscaleWindow(5, 22, 56, overlap_frames=22, source_window_index=1),
+        ]
+        self.assertEqual(
+            video_hires.format_planned_windows_summary(two_unsplit),
+            "Windows: W1 0.0–1.6s, W2 0.7–3.0s",
+        )
+
+        # Two draft windows auto-split at 1920x1152 -> Split (2→4)
+        specs = [
+            extend.window_spec_entry(0, 37, overlap_frames=0, prompt="a", seed=1),
+            extend.window_spec_entry(30, 67, overlap_frames=22, prompt="b", seed=2),
+        ]
+        state = extend.ContinuationState(
+            path=Path("draft.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 67, 8, 8),
+            audio_latent=None,
+            frames=extend.pixel_frames(67),
+            width=960,
+            height=576,
+            seed=1,
+            is_full=True,
+            window_specs=tuple(specs),
+        )
+        planned = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
+        split_text = video_hires.format_planned_windows_summary(planned)
+        self.assertTrue(split_text.startswith(f"Split (2→{len(planned)}): W1a 0.0–"))
+        self.assertIn("W1b ", split_text)
+        self.assertIn("W2a ", split_text)
+        self.assertIn("W2b ", split_text)
+
+        # Also verify format_status_line includes the breakdown for multi-window checkpoints
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "draft.h3full.safetensors"
+            extend.save_checkpoint(
+                src, torch.zeros(1, 24, 22, 8, 8), None,
+                frames=73, width=128, height=128, is_full=True,
+                window_specs=[
+                    extend.window_spec_entry(0, 12, overlap_frames=0, prompt="a", seed=1),
+                    extend.window_spec_entry(5, 22, overlap_frames=22, prompt="b", seed=2),
+                ],
+            )
+            s_ok = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, source_latent=str(src))
+            summary, _ = video_hires.format_status_line(s_ok, 39, 256, 256)
+            self.assertIn("Windows: W1 0.0–1.6s, W2 0.7–3.0s", summary)
+
+        # Long list compacts with ellipsis and keeps last entry
+        many = [
+            video_hires.LatentUpscaleWindow(i * 5, i * 5 + 12, 39, source_window_index=i)
+            for i in range(10)
+        ]
+        compact = video_hires.format_planned_windows_summary(many, max_shown=6)
+        self.assertIn("…", compact)
+        self.assertIn("W10 ", compact)
+        self.assertNotIn("W6 ", compact)
+
 
 if __name__ == "__main__":
     unittest.main()

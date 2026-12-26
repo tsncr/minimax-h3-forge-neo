@@ -491,6 +491,34 @@ def _check_anchor_size_for_from_latent(slot_label: str, path: str, target_w: int
         )
 
 
+def format_planned_windows_summary(windows: list[LatentUpscaleWindow], *, max_shown: int = 8) -> str:
+    """Format compact time-range labels for planned From latent refine windows (empty for 0–1 windows)."""
+    if len(windows) <= 1:
+        return ""
+    counts: dict[int, int] = {}
+    for w in windows:
+        counts[w.source_window_index] = counts.get(w.source_window_index, 0) + 1
+    seen: dict[int, int] = {}
+    entries: list[str] = []
+    for w in windows:
+        src = w.source_window_index
+        sub = seen.get(src, 0)
+        seen[src] = sub + 1
+        if counts[src] == 1:
+            label = f"W{src + 1}"
+        else:
+            suffix = chr(ord("a") + sub) if sub < 26 else f".{sub + 1}"
+            label = f"W{src + 1}{suffix}"
+        start_px = (int(w.start_lat) // 5) * 17
+        end_px = start_px + int(w.frames)
+        entries.append(f"{label} {start_px / FPS:.1f}–{end_px / FPS:.1f}s")
+    if len(entries) > max_shown:
+        entries = [*entries[: max(1, max_shown - 2)], "…", entries[-1]]
+    if len(windows) > len(counts):
+        return f"Split ({len(counts)}→{len(windows)}): {', '.join(entries)}"
+    return f"Windows: {', '.join(entries)}"
+
+
 def format_status_line(
     settings: VideoHiresSettings,
     frames: int,
@@ -531,6 +559,9 @@ def format_status_line(
                     f"({summary.frames / FPS:.1f}s, {win_label}, {audio_label}) → "
                     f"{settings.steps}-step refine @ {w}×{h}"
                 )
+                win_breakdown = format_planned_windows_summary(planned)
+                if win_breakdown:
+                    parts.append(win_breakdown)
                 if w > 0 and h > 0 and (summary.width, summary.height) == (w, h):
                     parts.append("same size — will refine without spatial upscale")
             except H3Error as exc:
