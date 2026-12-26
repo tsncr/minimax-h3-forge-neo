@@ -1913,32 +1913,108 @@ def valid_front_trim_starts(total_frames: int) -> list[int]:
     return out
 
 
+def _normalize_trimmed_window_specs(
+    raw_specs,
+    total_lat: int,
+    *,
+    fallback_prompt: str = "",
+    fallback_seed: int = 0,
+) -> list[dict]:
+    """Drop subsumed/zero-progress specs, recompute overlaps, and validate coverage of [0, total_lat)."""
+    total = int(total_lat)
+    if total <= 0:
+        return []
+    period = len(FRAME_PER_TOKEN)
+    cleaned: list[dict] = []
+    for spec in raw_specs or ():
+        s_lat = int(spec.get("start_lat", 0))
+        e_lat = int(spec.get("end_lat", 0))
+        length = e_lat - s_lat
+        if s_lat < 0 or e_lat > total or length < 2 or s_lat % period != 0 or (length - 2) % period != 0:
+            continue
+        while cleaned and s_lat <= cleaned[-1]["start_lat"] and e_lat >= cleaned[-1]["end_lat"]:
+            cleaned.pop()
+        if cleaned and e_lat <= cleaned[-1]["end_lat"]:
+            continue
+        cleaned.append(
+            {
+                "start_lat": s_lat,
+                "end_lat": e_lat,
+                "prompt": str(spec.get("prompt", "") or ""),
+                "seed": int(spec.get("seed", 0) or 0),
+            }
+        )
+
+    valid = bool(cleaned) and cleaned[0]["start_lat"] == 0 and cleaned[-1]["end_lat"] == total
+    result: list[dict] = []
+    if valid:
+        for idx, item in enumerate(cleaned):
+            s_lat = item["start_lat"]
+            e_lat = item["end_lat"]
+            length = e_lat - s_lat
+            if idx == 0:
+                ov_frames = 0
+            else:
+                prev_end = cleaned[idx - 1]["end_lat"]
+                prev_len = prev_end - cleaned[idx - 1]["start_lat"]
+                ov_lat = prev_end - s_lat
+                if ov_lat < 2 or ov_lat >= length or ov_lat >= prev_len or (ov_lat - 2) % period != 0:
+                    valid = False
+                    break
+                ov_frames = pixel_frames(ov_lat)
+            result.append(
+                window_spec_entry(
+                    s_lat,
+                    e_lat,
+                    overlap_frames=ov_frames,
+                    prompt=item["prompt"],
+                    seed=item["seed"],
+                )
+            )
+    if valid:
+        return result
+    return [window_spec_entry(0, total, overlap_frames=0, prompt=fallback_prompt, seed=fallback_seed)]
+
+
 def _trim_window_specs(window_specs, keep_lat_t: int) -> list[dict]:
-    trimmed: list[dict] = []
-    for spec in window_specs or ():
+    specs = list(window_specs or ())
+    if not specs:
+        return []
+    keep = int(keep_lat_t)
+    raw: list[dict] = []
+    for spec in specs:
         start_lat = int(spec.get("start_lat", 0))
         end_lat = int(spec.get("end_lat", 0))
-        if start_lat >= keep_lat_t:
+        if start_lat >= keep:
             break
-        clamped_end = min(end_lat, keep_lat_t)
+        clamped_end = min(end_lat, keep)
         if clamped_end <= start_lat:
             continue
-        trimmed.append(
-            window_spec_entry(
-                start_lat,
-                clamped_end,
-                overlap_frames=int(spec.get("overlap_frames", 0) or 0),
-                prompt=str(spec.get("prompt", "") or ""),
-                seed=int(spec.get("seed", 0) or 0),
-            )
+        raw.append(
+            {
+                "start_lat": start_lat,
+                "end_lat": clamped_end,
+                "prompt": str(spec.get("prompt", "") or ""),
+                "seed": int(spec.get("seed", 0) or 0),
+            }
         )
-    return trimmed
+    fallback = raw[0] if raw else specs[0]
+    return _normalize_trimmed_window_specs(
+        raw,
+        keep,
+        fallback_prompt=str(fallback.get("prompt", "") or ""),
+        fallback_seed=int(fallback.get("seed", 0) or 0),
+    )
 
 
 def _shift_and_trim_window_specs(window_specs, drop_lat_t: int) -> list[dict]:
+    specs = list(window_specs or ())
+    if not specs:
+        return []
     drop = int(drop_lat_t)
-    shifted: list[dict] = []
-    for spec in window_specs or ():
+    total_remaining = max((int(s.get("end_lat", 0)) for s in specs), default=0) - drop
+    raw: list[dict] = []
+    for spec in specs:
         start_lat = int(spec.get("start_lat", 0))
         end_lat = int(spec.get("end_lat", 0))
         if end_lat <= drop:
@@ -1947,17 +2023,23 @@ def _shift_and_trim_window_specs(window_specs, drop_lat_t: int) -> list[dict]:
         new_end = end_lat - drop
         if new_end <= new_start:
             continue
-        overlap = 0 if new_start == 0 else int(spec.get("overlap_frames", 0) or 0)
-        shifted.append(
-            window_spec_entry(
-                new_start,
-                new_end,
-                overlap_frames=overlap,
-                prompt=str(spec.get("prompt", "") or ""),
-                seed=int(spec.get("seed", 0) or 0),
-            )
+        raw.append(
+            {
+                "start_lat": new_start,
+                "end_lat": new_end,
+                "prompt": str(spec.get("prompt", "") or ""),
+                "seed": int(spec.get("seed", 0) or 0),
+            }
         )
-    return shifted
+    if total_remaining <= 0:
+        return []
+    fallback = raw[0] if raw else specs[-1]
+    return _normalize_trimmed_window_specs(
+        raw,
+        total_remaining,
+        fallback_prompt=str(fallback.get("prompt", "") or ""),
+        fallback_seed=int(fallback.get("seed", 0) or 0),
+    )
 
 
 def _trim_base_stem(ckpt: Path, prev_video: Path | None, clip_name: str | None = None) -> str:

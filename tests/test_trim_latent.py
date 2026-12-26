@@ -100,17 +100,17 @@ class TrimLatentTests(unittest.TestCase):
             temp_upload_dir.mkdir()
             real_out_dir.mkdir()
             src = temp_upload_dir / "movie.h3full.safetensors"
-            # 124f = 37 latents across 2 window specs: [0, 22) and [22, 37)
+            # 124f = 37 latents across 2 overlapping phase-aligned window specs: [0, 22) and [15, 37)
             video = torch.randn(1, 24, 37, 4, 4)
             specs = [
                 ext.window_spec_entry(0, 22, overlap_frames=0, prompt="beat one", seed=1),
-                ext.window_spec_entry(22, 37, overlap_frames=22, prompt="beat two", seed=2),
+                ext.window_spec_entry(15, 37, overlap_frames=22, prompt="beat two", seed=2),
             ]
             ext.save_full_clip_checkpoint(
                 src, video, None, width=64, height=64, seed=1, window_specs=specs
             )
 
-            # Trim to 90f (27 latents): window 1 untouched, window 2 clamped to [22, 27).
+            # Trim to 90f (27 latents): window 1 untouched, window 2 clamped to [15, 27).
             out_path, _ = ext.trim_checkpoint(src, 90, allowed_roots=(real_out_dir,))
             self.assertEqual(Path(out_path).parent, real_out_dir.resolve())
             self.assertTrue(out_path.endswith("movie_trim90f.h3full.safetensors"))
@@ -120,11 +120,12 @@ class TrimLatentTests(unittest.TestCase):
             self.assertEqual(tuple(loaded.video_latent.shape), (1, 24, 27, 4, 4))
             self.assertEqual(len(loaded.window_specs), 2)
             self.assertEqual(loaded.window_specs[0]["end_lat"], 22)
-            self.assertEqual(loaded.window_specs[1]["start_lat"], 22)
+            self.assertEqual(loaded.window_specs[1]["start_lat"], 15)
             self.assertEqual(loaded.window_specs[1]["end_lat"], 27)
+            self.assertEqual(loaded.window_specs[1]["overlap_frames"], 22)
             self.assertEqual(loaded.window_specs[1]["prompt"], "beat two")
 
-            # Trim to 56f (17 latents): window 2 dropped completely.
+            # Trim to 56f (17 latents): zero-progress [15, 17) tail dropped completely.
             out_short, _ = ext.trim_checkpoint(src, 56, allowed_roots=(real_out_dir,))
             loaded_short = ext.load_checkpoint(out_short)
             self.assertEqual(len(loaded_short.window_specs), 1)
@@ -316,15 +317,15 @@ class TrimLatentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "outputs"
             out_dir.mkdir()
-            # 107f = 32 latents across 2 windows: [0, 17) and [17, 32).
+            # 107f = 32 latents across 2 overlapping phase-aligned windows: [0, 22) and [15, 32).
             src = out_dir / "stitched.h3cont.safetensors"
             companion = out_dir / "stitched.mp4"
             companion.write_bytes(b"mp4")
             video = torch.arange(1 * 24 * 32 * 4 * 4, dtype=torch.float32).reshape(1, 24, 32, 4, 4)
             audio = torch.arange(1 * 32 * 2 * 178, dtype=torch.float32).reshape(1, 32, 2, 178)
             specs = [
-                ext.window_spec_entry(0, 17, overlap_frames=0, prompt="win one", seed=1),
-                ext.window_spec_entry(17, 32, overlap_frames=22, prompt="win two", seed=2),
+                ext.window_spec_entry(0, 22, overlap_frames=0, prompt="win one", seed=1),
+                ext.window_spec_entry(15, 32, overlap_frames=22, prompt="win two", seed=2),
             ]
             # Simulate stitched forward .h3cont where companion MP4 has 51 prefix frames before the 107f tail.
             ext.save_checkpoint(
@@ -373,12 +374,12 @@ class TrimLatentTests(unittest.TestCase):
             self.assertGreaterEqual(loaded.audio_latent.shape[-1], keep_aud)
             self.assertTrue(torch.equal(loaded.audio_latent, audio[:, :, :, drop_aud:]))
 
-            # window_specs shifted left by 10: [0, 17)->[0, 7) overlap=0; [17, 32)->[7, 22) overlap=22.
+            # window_specs shifted left by 10: [0, 22)->[0, 12) overlap=0; [15, 32)->[5, 22) overlap=22.
             self.assertEqual(len(loaded.window_specs), 2)
             self.assertEqual(loaded.window_specs[0]["start_lat"], 0)
-            self.assertEqual(loaded.window_specs[0]["end_lat"], 7)
+            self.assertEqual(loaded.window_specs[0]["end_lat"], 12)
             self.assertEqual(loaded.window_specs[0]["overlap_frames"], 0)
-            self.assertEqual(loaded.window_specs[1]["start_lat"], 7)
+            self.assertEqual(loaded.window_specs[1]["start_lat"], 5)
             self.assertEqual(loaded.window_specs[1]["end_lat"], 22)
             self.assertEqual(loaded.window_specs[1]["overlap_frames"], 22)
 
@@ -388,7 +389,7 @@ class TrimLatentTests(unittest.TestCase):
             self.assertEqual(tuple(t_slice["latent"].shape), (1, 24, 7, 4, 4))
             self.assertEqual(tuple(h_slice["latent"].shape), (1, 24, 7, 4, 4))
 
-            # Drop >= first window boundary (68f -> 20 latents): window 1 dropped, window 2 clipped at 0.
+            # Drop 68f -> 20 latents: subsumed [0, 2) stub dropped, window 2 clipped at [0, 12).
             with patch.object(media, "trim_video_range", side_effect=fake_trim_range):
                 tail2, _ = ext.trim_checkpoint_tail(src, 68, allowed_roots=(out_dir,), relative_paths=True)
             loaded2 = ext.load_checkpoint(tail2)
@@ -1123,6 +1124,108 @@ class TrimLatentTests(unittest.TestCase):
                     delattr(forge_h3, "ui_continuation")
             else:
                 forge_h3.ui_continuation = saved_attr
+
+    def test_trim_and_shift_drop_subsumed_and_zero_progress_specs(self):
+        ext = self.extend
+        specs = [
+            ext.window_spec_entry(0, 32, overlap_frames=0, prompt="win one", seed=1),
+            ext.window_spec_entry(20, 52, overlap_frames=39, prompt="win two", seed=2),
+        ]
+
+        # Head-trim inside overlap region drops the zero-progress trailing spec.
+        for keep_lat in (27, 22):
+            trimmed = ext._trim_window_specs(specs, keep_lat)
+            self.assertEqual(len(trimmed), 1)
+            self.assertEqual((trimmed[0]["start_lat"], trimmed[0]["end_lat"]), (0, keep_lat))
+            self.assertEqual(trimmed[0]["overlap_frames"], 0)
+            self.assertEqual(trimmed[0]["prompt"], "win one")
+
+        # Front-trim across overlap boundary drops the subsumed [0, 7] / [0, 12] stub.
+        for drop_lat in (25, 20, 15):
+            shifted = ext._shift_and_trim_window_specs(specs, drop_lat)
+            expected_end = 52 - drop_lat
+            if drop_lat >= 20:
+                self.assertEqual(len(shifted), 1)
+                self.assertEqual((shifted[0]["start_lat"], shifted[0]["end_lat"]), (0, expected_end))
+                self.assertEqual(shifted[0]["overlap_frames"], 0)
+                self.assertEqual(shifted[0]["prompt"], "win two")
+            else:
+                # drop_lat=15 -> [0, 17] and [5, 37] with overlap=12 (39f) < 17 and < 32
+                self.assertEqual(len(shifted), 2)
+                self.assertEqual((shifted[0]["start_lat"], shifted[0]["end_lat"], shifted[0]["overlap_frames"]), (0, 17, 0))
+                self.assertEqual((shifted[1]["start_lat"], shifted[1]["end_lat"], shifted[1]["overlap_frames"]), (5, 37, 39))
+
+    def test_excise_stitch_bridge_then_plan_upscale_windows(self):
+        from forge_h3 import media, video_hires
+        from forge_h3.native.streams import StreamShapes
+
+        ext = self.extend
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "outputs"
+            out_dir.mkdir()
+            src = out_dir / "multi.h3full.safetensors"
+            specs = [
+                ext.window_spec_entry(0, 32, overlap_frames=0, prompt="first", seed=1),
+                ext.window_spec_entry(20, 52, overlap_frames=39, prompt="second", seed=2),
+            ]
+            video = torch.zeros(1, 24, 52, 4, 4)
+            audio = torch.zeros(1, 32, 2, round(ext.pixel_frames(52) / 24.0 * 40))
+            ext.save_full_clip_checkpoint(src, video, audio, width=64, height=64, seed=1, window_specs=specs)
+
+            # cut_start=56 (17 latents), cut_end=85 (drop=25 -> right=27 latents): exact boundary that
+            # previously left a subsumed [0, 7] stub before [0, 27] and crashed with 39f vs 22f.
+            with patch.object(media, "trim_video", return_value=Path("unused")), patch.object(
+                media, "trim_video_range", return_value=Path("unused")
+            ):
+                (left_path, _), (right_path, _) = ext.excise_checkpoint_middle(
+                    src, 56, 85, allowed_roots=(out_dir,)
+                )
+
+            left_state = ext.load_checkpoint(left_path)
+            right_state = ext.load_checkpoint(right_path)
+            self.assertEqual(len(right_state.window_specs), 1)
+            self.assertEqual(
+                (right_state.window_specs[0]["start_lat"], right_state.window_specs[0]["end_lat"]),
+                (0, 27),
+            )
+            # Bridge middle (22 latent frames) stitched with 39f (12 latent) overlap on both sides.
+            mid_v = torch.zeros(1, 24, 22, 4, 4)
+            mid_a = torch.zeros(1, 32, 2, round(ext.pixel_frames(22) / 24.0 * 40))
+            mid_specs = [ext.window_spec_entry(0, 22, overlap_frames=0, prompt="bridge", seed=9)]
+
+            v1, a1, s1 = ext.stitch_latent_and_specs(
+                left_state.video_latent, left_state.audio_latent, left_state.window_specs,
+                mid_v, mid_a, mid_specs, overlap_frames=39,
+            )
+            v2, a2, s2 = ext.stitch_latent_and_specs(
+                v1, a1, s1,
+                right_state.video_latent, right_state.audio_latent, right_state.window_specs,
+                overlap_frames=39,
+            )
+            stitched = ext.ContinuationState(
+                path=out_dir / "stitched.h3full.safetensors",
+                video_latent=v2, audio_latent=a2,
+                frames=ext.pixel_frames(v2.shape[2]), width=64, height=64, seed=1,
+                is_full=True, window_specs=tuple(s2),
+            )
+            planned = video_hires.plan_latent_upscale_windows(
+                stitched, 1920, 1152, overlap_frames=39, token_budget=56_000
+            )
+            self.assertGreaterEqual(len(planned), 1)
+            for idx in range(1, len(planned)):
+                prev, cur = planned[idx - 1], planned[idx]
+                ov_lat = ext.overlap_latent_t(cur.overlap_frames)
+                self.assertGreater(ov_lat, 0)
+                self.assertLess(ov_lat, cur.end_lat - cur.start_lat)
+                self.assertLess(ov_lat, prev.end_lat - prev.start_lat)
+                prev_v = v2[:, :, prev.start_lat:prev.end_lat]
+                prev_a = video_hires.slice_source_audio_latent(a2, prev.start_lat, prev.frames)
+                guide = ext.slice_tail(prev_v, prev_a, cur.overlap_frames)
+                shapes = StreamShapes(
+                    video=(1, 24, cur.end_lat - cur.start_lat, 4, 4),
+                    audio=(1, 32, 2, round(cur.frames / 24.0 * 40)),
+                )
+                ext.pack_guide_latents(guide, shapes)
 
 
 if __name__ == "__main__":

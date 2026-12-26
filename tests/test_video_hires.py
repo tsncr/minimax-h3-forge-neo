@@ -1431,6 +1431,114 @@ class FromLatentTests(unittest.TestCase):
         self.assertEqual(len(planned_32), 1)
         self.assertEqual(planned_32[0].frames, 124)
 
+    def test_plan_sanitizes_legacy_trimmed_specs_and_clamps_overlap(self):
+        from pathlib import Path
+
+        from forge_h3.native.streams import StreamShapes
+
+        def _assert_windows_packable(state, planned):
+            self.assertEqual(planned[0].start_lat, 0)
+            self.assertEqual(planned[-1].end_lat, state.video_latent.shape[2])
+            for idx in range(1, len(planned)):
+                prev, cur = planned[idx - 1], planned[idx]
+                ov_lat = extend.overlap_latent_t(cur.overlap_frames)
+                self.assertEqual(ov_lat, prev.end_lat - cur.start_lat)
+                self.assertLess(ov_lat, cur.end_lat - cur.start_lat)
+                self.assertLess(ov_lat, prev.end_lat - prev.start_lat)
+                prev_v = state.video_latent[:, :, prev.start_lat:prev.end_lat]
+                prev_a = video_hires.slice_source_audio_latent(state.audio_latent, prev.start_lat, prev.frames)
+                guide = extend.slice_tail(prev_v, prev_a, cur.overlap_frames)
+                shapes = StreamShapes(
+                    video=(1, 24, cur.end_lat - cur.start_lat, state.height // 16, state.width // 16),
+                    audio=(1, 32, 2, round(cur.frames / 24.0 * 40)),
+                )
+                extend.pack_guide_latents(guide, shapes)
+
+        # 1) Exact already-saved bridged/front-trimmed crash: [25, 32] (22f) with 39f overlap after [5, 37].
+        crash_specs = (
+            extend.window_spec_entry(0, 12, overlap_frames=0, prompt="left", seed=1),
+            extend.window_spec_entry(5, 37, overlap_frames=22, prompt="bridge", seed=2),
+            extend.window_spec_entry(25, 32, overlap_frames=39, prompt="bad stub", seed=3),
+            extend.window_spec_entry(25, 52, overlap_frames=39, prompt="right", seed=4),
+        )
+        crash_state = extend.ContinuationState(
+            path=Path("legacy_bridge.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 52, 4, 4),
+            audio_latent=torch.zeros(1, 32, 2, round(extend.pixel_frames(52) / 24.0 * 40)),
+            frames=extend.pixel_frames(52), width=64, height=64, seed=1,
+            is_full=True, window_specs=crash_specs,
+        )
+        planned_crash = video_hires.plan_latent_upscale_windows(
+            crash_state, 1024, 576, overlap_frames=39, token_budget=256_000
+        )
+        self.assertEqual([w.prompt for w in planned_crash], ["left", "bridge", "right"])
+        _assert_windows_packable(crash_state, planned_crash)
+
+        # 2) Already-saved front-trimmed [[0, 7], [0, 27]] drops subsumed [0, 7].
+        ft_state = extend.ContinuationState(
+            path=Path("legacy_ft.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 27, 4, 4),
+            audio_latent=torch.zeros(1, 32, 2, round(extend.pixel_frames(27) / 24.0 * 40)),
+            frames=extend.pixel_frames(27), width=64, height=64, seed=1,
+            is_full=True,
+            window_specs=(
+                extend.window_spec_entry(0, 7, overlap_frames=0, prompt="stub", seed=1),
+                extend.window_spec_entry(0, 27, overlap_frames=0, prompt="real", seed=2),
+            ),
+        )
+        planned_ft = video_hires.plan_latent_upscale_windows(ft_state, 1024, 576, overlap_frames=22, token_budget=256_000)
+        self.assertEqual(len(planned_ft), 1)
+        self.assertEqual(planned_ft[0].prompt, "real")
+
+        # 3) Already-saved head-trimmed [[0, 27], [20, 27]] drops zero-progress [20, 27].
+        ht_state = extend.ContinuationState(
+            path=Path("legacy_ht.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 27, 4, 4),
+            audio_latent=torch.zeros(1, 32, 2, round(extend.pixel_frames(27) / 24.0 * 40)),
+            frames=extend.pixel_frames(27), width=64, height=64, seed=1,
+            is_full=True,
+            window_specs=(
+                extend.window_spec_entry(0, 27, overlap_frames=0, prompt="kept", seed=1),
+                extend.window_spec_entry(20, 27, overlap_frames=22, prompt="zero", seed=2),
+            ),
+        )
+        planned_ht = video_hires.plan_latent_upscale_windows(ht_state, 1024, 576, overlap_frames=22, token_budget=256_000)
+        self.assertEqual(len(planned_ht), 1)
+        self.assertEqual(planned_ht[0].prompt, "kept")
+
+        # 4) High-resolution max_lat == 12 (39f) clamps inter-window 39f overlap down to 22f with zero gaps.
+        hi_state = extend.ContinuationState(
+            path=Path("hi.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 52, 4, 4),
+            audio_latent=torch.zeros(1, 32, 2, round(extend.pixel_frames(52) / 24.0 * 40)),
+            frames=extend.pixel_frames(52), width=64, height=64, seed=1,
+            is_full=True,
+            window_specs=(
+                extend.window_spec_entry(0, 32, overlap_frames=0, prompt="a", seed=1),
+                extend.window_spec_entry(20, 52, overlap_frames=39, prompt="b", seed=2),
+            ),
+        )
+        self.assertEqual(video_hires.max_refine_latent_frames(2048, 2048, token_budget=50_000), 12)
+        planned_hi = video_hires.plan_latent_upscale_windows(hi_state, 2048, 2048, overlap_frames=39, token_budget=50_000)
+        self.assertGreater(len(planned_hi), 2)
+        _assert_windows_packable(hi_state, planned_hi)
+
+        # 5) Unrecoverable gap falls back cleanly to single [0, total_lat) span.
+        gap_state = extend.ContinuationState(
+            path=Path("gap.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 52, 4, 4),
+            audio_latent=None,
+            frames=extend.pixel_frames(52), width=64, height=64, seed=7,
+            is_full=True,
+            window_specs=(
+                extend.window_spec_entry(0, 12, overlap_frames=0, prompt="a", seed=1),
+                extend.window_spec_entry(25, 52, overlap_frames=0, prompt="b", seed=2),
+            ),
+        )
+        planned_gap = video_hires.plan_latent_upscale_windows(gap_state, 1024, 576, token_budget=256_000)
+        self.assertEqual(len(planned_gap), 1)
+        self.assertEqual((planned_gap[0].start_lat, planned_gap[0].end_lat), (0, 52))
+
 
 if __name__ == "__main__":
     unittest.main()

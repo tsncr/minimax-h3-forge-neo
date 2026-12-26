@@ -404,24 +404,56 @@ def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frame
     return chunks
 
 
+def _sanitize_stored_specs(specs, total_lat: int) -> list[dict]:
+    """Drop subsumed/zero-progress/bad-phase specs and recompute overlaps (fixes already-saved trimmed files)."""
+    total = int(total_lat)
+    cleaned: list[dict] = []
+    for item in specs or ():
+        s_lat = int(item.get("start_lat", 0))
+        e_lat = int(item.get("end_lat", 0))
+        length = e_lat - s_lat
+        if s_lat < 0 or e_lat > total or length < 2 or s_lat % 5 != 0 or (length - 2) % 5 != 0:
+            continue
+        while cleaned and s_lat <= int(cleaned[-1]["start_lat"]) and e_lat >= int(cleaned[-1]["end_lat"]):
+            cleaned.pop()
+        if cleaned and e_lat <= int(cleaned[-1]["end_lat"]):
+            continue
+        ov_frames = 0 if not cleaned else extend.pixel_frames(int(cleaned[-1]["end_lat"]) - s_lat)
+        cleaned.append(
+            extend.window_spec_entry(
+                s_lat,
+                e_lat,
+                overlap_frames=ov_frames,
+                prompt=str(item.get("prompt") or ""),
+                seed=int(item.get("seed", 0) or 0),
+            )
+        )
+    return cleaned
+
+
 def _valid_stored_specs(specs, total_lat: int) -> bool:
-    """Validate stored window_specs satisfy H3's 5k + 2 temporal phase alignment (17 px frames per 5 latents)."""
+    """Validate stored window_specs satisfy H3's 5k + 2 temporal phase alignment and strict overlap bounds."""
     if not specs:
         return False
-    if int(specs[0]["start_lat"]) != 0 or int(specs[-1]["end_lat"]) != total_lat:
+    total = int(total_lat)
+    if int(specs[0]["start_lat"]) != 0 or int(specs[-1]["end_lat"]) != total:
         return False
     prev_end = None
+    prev_length = None
     for idx, item in enumerate(specs):
         s_lat = int(item["start_lat"])
         e_lat = int(item["end_lat"])
         length = e_lat - s_lat
-        if s_lat % 5 != 0 or length < 2 or (length - 2) % 5 != 0:
+        if s_lat < 0 or e_lat > total or s_lat % 5 != 0 or length < 2 or (length - 2) % 5 != 0:
             return False
-        if idx > 0 and prev_end is not None:
+        if idx > 0 and prev_end is not None and prev_length is not None:
+            if e_lat <= prev_end:
+                return False
             ov = prev_end - s_lat
-            if ov < 2 or (ov - 2) % 5 != 0:
+            if ov < 2 or ov >= length or ov >= prev_length or (ov - 2) % 5 != 0:
                 return False
         prev_end = e_lat
+        prev_length = length
     return True
 
 
@@ -439,12 +471,9 @@ def plan_latent_upscale_windows(
         raw_specs = extend.source_window_specs(source)
     else:
         total_lat = extend.latent_frames(int(source.frames))
-        stored = list(getattr(source, "window_specs", ()) or ())
-        if _valid_stored_specs(stored, total_lat):
-            raw_specs = [dict(item) for item in stored]
-        else:
-            raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
+        raw_specs = list(getattr(source, "window_specs", ()) or ())
 
+    raw_specs = _sanitize_stored_specs(raw_specs, total_lat)
     if not _valid_stored_specs(raw_specs, total_lat):
         raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
 
@@ -453,10 +482,18 @@ def plan_latent_upscale_windows(
     for idx, spec in enumerate(raw_specs):
         s_lat = int(spec["start_lat"])
         e_lat = int(spec["end_lat"])
-        if idx == 0:
+        if not planned:
             first_ov = 0
         else:
-            prev_end = int(raw_specs[idx - 1]["end_lat"])
+            prev_end = planned[-1].end_lat
+            prev_len = planned[-1].end_lat - planned[-1].start_lat
+            if e_lat <= prev_end:
+                continue
+            raw_ov_lat = prev_end - s_lat
+            max_ov_lat = min(max_lat, prev_len) - 5
+            max_ov_lat = max(2, ((max_ov_lat - 2) // 5) * 5 + 2)
+            if raw_ov_lat > max_ov_lat:
+                s_lat = prev_end - max_ov_lat
             first_ov = extend.pixel_frames(prev_end - s_lat)
         planned.extend(
             _chunk_latent_span(
