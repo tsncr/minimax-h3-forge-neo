@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install system FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install numpy pillow safetensors pytest ruff playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Lint Python with ruff
+        run: ruff check forge_h3 tests scripts/forge_h3.py
+
+      - name: Check JavaScript syntax
+        run: |
+          for f in javascript/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run Python test suite
+        run: python3 -m pytest --ignore=tests/test_h3_js_playwright.py
+
+      - name: Run Playwright JS test suite
+        run: python3 -m pytest -v tests/test_h3_js_playwright.py

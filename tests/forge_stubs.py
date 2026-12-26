@@ -4,11 +4,160 @@ Only the names the extension touches exist; anything else raises AttributeError,
 extension starts depending on more of Forge.
 """
 
+import importlib.machinery
 import importlib.util
+import math
+import sys
 import types
 
 # the extension's kernels need Forge Neo's comfy-kitchen; a Python without it (the system one) skips what imports them
 KITCHEN = importlib.util.find_spec("comfy_kitchen") is not None
+
+
+def _build_hadamard(size: int, device=None, dtype=None):
+    """Normalized regular Hadamard matrix matching comfy-kitchen's ConvRot basis."""
+    import torch
+
+    if size < 4 or (size & (size - 1)) or math.log(size, 4) % 1:
+        raise ValueError(f"ConvRot group size must be a power of 4, got {size}")
+    h4 = torch.tensor(
+        [[1.0, 1.0, 1.0, -1.0],
+         [1.0, 1.0, -1.0, 1.0],
+         [1.0, -1.0, 1.0, 1.0],
+         [-1.0, 1.0, 1.0, 1.0]],
+        dtype=torch.float32,
+    )
+    h = h4
+    while h.shape[0] < size:
+        h = torch.kron(h, h4)
+    out = h / math.sqrt(size)
+    return out.to(device=device, dtype=dtype if dtype is not None else torch.float32)
+
+
+def _apply_rms_rope_split_half_(x, freqs, weight, epsilon: float, rot_dim: int | None):
+    """In-place per-head RMSNorm + partial split-half 2x2 RoPE in fp32, cast back to x.dtype."""
+    import torch
+    import torch.nn.functional as F
+
+    orig_dtype = x.dtype
+    xf = x.float()
+    wf = weight.to(device=xf.device, dtype=torch.float32) if weight is not None else None
+    normed = F.rms_norm(xf, (xf.shape[-1],), weight=wf, eps=float(epsilon))
+
+    dim_rot = freqs.shape[-3] * 2 if rot_dim is None else int(rot_dim)
+    if dim_rot > 0:
+        half = dim_rot // 2
+        f = freqs[..., :half, :, :].to(device=xf.device, dtype=torch.float32)
+        rot = normed[..., :dim_rot]
+        first = rot[..., :half]
+        second = rot[..., half:]
+        out_first = first * f[..., 0, 0] + second * f[..., 0, 1]
+        out_second = first * f[..., 1, 0] + second * f[..., 1, 1]
+        if dim_rot < normed.shape[-1]:
+            rotated = torch.cat((out_first, out_second, normed[..., dim_rot:]), dim=-1)
+        else:
+            rotated = torch.cat((out_first, out_second), dim=-1)
+    else:
+        rotated = normed
+    x.copy_(rotated.to(orig_dtype))
+
+
+def rms_rope_split_half_(q, k, freqs, q_weight, k_weight=None, epsilon: float = 1e-6, rot_dim: int | None = None):
+    """Pure-PyTorch equivalent of comfy_kitchen.rms_rope_split_half_ (in-place RMSNorm + split-half RoPE)."""
+    if k_weight is None:
+        k_weight = q_weight
+    _apply_rms_rope_split_half_(q, freqs, q_weight, epsilon, rot_dim)
+    _apply_rms_rope_split_half_(k, freqs, k_weight, epsilon, rot_dim)
+    return q, k
+
+
+def quantize_int8_convrot_weight(weight, group_size: int = 256):
+    """Per-row symmetric INT8 weight quantization in the regular Hadamard (ConvRot) basis."""
+    import torch
+
+    w = weight.float()
+    if w.ndim != 2 or w.shape[1] % group_size != 0:
+        raise ValueError(f"Expected 2D weight with columns divisible by {group_size}, got {tuple(w.shape)}")
+    h = _build_hadamard(group_size, device=w.device, dtype=torch.float32)
+    rotated = (w.reshape(w.shape[0], -1, group_size) @ h).reshape(w.shape)
+    scale = rotated.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
+    q = torch.clamp(torch.round(rotated / scale), -127.0, 127.0).to(torch.int8)
+    return q, scale
+
+
+def dequantize_int8_convrot_weight(q, scale, group_size: int = 256):
+    """Inverse of quantize_int8_convrot_weight: W = (q * scale) @ H^T per group."""
+    import torch
+
+    w_rot = q.float() * torch.as_tensor(scale, device=q.device, dtype=torch.float32)
+    if w_rot.ndim != 2 or w_rot.shape[1] % group_size != 0:
+        raise ValueError(f"Expected 2D quantized weight with columns divisible by {group_size}, got {tuple(w_rot.shape)}")
+    h = _build_hadamard(group_size, device=q.device, dtype=torch.float32)
+    return (w_rot.reshape(w_rot.shape[0], -1, group_size) @ h.T).reshape(w_rot.shape)
+
+
+def _package_module(name: str, *, is_package: bool = False, **attributes) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    mod.__spec__ = importlib.machinery.ModuleSpec(name, loader=None, is_package=is_package)
+    if is_package:
+        mod.__path__ = []
+    for key, value in attributes.items():
+        setattr(mod, key, value)
+    return mod
+
+
+def build_comfy_kitchen_shim() -> dict[str, types.ModuleType]:
+    """Build pure-PyTorch comfy_kitchen package + submodules for CPU testing without comfy-kitchen."""
+    quantization = _package_module(
+        "comfy_kitchen.backends.eager.quantization",
+        quantize_int8_convrot_weight=quantize_int8_convrot_weight,
+        dequantize_int8_convrot_weight=dequantize_int8_convrot_weight,
+    )
+    eager = _package_module(
+        "comfy_kitchen.backends.eager",
+        is_package=True,
+        quantization=quantization,
+    )
+    backends = _package_module(
+        "comfy_kitchen.backends",
+        is_package=True,
+        eager=eager,
+    )
+    root = _package_module(
+        "comfy_kitchen",
+        is_package=True,
+        __h3_test_shim__=True,
+        rms_rope_split_half_=rms_rope_split_half_,
+        sol_attn_is_available=lambda device=None: False,
+        backends=backends,
+    )
+    return {
+        "comfy_kitchen": root,
+        "comfy_kitchen.backends": backends,
+        "comfy_kitchen.backends.eager": eager,
+        "comfy_kitchen.backends.eager.quantization": quantization,
+    }
+
+
+def install_comfy_kitchen_shim() -> bool:
+    """Install the pure-PyTorch comfy_kitchen shim when real comfy_kitchen is absent and torch is available.
+
+    Never overrides an already-installed real comfy_kitchen package.
+    Returns True if the shim was newly installed, False otherwise.
+    """
+    global KITCHEN
+    if "comfy_kitchen" in sys.modules:
+        KITCHEN = True
+        return False
+    if importlib.util.find_spec("comfy_kitchen") is not None:
+        KITCHEN = True
+        return False
+    if importlib.util.find_spec("torch") is None:
+        KITCHEN = False
+        return False
+    sys.modules.update(build_comfy_kitchen_shim())
+    KITCHEN = True
+    return True
 
 
 def module(name, **attributes):

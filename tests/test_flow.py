@@ -496,10 +496,14 @@ class FlowTests(unittest.TestCase):
         video = refs[1]
         self.assertEqual((video["latent_t"], video["latent_h"], video["latent_w"]), (12, 2, 2))
         self.assertEqual(tuple(video["latent"].shape), (1, 24, 12, 2, 2))
-        # the references join the DiT sequence, so their latents are reserved as Forge reserves the packed one
-        elements = sum(r[key].numel() for r in refs for key in ("latent", "audio_latent") if r.get(key) is not None)
+        # video_sampling_tokens inside _reserve_video already counts refs, keyframes, and vision spans
+        from forge_h3.native.engine import video_sampling_memory
+        shapes = self.engine.generation.shapes
+        packed = shapes.video_size + math.prod(shapes.audio[1:])
+        video_extra = max(0, video_sampling_memory(self.engine.generation, attention_mode="dense")
+                          - int(forge_memory_estimate([1, 1, 1, packed])))
         self.assertAlmostEqual(self.engine.forge_objects.unet.extra_preserved_memory_during_sampling,
-                               int(forge_memory_estimate([2, 1, elements])), delta=1)
+                               video_extra, delta=1)
         self.assertEqual((video["ref_audio_t"], tuple(video["audio_latent"].shape)), (120, (1, 32, 2, 120)))
         # Qwen sees one frame every half second, the soundtrack label first
         (shown,) = self.engine.text_processing_engine_h3.videos
@@ -738,10 +742,14 @@ class FlowTests(unittest.TestCase):
         self.assertEqual((first_run.strength, second_run.strength, second_run.sigma_end), (0.7, 0.3, 0.4))  # end 0.6 = sigma 0.4 here
         self.assertFalse(torch.equal(first_run.hint, second_run.hint))  # gray against the plain video
         self.assertEqual(unet.extra, [patcher])
-        # the hidden state, then a stream and a block output for each control
+        # the hidden state, then a stream and a block output for each control, plus _reserve_video's delta
+        from forge_h3.native.engine import video_sampling_memory
         shapes = self.engine.generation.shapes
         tokens = shapes.video_size // 24 // 4 + shapes.audio[-1] * 2
-        self.assertEqual(unet.memory, 5 * tokens * unet.model.diffusion_model.hidden_size * 2)
+        packed = shapes.video_size + math.prod(shapes.audio[1:])
+        video_extra = max(0, video_sampling_memory(self.engine.generation, attention_mode="dense")
+                          - int(forge_memory_estimate([1, 1, 1, packed])))
+        self.assertEqual(unet.memory, 5 * tokens * unet.model.diffusion_model.hidden_size * 2 + video_extra)
         params = {k: v for k, v in p.extra_generation_params.items() if k.startswith("H3 Control")}
         self.assertEqual(params, {"H3 Control model": model_file.stem, "H3 Control strength": 0.7,
                                   "H3 Control preprocessor": "gray", "H3 Control 2 strength": 0.3,
