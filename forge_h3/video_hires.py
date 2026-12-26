@@ -43,6 +43,10 @@ MIN_STRENGTH = 0.05
 MAX_STRENGTH = 0.98
 # Safe per-window video token ceiling for Stage-2 refine (~73f @ 1920x1152, ~90f @ 1664x1152, ~192f @ 1280x768).
 MAX_REFINE_VIDEO_TOKENS = 56_000
+FROM_LATENT_FACTOR_MIN = 1.0
+FROM_LATENT_FACTOR_MAX = 4.0
+FROM_LATENT_FACTOR_STEP = 0.05
+FROM_LATENT_FACTOR_DEFAULT = 2.0
 
 # Wan2GP "H3 Regenerate 2K 2 Phases" curve at video flow shift 12.
 VIDEO_REGEN_SIGMAS = (0.909375, 0.857143, 0.666667)
@@ -139,6 +143,59 @@ def draft_size(width: int, height: int, scale_label: str) -> tuple[int, int] | N
     if dw == w and dh == h:
         return None
     return dw, dh
+
+
+def scaled_latent_size(
+    source_w: int,
+    source_h: int,
+    factor: float,
+    *,
+    max_width: int | None = None,
+    max_height: int | None = None,
+) -> tuple[int, int] | None:
+    """Return `(width, height)` scaled by `factor`, snapped to 32px and aspect-ratio-capped to slider maxes."""
+    try:
+        sw, sh = int(source_w or 0), int(source_h or 0)
+        eff_factor = float(factor)
+    except (TypeError, ValueError):
+        return None
+    if sw <= 0 or sh <= 0 or not math.isfinite(eff_factor) or eff_factor <= 0:
+        return None
+    if max_width is not None and max_width > 0 and sw * eff_factor > max_width:
+        eff_factor = min(eff_factor, max_width / sw)
+    if max_height is not None and max_height > 0 and sh * eff_factor > max_height:
+        eff_factor = min(eff_factor, max_height / sh)
+
+    def _snap(raw: float, limit: int | None) -> int:
+        snapped = int(round(raw / GRID_MULTIPLE)) * GRID_MULTIPLE
+        if limit is not None and limit > 0 and snapped > limit:
+            snapped = (int(limit) // GRID_MULTIPLE) * GRID_MULTIPLE
+        floor = (
+            min(MIN_DRAFT_SIDE, (int(limit) // GRID_MULTIPLE) * GRID_MULTIPLE)
+            if (limit is not None and limit > 0)
+            else MIN_DRAFT_SIDE
+        )
+        return max(max(GRID_MULTIPLE, floor), snapped)
+
+    return _snap(sw * eff_factor, max_width), _snap(sh * eff_factor, max_height)
+
+
+def from_latent_target_size(
+    source_latent,
+    factor: float,
+    *,
+    max_width: int | None = None,
+    max_height: int | None = None,
+) -> tuple[int, int] | None:
+    """Inspect a `.h3cont`/`.h3full` latent header and compute its scaled `(width, height)` target."""
+    path = extend.extract_file_path(source_latent)
+    if not path:
+        return None
+    try:
+        summary = extend.inspect_checkpoint(path)
+    except (H3Error, OSError):
+        return None
+    return scaled_latent_size(summary.width, summary.height, factor, max_width=max_width, max_height=max_height)
 
 
 def _interpolate_curve(curve: tuple[float, ...], steps: int, start_sigma: float) -> tuple[float, ...]:

@@ -77,6 +77,7 @@ class GradioSmoke(unittest.TestCase):
             panel = ui.Panel(False)
             for component in (panel.accordion, panel.frames, panel.blank_accordion, panel.reference_media,
                               panel.accel_accordion, panel.accel_status, panel.hires_opts_row,
+                              panel.hires_from_latent_row, panel.hires_from_latent_factor,
                               panel.continuation_accordion, panel.cont_stitch, panel.cont_prompts, panel.cont_to,
                               panel.cont_direction, panel.prompt_bar, panel.bar_slots, panel.start_slot,
                               panel.start_frame, panel.start_frame_scale, panel.start_img2img_note, panel.cont_from,

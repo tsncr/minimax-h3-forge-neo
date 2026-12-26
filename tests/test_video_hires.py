@@ -1363,6 +1363,43 @@ class FromLatentTests(unittest.TestCase):
         self.assertIn("W10 ", compact)
         self.assertNotIn("W6 ", compact)
 
+    def test_scaled_latent_size_and_from_latent_target_size(self):
+        import tempfile
+        from pathlib import Path
+
+        self.assertEqual(video_hires.scaled_latent_size(960, 576, 2.0), (1920, 1152))
+        self.assertEqual(video_hires.scaled_latent_size(960, 576, 1.5), (1440, 864))
+        self.assertEqual(video_hires.scaled_latent_size(960, 576, 1.0), (960, 576))
+        # Snaps to 32px grid and respects aspect-ratio-preserving max bounds.
+        self.assertEqual(video_hires.scaled_latent_size(800, 480, 1.33), (1056, 640))
+        capped = video_hires.scaled_latent_size(960, 576, 4.0, max_width=2048, max_height=2048)
+        self.assertLessEqual(capped[0], 2048)
+        self.assertLessEqual(capped[1], 2048)
+        self.assertEqual(capped, (2048, 1216))
+        capped_h = video_hires.scaled_latent_size(576, 960, 4.0, max_width=2048, max_height=2048)
+        self.assertEqual(capped_h, (1216, 2048))
+        # Small limit below MIN_DRAFT_SIDE floors safely to a 32px multiple <= limit.
+        self.assertEqual(video_hires.scaled_latent_size(128, 128, 2.0, max_width=200, max_height=200), (192, 192))
+        # Invalid inputs return None.
+        self.assertIsNone(video_hires.scaled_latent_size(0, 576, 2.0))
+        self.assertIsNone(video_hires.scaled_latent_size(960, -1, 2.0))
+        self.assertIsNone(video_hires.scaled_latent_size(960, 576, 0.0))
+        self.assertIsNone(video_hires.scaled_latent_size(960, 576, float("nan")))
+
+        self.assertIsNone(video_hires.from_latent_target_size(None, 2.0))
+        self.assertIsNone(video_hires.from_latent_target_size("missing_file.h3cont.safetensors", 2.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "draft.h3cont.safetensors"
+            extend.save_single_window_checkpoint(
+                ckpt, torch.zeros(1, 24, 12, 36, 60), None,
+                width=960, height=576, prompt="test", seed=1,
+            )
+            self.assertEqual(video_hires.from_latent_target_size(str(ckpt), 2.0), (1920, 1152))
+            self.assertEqual(
+                video_hires.from_latent_target_size(str(ckpt), 3.0, max_width=2048, max_height=2048),
+                (2048, 1216),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

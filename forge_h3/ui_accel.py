@@ -101,17 +101,38 @@ class AccelFields:
             elem_id=f"{self.tab}_h3_hires_source_latent",
         )
         start_hidden(self.hires_source_latent)
-        self.hires_override_loras = gr.Checkbox(
-            value=False,
-            label="Ignore latent LoRAs",
-            info=(
-                "Ignore LoRA tags saved in the latent and use only <lora:...> tags in the prompt box "
-                "(leave box empty for base model; stored per-window prompts are still restored)."
-            ),
+        with gr.Row(
             visible=False,
-            elem_id=f"{self.tab}_h3_hires_override_loras",
-        )
-        start_hidden(self.hires_override_loras)
+            elem_id=f"{self.tab}_h3_from_latent_row",
+            elem_classes=["h3-bar-row", "h3-from-latent-row"],
+        ) as self.hires_from_latent_row:
+            start_hidden(self.hires_from_latent_row)
+            self.hires_from_latent_factor = gr.Slider(
+                minimum=video_hires.FROM_LATENT_FACTOR_MIN,
+                maximum=video_hires.FROM_LATENT_FACTOR_MAX,
+                step=video_hires.FROM_LATENT_FACTOR_STEP,
+                value=video_hires.FROM_LATENT_FACTOR_DEFAULT,
+                label="Latent upscale factor",
+                info="Auto-sets Width × Height from the source latent (snapped to 32px).",
+                visible=False,
+                elem_id=f"{self.tab}_h3_hires_from_latent_factor",
+                scale=2,
+                min_width=200,
+            )
+            start_hidden(self.hires_from_latent_factor)
+            self.hires_override_loras = gr.Checkbox(
+                value=False,
+                label="Ignore latent LoRAs",
+                info=(
+                    "Ignore LoRA tags saved in the latent and use only <lora:...> tags in the prompt box "
+                    "(leave box empty for base model; stored per-window prompts are still restored)."
+                ),
+                visible=False,
+                elem_id=f"{self.tab}_h3_hires_override_loras",
+                scale=1,
+                min_width=170,
+            )
+            start_hidden(self.hires_override_loras)
         self.accel_status = gr.Markdown(
             "",
             visible=False,
@@ -342,11 +363,34 @@ class AccelFields:
                 gr.update(value=desmear_note, visible=bool(desmear_note)),
                 gr.update(visible=settings.is_from_latent),
                 gr.update(visible=settings.is_from_latent),
+                gr.update(visible=settings.is_from_latent),
+                gr.update(visible=settings.is_from_latent),
                 gr.update(visible=settings.active),
             )
 
         def on_refiner_change(refiner):
             return gr.update(value=video_hires.default_strength_for(str(refiner or video_hires.REFINER_CURRENT)))
+
+        def _slider_max(comp) -> int | None:
+            raw = getattr(comp, "maximum", None)
+            try:
+                val = int(raw) if raw not in (None, "") else 0
+            except (TypeError, ValueError):
+                return None
+            return val if val > 0 else None
+
+        def apply_from_latent_factor(hires_scale, source_latent, factor):
+            if str(hires_scale or "") != video_hires.SCALE_FROM_LATENT:
+                return gr.update(), gr.update()
+            target = video_hires.from_latent_target_size(
+                source_latent,
+                factor,
+                max_width=_slider_max(width_comp),
+                max_height=_slider_max(height_comp),
+            )
+            if target is None:
+                return gr.update(), gr.update()
+            return gr.update(value=target[0]), gr.update(value=target[1])
 
         accel_inputs = [
             self.saved,
@@ -378,6 +422,8 @@ class AccelFields:
             self.hires_lora_note,
             self.desmear_model_note,
             self.hires_source_latent,
+            self.hires_from_latent_row,
+            self.hires_from_latent_factor,
             self.hires_override_loras,
             self.hires_opts_row,
         ]
@@ -395,6 +441,15 @@ class AccelFields:
             queue=False,
             show_progress=False,
         ).then(**accel_kw)
+        if width_comp is not None and height_comp is not None:
+            for comp in (self.hires_from_latent_factor, self.hires_source_latent, self.hires_scale):
+                comp.change(
+                    apply_from_latent_factor,
+                    inputs=[self.hires_scale, self.hires_source_latent, self.hires_from_latent_factor],
+                    outputs=[width_comp, height_comp],
+                    queue=False,
+                    show_progress=False,
+                )
         watched = [
             self.hires_scale,
             self.attention_mode,
