@@ -110,13 +110,13 @@ def still_sampling_memory(generation: Generation) -> int:
 
 
 # Video sampling peak working VRAM after MLP/QKV/out_proj/FinalLayer token chunking (native/dit.py).
-# Sparse (Veda) budget covers per-head-group tile buffers + Triton workspace (~88 KiB/tok + 2 GiB headroom);
-# dense budget covers full-sequence attention activations + allocator fragmentation (~112 KiB/tok + 2.25 GiB).
+# Sparse (Veda) budget covers per-head-group tile buffers + Triton workspace (~64 KiB/tok + 1 GiB headroom);
+# dense budget covers full-sequence attention activations + allocator fragmentation (~88 KiB/tok + 1.25 GiB).
 # `_reserve_video` subtracts Forge's own `unet.model.memory_required([batch, 1, 1, packed])` from this target.
-VIDEO_SPARSE_BYTES_PER_TOKEN = 88 * 1024
-VIDEO_SPARSE_FIXED_BYTES = 2048 * 1024 * 1024
-VIDEO_DENSE_BYTES_PER_TOKEN = 112 * 1024
-VIDEO_DENSE_FIXED_BYTES = 2304 * 1024 * 1024
+VIDEO_SPARSE_BYTES_PER_TOKEN = 64 * 1024
+VIDEO_SPARSE_FIXED_BYTES = 1024 * 1024 * 1024
+VIDEO_DENSE_BYTES_PER_TOKEN = 88 * 1024
+VIDEO_DENSE_FIXED_BYTES = 1280 * 1024 * 1024
 
 
 def video_sampling_tokens(generation: Generation) -> int:

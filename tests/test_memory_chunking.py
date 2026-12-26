@@ -277,17 +277,27 @@ class ReserveVideoTests(unittest.TestCase):
                     baseline = batch * packed * 2 * 0.02 * model.MiniMaxH3.memory_usage_factor * 1024 * 1024
                     self.assertLess(baseline, target, f"{mode} batch={batch}")
 
-            # 1920x1152 x 107f (32 lat, 72x120 spatial) with Veda must reserve >= 7.5 GiB to avoid 24 GB OOM.
+            # 1920x1152 x 107f (32 lat, 72x120 spatial) with Veda targets ~5.3 GiB (~1 GiB headroom on 24 GB).
             shapes_2k = types.SimpleNamespace(
                 video=(1, 24, 32, 72, 120),
                 audio=(1, 32, 2, 178),
                 video_size=24 * 32 * 72 * 120,
             )
             gen_2k = types.SimpleNamespace(shapes=shapes_2k, keyframes=[], refs=[], vision_spans=[])
-            self.assertGreaterEqual(
-                engine.video_sampling_memory(gen_2k, attention_mode="veda"),
-                int(7.5 * 1024**3),
+            mem_2k_veda = engine.video_sampling_memory(gen_2k, attention_mode="veda")
+            self.assertGreaterEqual(mem_2k_veda, int(5.0 * 1024**3))
+            self.assertLess(mem_2k_veda, int(6.0 * 1024**3))
+
+            # 2048x1152 x 73f (22 lat, 72x128 spatial) with Veda targets ~4.2 GiB so 15.3 GB DiT fits on 24 GB.
+            shapes_2048 = types.SimpleNamespace(
+                video=(1, 24, 22, 72, 128),
+                audio=(1, 32, 2, 122),
+                video_size=24 * 22 * 72 * 128,
             )
+            gen_2048 = types.SimpleNamespace(shapes=shapes_2048, keyframes=[], refs=[], vision_spans=[])
+            mem_2048_veda = engine.video_sampling_memory(gen_2048, attention_mode="veda")
+            self.assertGreaterEqual(mem_2048_veda, int(4.0 * 1024**3))
+            self.assertLess(mem_2048_veda, int(4.5 * 1024**3))
             shapes_960 = types.SimpleNamespace(video=(1, 24, 22, 36, 60))
             mem_960 = engine.video_decode_memory(shapes_960)
             mem_2k = engine.video_decode_memory(shapes_2k)

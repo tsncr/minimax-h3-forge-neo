@@ -57,7 +57,7 @@ class MiniMaxH3(BASE):
     # (~224 KiB/vtok at batch=1, ~448 KiB/vtok at batch=2) assumed un-chunked dense attention and
     # over-reserved ~15 GB at 1664x1152 x 124f, forcing unnecessary KModel offloading. At 0.008
     # (~31.5 KiB/vtok at batch=1, ~62.9 KiB/vtok at batch=2), Forge's baseline stays safely below
-    # video_sampling_memory (64 KiB/tok sparse/Veda, 96 KiB/tok dense) so integration._reserve_video
+    # video_sampling_memory (64 KiB/tok sparse/Veda, 88 KiB/tok dense) so integration._reserve_video
     # sets the exact working-VRAM reservation.
     memory_usage_factor = 0.008
     supported_inference_dtypes = [torch.bfloat16, torch.float32]
