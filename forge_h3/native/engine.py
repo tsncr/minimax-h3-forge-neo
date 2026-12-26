@@ -95,11 +95,12 @@ def still_sampling_memory(generation: Generation) -> int:
     return still_sampling_tokens(generation) * STILL_BYTES_PER_TOKEN + STILL_FIXED_BYTES
 
 
-# Video sampling working memory after MLP/QKV/out_proj/FinalLayer token chunking.
-VIDEO_SPARSE_BYTES_PER_TOKEN = 64 * 1024
-VIDEO_SPARSE_FIXED_BYTES = 1536 * 1024 * 1024
-VIDEO_DENSE_BYTES_PER_TOKEN = 96 * 1024
-VIDEO_DENSE_FIXED_BYTES = 1792 * 1024 * 1024
+# Video sampling working memory after MLP/QKV/out_proj/FinalLayer token chunking
+# (includes Veda head-chunk tile buffers, Triton workspace, and CUDA allocator headroom).
+VIDEO_SPARSE_BYTES_PER_TOKEN = 88 * 1024
+VIDEO_SPARSE_FIXED_BYTES = 2048 * 1024 * 1024
+VIDEO_DENSE_BYTES_PER_TOKEN = 112 * 1024
+VIDEO_DENSE_FIXED_BYTES = 2304 * 1024 * 1024
 
 
 def video_sampling_tokens(generation: Generation) -> int:

@@ -277,6 +277,18 @@ class ReserveVideoTests(unittest.TestCase):
                     baseline = batch * packed * 2 * 0.02 * model.MiniMaxH3.memory_usage_factor * 1024 * 1024
                     self.assertLess(baseline, target, f"{mode} batch={batch}")
 
+            # 1920x1152 x 107f (32 lat, 72x120 spatial) with Veda must reserve >= 7.5 GiB to avoid 24 GB OOM.
+            shapes_2k = types.SimpleNamespace(
+                video=(1, 24, 32, 72, 120),
+                audio=(1, 32, 2, 178),
+                video_size=24 * 32 * 72 * 120,
+            )
+            gen_2k = types.SimpleNamespace(shapes=shapes_2k, keyframes=[], refs=[], vision_spans=[])
+            self.assertGreaterEqual(
+                engine.video_sampling_memory(gen_2k, attention_mode="veda"),
+                int(7.5 * 1024**3),
+            )
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class AudioVaeOffloadTests(unittest.TestCase):

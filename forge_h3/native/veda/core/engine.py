@@ -318,6 +318,7 @@ class VedaEngine:
                 del q_t, k_t, v_t, mask
                 with timer('scatter'):
                     tiling.scatter_tiles_(out, o_t, layout, heads_chunk)
+                del o_t
         self.chunking['chunks_per_layer'] = chunks
         out = out[:seq_len]
         return out if out.dtype == dtype else out.to(dtype)

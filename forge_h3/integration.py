@@ -1022,11 +1022,13 @@ def before_sampling(p, noise):
         _start_detail_pass(p, plan, draft)
     elif plan is not None:
         _keep_draft(p)
-    _set_sparse_attention(p)
+    from_latent_active = bool(vh is not None and vh.is_from_latent and request.output == "Video")
+    if not from_latent_active:
+        _set_sparse_attention(p)
     _add_control(p)
     if request.output == "Still image":
         _reserve_still(p)
-    else:
+    elif not from_latent_active:
         # video_sampling_tokens inside _reserve_video already counts refs, keyframes, and vision spans.
         _reserve_low_rank(p)
         _reserve_video(p)

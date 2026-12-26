@@ -41,8 +41,8 @@ MIN_STEPS = 1
 MAX_STEPS = 12
 MIN_STRENGTH = 0.05
 MAX_STRENGTH = 0.98
-# Safe per-window video token ceiling for Stage-2 refine (~124f @ 1664x1152, ~243f @ 1280x768).
-MAX_REFINE_VIDEO_TOKENS = 72_000
+# Safe per-window video token ceiling for Stage-2 refine (~73f @ 1920x1152, ~90f @ 1664x1152, ~192f @ 1280x768).
+MAX_REFINE_VIDEO_TOKENS = 56_000
 
 # Wan2GP "H3 Regenerate 2K 2 Phases" curve at video flow shift 12.
 VIDEO_REGEN_SIGMAS = (0.909375, 0.857143, 0.666667)

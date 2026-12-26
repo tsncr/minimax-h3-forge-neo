@@ -483,26 +483,41 @@ class FromLatentTests(unittest.TestCase):
         self.assertTrue(s.label().startswith("From latent,"))
 
     def test_plan_windows_single_multi_and_auto_chunking(self):
-        # Single window fitting within token budget
-        s1 = extend.ContinuationState(
+        # Single window fitting within token budget (90f @ 1664x1152 and 124f @ 1280x768)
+        s_90 = extend.ContinuationState(
+            path=__import__("pathlib").Path("w90.h3cont.safetensors"),
+            video_latent=torch.zeros(1, 24, 27, 40, 64),
+            audio_latent=None, frames=90, width=1024, height=640, seed=5,
+        )
+        p_90 = video_hires.plan_latent_upscale_windows(s_90, 1664, 1152)
+        self.assertEqual(len(p_90), 1)
+        self.assertEqual((p_90[0].start_lat, p_90[0].end_lat, p_90[0].frames), (0, 27, 90))
+
+        s_124 = extend.ContinuationState(
             path=__import__("pathlib").Path("w1.h3cont.safetensors"),
             video_latent=torch.zeros(1, 24, 37, 40, 64),
             audio_latent=None, frames=124, width=1024, height=640, seed=5,
         )
-        p1 = video_hires.plan_latent_upscale_windows(s1, 1664, 1152)
-        self.assertEqual(len(p1), 1)
-        self.assertEqual((p1[0].start_lat, p1[0].end_lat, p1[0].frames), (0, 37, 124))
+        p_124 = video_hires.plan_latent_upscale_windows(s_124, 1280, 768)
+        self.assertEqual(len(p_124), 1)
+        self.assertEqual((p_124[0].start_lat, p_124[0].end_lat, p_124[0].frames), (0, 37, 124))
 
-        # Long single-window drafts (175f -> 52 lat, 209f -> 62 lat) auto-chunk at 1664x1152
-        for frames, lat_t in ((175, 52), (209, 62)):
+        # Long single-window drafts auto-chunk cleanly within token budget
+        cases = (
+            (107, 32, 1920, 1152),
+            (124, 37, 1664, 1152),
+            (175, 52, 1664, 1152),
+            (209, 62, 1664, 1152),
+        )
+        for frames, lat_t, tw, th in cases:
             s_long = extend.ContinuationState(
                 path=__import__("pathlib").Path("long.h3cont.safetensors"),
-                video_latent=torch.zeros(1, 24, lat_t, 40, 64),
-                audio_latent=None, frames=frames, width=1024, height=640, seed=10,
+                video_latent=torch.zeros(1, 24, lat_t, 36, 60),
+                audio_latent=None, frames=frames, width=960, height=576, seed=10,
             )
-            chunks = video_hires.plan_latent_upscale_windows(s_long, 1664, 1152)
-            max_lat = video_hires.max_refine_latent_frames(1664, 1152)
-            self.assertGreater(len(chunks), 1)
+            chunks = video_hires.plan_latent_upscale_windows(s_long, tw, th)
+            max_lat = video_hires.max_refine_latent_frames(tw, th)
+            self.assertGreater(len(chunks), 1, f"{frames}f @ {tw}x{th}")
             self.assertEqual(chunks[0].start_lat, 0)
             self.assertEqual(chunks[-1].end_lat, lat_t)
             for idx, c in enumerate(chunks):
@@ -516,7 +531,7 @@ class FromLatentTests(unittest.TestCase):
                     self.assertEqual((ov_lat - 2) % 5, 0)
                     self.assertEqual(c.overlap_frames, extend.pixel_frames(ov_lat))
 
-        # Multi-window .h3full preserves stored windows and prompts
+        # Multi-window .h3full preserves stored windows and prompts when each fits within target budget
         specs = (
             extend.window_spec_entry(0, 37, overlap_frames=0, prompt="p1", seed=1),
             extend.window_spec_entry(30, 67, overlap_frames=22, prompt="p2", seed=2),
@@ -527,7 +542,7 @@ class FromLatentTests(unittest.TestCase):
             audio_latent=None, frames=extend.pixel_frames(67), width=1024, height=640,
             seed=2, is_full=True, window_specs=specs,
         )
-        pf = video_hires.plan_latent_upscale_windows(s_full, 1664, 1152)
+        pf = video_hires.plan_latent_upscale_windows(s_full, 1280, 768)
         self.assertEqual(len(pf), 2)
         self.assertEqual((pf[0].prompt, pf[1].prompt, pf[1].overlap_frames), ("p1", "p2", 22))
 
