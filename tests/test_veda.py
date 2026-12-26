@@ -254,6 +254,42 @@ class VedaLayoutAndRunnerTests(unittest.TestCase):
             mock_create.assert_called_once()
         self.assertIs(full_gen.veda, sentinel)
 
+    def test_veda_runner_caches_sample_sigmas_host_list(self):
+        _, _, bridge, veda_settings, backend_base, veda_bundle, _, veda_plans, _, selection, tiling = self._load_veda()
+
+        class NoopBackend(backend_base.Backend):
+            name = "noop"
+            display = "Noop"
+            dtypes = (torch.float32,)
+            tolerance = 1e-4
+
+            def attend(self, q, _k, _v, _m, _l):
+                return q
+
+        plan = veda_plans.TilePlan("test", (5, 4, 4), [tiling.TileShape(4, 4, 8)], [[0]])
+        bundle = veda_bundle.PredictorBundle(
+            path="fake.safetensors", num_layers=1, num_heads=1, head_dim=128,
+            generated=selection.Budget(tiles=2), reference=selection.Budget.sparsity(0.0),
+            plans=veda_plans.PlanTable([plan]),
+            proj_q=[torch.zeros(1, 384, 128)], proj_k=[torch.zeros(1, 384, 128)], metadata={},
+        )
+        runner = bridge.VedaRunner(
+            bundle,
+            veda_settings.VedaSettings(generated=selection.Budget(tiles=2), reference=selection.Budget.sparsity(0.0)),
+            backend=NoopBackend(),
+        )
+        sigmas = torch.tensor([1.0, 0.75, 0.5, 0.0])
+        self.assertEqual(runner._resolve_step({"sigmas": torch.tensor([1.0]), "sample_sigmas": sigmas}), 0)
+        cached = runner._cached_sigmas_list
+        self.assertEqual(cached, [1.0, 0.75, 0.5, 0.0])
+        self.assertEqual(runner._resolve_step({"sigmas": torch.tensor([0.75]), "sample_sigmas": sigmas}), 1)
+        self.assertIs(runner._cached_sigmas_list, cached)
+        self.assertEqual(runner._resolve_step({"sigmas": torch.tensor([0.5]), "sample_sigmas": sigmas}), 2)
+        self.assertIs(runner._cached_sigmas_list, cached)
+        other = torch.tensor([1.0, 0.5, 0.0])
+        self.assertEqual(runner._resolve_step({"sigmas": torch.tensor([0.5]), "sample_sigmas": other}), 1)
+        self.assertIsNot(runner._cached_sigmas_list, cached)
+
 
 if __name__ == "__main__":
     unittest.main()

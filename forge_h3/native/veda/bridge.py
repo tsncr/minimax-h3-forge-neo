@@ -125,7 +125,8 @@ def probe_veda_status(mode: str = "fl2va", *, folder: str | None = None) -> tupl
         return False, f"Veda needs `{pkg}` (`pip install {pkg}`)"
     if torch.cuda.is_available():
         try:
-            major, minor = torch.cuda.get_device_capability(0)
+            dev_idx = torch.cuda.current_device()
+            major, minor = torch.cuda.get_device_capability(dev_idx)
             if (major, minor) < (8, 0):
                 return False, f"Veda needs NVIDIA SM80+ (RTX 30/40/50); detected SM{major}{minor}"
         except Exception:
@@ -138,6 +139,13 @@ def probe_veda_status(mode: str = "fl2va", *, folder: str | None = None) -> tupl
         return True, "Veda ready"
     known = _known_predictor(mode)
     return True, f"Veda: will auto-download {known.megabytes} MB predictor on first run"
+
+
+def finish_if_active(generation) -> None:
+    """Release Veda predictor state for a generation if attached."""
+    veda = getattr(generation, "veda", None) if generation is not None else None
+    if veda is not None and hasattr(veda, "finish"):
+        veda.finish()
 
 
 def load_bundle(path: str) -> veda_bundle.PredictorBundle:
@@ -199,6 +207,8 @@ class VedaRunner:
         self._engines: dict[str, veda_engine.VedaEngine] = {}
         self._step_counter = -1
         self._last_sigma: float | None = None
+        self._cached_sigmas_key = None
+        self._cached_sigmas_list = None
         self._sparse_calls = 0
         self._dense_calls = 0
         self._announced: set[str] = set()
@@ -209,8 +219,16 @@ class VedaRunner:
         sample_sigmas = transformer_options.get("sample_sigmas")
         if sigmas is not None and sample_sigmas is not None:
             sigma = float(sigmas.flatten()[0]) if torch.is_tensor(sigmas) else float(sigmas[0])
-            idx = veda_settings.step_index(sigma, sample_sigmas.detach().cpu().flatten().tolist()
-                                           if torch.is_tensor(sample_sigmas) else list(sample_sigmas))
+            if torch.is_tensor(sample_sigmas):
+                # Cache host-side sigma list so we don't trigger a D2H sync on every block call.
+                cache_key = (id(sample_sigmas), tuple(sample_sigmas.shape))
+                if cache_key != self._cached_sigmas_key:
+                    self._cached_sigmas_key = cache_key
+                    self._cached_sigmas_list = sample_sigmas.detach().cpu().flatten().tolist()
+                sigma_list = self._cached_sigmas_list
+            else:
+                sigma_list = list(sample_sigmas)
+            idx = veda_settings.step_index(sigma, sigma_list)
             if idx is not None:
                 return idx
         block_index = transformer_options.get("block_index")

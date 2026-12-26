@@ -183,11 +183,32 @@ def _ensure_finite(tensor: torch.Tensor, label: str) -> None:
         raise H3Error(f"{label} contains NaN or Inf values.")
 
 
+# Linear crossfade widths for latent seam stitching (audio: 8 steps = 0.2 s at 40 Hz).
+VIDEO_LATENT_BLEND_FRAMES = 2
+AUDIO_LATENT_BLEND_STEPS = 8
+# Phase-aligned TAEH3 boundary warm-up slice lengths (5*1+2 and 5*3+2).
+TAEH3_FIRST_SLICE_LATENTS = 7
+TAEH3_LAST_SLICE_LATENTS = 17
+
+
+def _validate_video_shape(shape: tuple[int, ...], label: str) -> None:
+    if len(shape) != 5 or shape[0] != 1 or shape[1] != VIDEO_CHANNELS:
+        raise H3Error(f"{label} must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {shape}.")
+    if shape[2] < 2 or (shape[2] - 2) % 5 != 0:
+        raise H3Error(f"{label} temporal length must follow 5k + 2; got {shape[2]}.")
+    if shape[3] <= 0 or shape[4] <= 0:
+        raise H3Error(f"{label} spatial size must be positive; got {shape}.")
+
+
+def _validate_audio_shape(shape: tuple[int, ...], label: str) -> None:
+    if len(shape) != 4 or shape[0] != 1 or shape[1] != AUDIO_CHANNELS or shape[2] != AUDIO_STEREO:
+        raise H3Error(f"{label} must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; got {shape}.")
+    if shape[3] < 1:
+        raise H3Error(f"{label} is empty.")
+
+
 def validate_video_latent(video_latent: torch.Tensor, label: str = "Video latent") -> torch.Tensor:
-    if video_latent.ndim != 5 or video_latent.shape[0] != 1 or video_latent.shape[1] != VIDEO_CHANNELS:
-        raise H3Error(f"{label} must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {tuple(video_latent.shape)}.")
-    if video_latent.shape[2] < 2 or (video_latent.shape[2] - 2) % 5 != 0:
-        raise H3Error(f"{label} temporal length must follow 5k + 2; got {video_latent.shape[2]}.")
+    _validate_video_shape(tuple(video_latent.shape), label)
     _ensure_finite(video_latent, label)
     return video_latent
 
@@ -195,13 +216,7 @@ def validate_video_latent(video_latent: torch.Tensor, label: str = "Video latent
 def validate_audio_latent(audio_latent: torch.Tensor | None, label: str = "Audio latent") -> torch.Tensor | None:
     if audio_latent is None:
         return None
-    if (audio_latent.ndim != 4 or audio_latent.shape[0] != 1
-            or audio_latent.shape[1] != AUDIO_CHANNELS or audio_latent.shape[2] != AUDIO_STEREO):
-        raise H3Error(
-            f"{label} must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; got {tuple(audio_latent.shape)}."
-        )
-    if audio_latent.shape[-1] < 1:
-        raise H3Error(f"{label} is empty.")
+    _validate_audio_shape(tuple(audio_latent.shape), label)
     _ensure_finite(audio_latent, label)
     return audio_latent
 
@@ -378,6 +393,17 @@ def prepend_lora_tags(tags: list[str], text: str) -> str:
     return tag_str or body
 
 
+def attach_lora_tags_if_missing(prompt: str, reference_prompt: str) -> str:
+    """Preserve Window-0 LoRA tags on a saved single-window .h3cont prompt when the window prompt omits them."""
+    body = prompt or ""
+    if extract_lora_tags(body):
+        return body
+    ref_tags = extract_lora_tags(reference_prompt)
+    if not ref_tags:
+        return body
+    return prepend_lora_tags(ref_tags, body)
+
+
 def resolve_inline_prompts(settings: "ContinuationSettings", main_prompt: str | None) -> tuple["ContinuationSettings", str, bool]:
     """If the user put '---' window separators directly in the main prompt (and left Next window prompts empty),
     split Window 1 out as the main prompt and promote Windows 2+ into ContinuationSettings.
@@ -407,8 +433,13 @@ def continuation_path_for(video_path: str | Path) -> Path:
 
 
 def full_latent_path_for(video_path: str | Path) -> Path:
-    """Sidecar path for the full stitched multi-window latent checkpoint next to an exported MP4."""
+    """Sidecar path for the full stitched multi-window latent checkpoint (accepts `.mp4` or `.h3cont`/`.h3full`)."""
     target = Path(video_path)
+    name = target.name
+    lower = name.lower()
+    for suffix in ALL_LATENT_SUFFIXES:
+        if lower.endswith(suffix.lower()):
+            return target.with_name(name[:-len(suffix)] + FULL_SUFFIX)
     return target.with_name(target.stem + FULL_SUFFIX)
 
 
@@ -486,6 +517,7 @@ class ContinuationState:
     total_frames: int = 0
     is_full: bool = False
     window_specs: tuple[dict, ...] = ()
+    direction: str = DIRECTION_FORWARD
 
 
 def resolve_previous_video(state: ContinuationState, allowed_roots=(),
@@ -527,7 +559,8 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
 def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: torch.Tensor | None = None, *,
                     frames: int, width: int, height: int, seed: int = 0, previous_video: str = "",
                     window_index: int = 0, total_frames: int = 0, is_full: bool = False,
-                    window_specs: list[dict] | tuple[dict, ...] | None = None) -> str:
+                    window_specs: list[dict] | tuple[dict, ...] | None = None,
+                    direction: str = DIRECTION_FORWARD) -> str:
     """Atomically write exact float32 video/audio latents via safetensors (no pickle)."""
     from safetensors.torch import save_file
 
@@ -548,6 +581,7 @@ def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: 
         "window_index": str(int(window_index)),
         "total_frames": str(int(total_frames or frames)),
         "full_clip": "1" if is_full else "0",
+        "direction": str(direction or DIRECTION_FORWARD),
     }
     if window_specs:
         metadata["window_specs"] = json.dumps(list(window_specs), ensure_ascii=False)
@@ -567,6 +601,73 @@ def save_checkpoint(path: str | Path, video_latent: torch.Tensor, audio_latent: 
     return str(target)
 
 
+def save_single_window_checkpoint(
+    path: str | Path,
+    video_latent: torch.Tensor,
+    audio_latent: torch.Tensor | None,
+    *,
+    width: int,
+    height: int,
+    prompt: str,
+    seed: int = 0,
+    reference_prompt: str = "",
+    frames: int | None = None,
+    previous_video: str = "",
+    window_index: int = 0,
+    total_frames: int = 0,
+    direction: str = DIRECTION_FORWARD,
+) -> str:
+    """Save a single-window .h3cont checkpoint with 1-entry window_specs (preserving active LoRA tags)."""
+    lat_t = int(video_latent.shape[2])
+    win_frames = int(frames) if frames is not None else pixel_frames(lat_t)
+    stored_prompt = attach_lora_tags_if_missing(prompt, reference_prompt)
+    return save_checkpoint(
+        path,
+        video_latent,
+        audio_latent,
+        frames=win_frames,
+        width=width,
+        height=height,
+        seed=seed,
+        previous_video=previous_video,
+        window_index=window_index,
+        total_frames=total_frames or win_frames,
+        window_specs=[window_spec_entry(0, lat_t, overlap_frames=0, prompt=stored_prompt, seed=seed)],
+        direction=direction,
+    )
+
+
+def save_full_clip_checkpoint(
+    path: str | Path,
+    video_latent: torch.Tensor,
+    audio_latent: torch.Tensor | None,
+    *,
+    width: int,
+    height: int,
+    seed: int = 0,
+    window_specs: list[dict] | tuple[dict, ...],
+    previous_video: str = "",
+    window_index: int = 0,
+    total_frames: int = 0,
+) -> str:
+    """Save a combined multi-window .h3full checkpoint with validated full pixel frame count."""
+    clip_frames = pixel_frames(int(video_latent.shape[2]))
+    return save_checkpoint(
+        path,
+        video_latent,
+        audio_latent,
+        frames=clip_frames,
+        width=width,
+        height=height,
+        seed=seed,
+        previous_video=previous_video,
+        window_index=window_index,
+        total_frames=total_frames or clip_frames,
+        is_full=True,
+        window_specs=window_specs,
+    )
+
+
 @dataclass(frozen=True)
 class CheckpointSummary:
     """Header-only metadata for a continuation checkpoint (no tensor deserialization)."""
@@ -581,6 +682,7 @@ class CheckpointSummary:
     total_frames: int = 0
     is_full: bool = False
     window_specs: tuple[dict, ...] = ()
+    direction: str = DIRECTION_FORWARD
 
 
 def _read_checkpoint(path: str | Path, *, load_tensors: bool):
@@ -608,26 +710,13 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
             has_audio = "audio_latent" in keys
             audio_shape = tuple(reader.get_slice("audio_latent").get_shape()) if has_audio else None
 
-            if len(video_shape) != 5 or video_shape[0] != 1 or video_shape[1] != VIDEO_CHANNELS:
-                raise H3Error(
-                    f"{source.name} video_latent must have shape [1, {VIDEO_CHANNELS}, T, H, W]; got {video_shape}."
-                )
-            if video_shape[2] < 2 or (video_shape[2] - 2) % 5 != 0:
-                raise H3Error(f"{source.name} video_latent temporal length must follow 5k + 2; got {video_shape[2]}.")
-            if video_shape[3] <= 0 or video_shape[4] <= 0:
-                raise H3Error(f"{source.name} video_latent spatial size must be positive; got {video_shape}.")
+            _validate_video_shape(video_shape, f"{source.name} video_latent")
             if meta.get("has_audio") == "1" and not has_audio:
                 raise H3Error(f"{source.name} declares audio, but 'audio_latent' is missing.")
             if meta.get("has_audio") == "0" and has_audio:
                 raise H3Error(f"{source.name} declares no audio, but 'audio_latent' is present.")
-            if audio_shape is not None and (
-                len(audio_shape) != 4 or audio_shape[0] != 1
-                or audio_shape[1] != AUDIO_CHANNELS or audio_shape[2] != AUDIO_STEREO or audio_shape[3] <= 0
-            ):
-                raise H3Error(
-                    f"{source.name} audio_latent must have shape [1, {AUDIO_CHANNELS}, {AUDIO_STEREO}, T]; "
-                    f"got {audio_shape}."
-                )
+            if audio_shape is not None:
+                _validate_audio_shape(audio_shape, f"{source.name} audio_latent")
             expected_frames = pixel_frames(video_shape[2])
             frames = _parse_meta_int(meta, "frames", expected_frames, source.name)
             if frames != expected_frames:
@@ -642,6 +731,8 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
             window_index = _parse_meta_int(meta, "window_index", 0, source.name)
             is_full = meta.get("full_clip") == "1" or source.name.lower().endswith(FULL_SUFFIX.lower())
             window_specs = _parse_window_specs(meta.get("window_specs"))
+            raw_direction = str(meta.get("direction") or DIRECTION_FORWARD)
+            direction = raw_direction if raw_direction in DIRECTION_CHOICES else DIRECTION_FORWARD
 
             if not load_tensors:
                 return CheckpointSummary(
@@ -656,6 +747,7 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
                     total_frames=total_frames,
                     is_full=is_full,
                     window_specs=window_specs,
+                    direction=direction,
                 )
             video = reader.get_tensor("video_latent").float()
             audio = reader.get_tensor("audio_latent").float() if has_audio else None
@@ -679,6 +771,7 @@ def _read_checkpoint(path: str | Path, *, load_tensors: bool):
         total_frames=total_frames,
         is_full=is_full,
         window_specs=window_specs,
+        direction=direction,
     )
 
 
@@ -840,7 +933,7 @@ def blend_video_latent_append(accumulated: torch.Tensor, next_latent: torch.Tens
     check_phase_alignment(acc.shape[2], ov_lat)
     if nxt.shape[2] <= ov_lat:
         raise H3Error(f"Next video latent ({nxt.shape[2]} frames) must exceed overlap ({ov_lat} frames).")
-    blend_lat = min(2, ov_lat)
+    blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, acc.device, 5)
     mixed = acc[:, :, -blend_lat:] * (1.0 - alpha) + nxt[:, :, ov_lat - blend_lat:ov_lat] * alpha
     return torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
@@ -856,7 +949,7 @@ def blend_audio_latent_append(accumulated: torch.Tensor | None, next_audio: torc
     ov_at = overlap_audio_t(overlap_frames)
     if nxt.shape[-1] <= ov_at:
         raise H3Error(f"Next audio latent ({nxt.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
-    blend_at = min(ov_at, acc.shape[-1], 8)
+    blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
         return torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
     alpha = _latent_blend_weights(blend_at, acc.device, 4)
@@ -878,7 +971,7 @@ def blend_video_latent_prepend(prev_latent: torch.Tensor, accumulated: torch.Ten
     if acc.shape[2] <= ov_lat:
         raise H3Error(f"Accumulated video latent ({acc.shape[2]} frames) must exceed overlap ({ov_lat} frames).")
     ov_start = prev.shape[2] - ov_lat
-    blend_lat = min(2, ov_lat)
+    blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, prev.device, 5)
     mixed = prev[:, :, ov_start:ov_start + blend_lat] * (1.0 - alpha) + acc[:, :, :blend_lat] * alpha
     return torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
@@ -895,7 +988,7 @@ def blend_audio_latent_prepend(prev_audio: torch.Tensor | None, accumulated: tor
     if prev.shape[-1] <= ov_at:
         raise H3Error(f"Previous audio latent ({prev.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     ov_start = prev.shape[-1] - ov_at
-    blend_at = min(ov_at, acc.shape[-1], 8)
+    blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
         return torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
     alpha = _latent_blend_weights(blend_at, prev.device, 4)
@@ -960,6 +1053,36 @@ def source_window_specs(source: ContinuationState) -> list[dict]:
     if specs and int(specs[0]["start_lat"]) == 0 and int(specs[-1]["end_lat"]) == total_lat:
         return [dict(item) for item in specs]
     return [window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
+
+
+def stitch_latent_and_specs(
+    acc_v: torch.Tensor,
+    acc_a: torch.Tensor | None,
+    acc_specs: list[dict] | tuple[dict, ...],
+    other_v: torch.Tensor,
+    other_a: torch.Tensor | None,
+    other_specs: list[dict] | tuple[dict, ...],
+    *,
+    overlap_frames: int,
+    prepend: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, list[dict]]:
+    """Combine two overlapping video/audio latents and align their window_specs metadata."""
+    acc_list = [dict(item) for item in acc_specs]
+    other_list = [dict(item) for item in other_specs]
+    if prepend:
+        video, audio = prepend_latent_window(acc_v, acc_a, other_v, other_a, overlap_frames=overlap_frames)
+        # Derive delta from the stitched tensor in case prepend_latent_window clamped overlap.
+        delta = int(video.shape[2]) - int(acc_v.shape[2])
+        shifted = shift_window_specs(acc_list, delta)
+        if shifted:
+            shifted[0]["overlap_frames"] = int(overlap_frames)
+        return video, audio, other_list + shifted
+    video, audio = append_latent_window(acc_v, acc_a, other_v, other_a, overlap_frames=overlap_frames)
+    delta = int(video.shape[2]) - int(other_v.shape[2])
+    shifted = shift_window_specs(other_list, delta)
+    if shifted:
+        shifted[0]["overlap_frames"] = int(overlap_frames)
+    return video, audio, acc_list + shifted
 
 
 @dataclass
@@ -1309,7 +1432,7 @@ def plan_infotext(settings: ContinuationSettings, source: ContinuationState | No
 
 
 def summarize_checkpoint(path: str | Path) -> str:
-    """Short human-readable summary for the UI status line (header-only)."""
+    """Standalone header-only checkpoint summary helper (the live UI uses `evaluate_anchors`)."""
     if not path:
         return ""
     try:
@@ -1322,7 +1445,7 @@ def summarize_checkpoint(path: str | Path) -> str:
 
 
 def summarize_bridge_checkpoints(start_path: str | Path, end_path: str | Path) -> str:
-    """Short human-readable status summary for Start + End bridge checkpoints, flagging mismatches."""
+    """Standalone Start + End bridge checkpoint summary helper (the live UI uses `evaluate_anchors`)."""
     lines = []
     start_sum = None
     end_sum = None
@@ -1460,13 +1583,14 @@ def _decode_latent_boundary_taeh3(ckpt_path: Path, which: str, taesd_folder: str
                 return None
             total_t = int(shape[2])
             if which == "first":
-                end = min(total_t, 7)
+                end = min(total_t, TAEH3_FIRST_SLICE_LATENTS)
                 lat = lat_slice[:, :, :end, :, :]
             else:
-                tail_t = min(total_t, 17)
+                tail_t = min(total_t, TAEH3_LAST_SLICE_LATENTS)
                 start = ((total_t - tail_t) // 5) * 5 if total_t > tail_t else 0
                 lat = lat_slice[:, :, start:total_t, :, :]
         lat = lat.float().cpu()
+        # Exit inference_mode so cached TAEH3 weights keep valid version counters if Gradio calls from inference_mode.
         with torch.inference_mode(False):
             model = _TAEH3_PREVIEW_CACHE.get(taeh3_path)
             if model is None:
@@ -1523,13 +1647,19 @@ def extract_latent_preview_frame(
     if video_path is None:
         video_path = sibling_video_for(ckpt)
     if video_path is not None:
+        read_which = which
         frame_index = None
-        if which == "first" and not summary.is_full and summary.total_frames > summary.frames:
-            frame_index = max(0, summary.total_frames - summary.frames)
+        if not summary.is_full and summary.total_frames > summary.frames:
+            if summary.direction == DIRECTION_BACKWARD:
+                # Backward checkpoints store the leading [0, summary.frames) window of the stitched MP4.
+                read_which = "first"
+                frame_index = 0 if which == "first" else max(0, summary.frames - 1)
+            elif which == "first":
+                frame_index = max(0, summary.total_frames - summary.frames)
         try:
             from . import media
 
-            img = media.read_frame(video_path, which=which, frame_index=frame_index, ffmpeg=ffmpeg)
+            img = media.read_frame(video_path, which=read_which, frame_index=frame_index, ffmpeg=ffmpeg)
         except Exception:
             img = None
         if img is not None and summary.width > 0 and summary.height > 0 and img.size != (summary.width, summary.height):

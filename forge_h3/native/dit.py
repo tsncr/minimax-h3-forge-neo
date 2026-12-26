@@ -114,6 +114,7 @@ class Attention(nn.Module):
                     return sparse_attention.attention(self, x, rope_freqs, options)
                 transformer_options = sparse.dense_options(options)
             elif veda is not None:
+                # Ineligible Veda layers/steps must clear Forge's Sparse Attention Integrated override to stay dense.
                 transformer_options = sparse.dense_options(options)
         s = x.shape[0]
         q, k, v = self._project_qkv(x)

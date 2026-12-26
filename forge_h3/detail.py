@@ -69,30 +69,27 @@ class Plan:
         return f"Regenerate 2K, {self.steps} steps from {self.start:g}"
 
 
-def sigmas(start: float = START, steps: int = STEPS) -> tuple[float, ...]:
-    """The detail pass's sigmas before the final 0: Wan2GP's three scaled to start at `start`, and for another step
-    count the same curve read at evenly spaced points (its first and last point kept)."""
-    curve = [s * start / START for s in PHASE_2_SIGMAS]
-    steps = max(int(steps), 1)
-    if steps == len(curve):
-        return tuple(curve)
-    if steps == 1:
-        return (curve[0],)
+def interpolate_sigma_curve(curve: tuple[float, ...] | list[float], start: float, steps: int) -> tuple[float, ...]:
+    """Scale a sigma curve to begin at `start` and resample it evenly to `steps` entries."""
+    scaled = [s * start / curve[0] for s in curve]
+    count = max(int(steps), 1)
+    if count == len(scaled):
+        return tuple(scaled)
+    if count == 1:
+        return (scaled[0],)
     out = []
-    for i in range(steps):
-        position = i * (len(curve) - 1) / (steps - 1)
-        lower = min(int(position), len(curve) - 2)
-        out.append(curve[lower] + (curve[lower + 1] - curve[lower]) * (position - lower))
+    for i in range(count):
+        position = i * (len(scaled) - 1) / (count - 1)
+        lower = min(int(position), len(scaled) - 2)
+        out.append(scaled[lower] + (scaled[lower + 1] - scaled[lower]) * (position - lower))
     return tuple(out)
 
 
-def schedule(plan: Plan):
-    """Forge's sampler_noise_scheduler_override for the detail pass. Forge's img2img sampling asks for a longer list
-    (steps / denoising strength) and keeps its last steps + 1 entries: those are the detail sigmas and 0; the ones
-    before fall evenly from 1, so the whole list still decreases (the PDD heads find each step's span in it)."""
+def tail_schedule_override(sigmas: tuple[float, ...] | list[float]):
+    """Return Forge's `sampler_noise_scheduler_override` delivering `(*sigmas, 0.0)` as the active tail."""
     import torch
 
-    tail = list(plan.sigmas) + [0.0]
+    tail = [float(s) for s in sigmas] + [0.0]
 
     def override(n):
         count = int(n) + 1
@@ -103,6 +100,19 @@ def schedule(plan: Plan):
         return torch.tensor([1.0 - (1.0 - start) * i / head for i in range(head)] + tail, dtype=torch.float32)
 
     return override
+
+
+def sigmas(start: float = START, steps: int = STEPS) -> tuple[float, ...]:
+    """The detail pass's sigmas before the final 0: Wan2GP's three scaled to start at `start`, and for another step
+    count the same curve read at evenly spaced points (its first and last point kept)."""
+    return interpolate_sigma_curve(PHASE_2_SIGMAS, start, steps)
+
+
+def schedule(plan: Plan):
+    """Forge's sampler_noise_scheduler_override for the detail pass. Forge's img2img sampling asks for a longer list
+    (steps / denoising strength) and keeps its last steps + 1 entries: those are the detail sigmas and 0; the ones
+    before fall evenly from 1, so the whole list still decreases (the PDD heads find each step's span in it)."""
+    return tail_schedule_override(plan.sigmas)
 
 
 def _hires_target(p) -> tuple[int, int]:
@@ -291,6 +301,7 @@ def lora_patches(path: str) -> dict:
     from backend.patcher.lora import load_lora
     from backend.utils import load_torch_file
 
+    # Exit inference_mode so lazily loaded LoRA tensors remain normal tensors for ModelPatcher.
     with torch.inference_mode(False):
         converted, key_map = convert_lora(load_torch_file(path))
     patches, unmatched = load_lora(converted, key_map)
@@ -372,6 +383,7 @@ def _upscaler_model(path: str):
         device = memory_management.get_torch_device()
         use_bf16 = getattr(memory_management, "should_use_bf16", lambda *a, **k: False)(device)
         dtype = torch.bfloat16 if use_bf16 else torch.float16
+        # Exit inference_mode so ModelPatcher parameters keep valid version counters across sample()/postprocess().
         with torch.inference_mode(False):
             model = latent_upscaler.build(load_torch_file(path), dtype)
             patcher = ModelPatcher(model, load_device=device,
@@ -381,13 +393,17 @@ def _upscaler_model(path: str):
 
 
 def upscale_latent(latent, height: int, width: int, path: str):
-    """A phase-1 DiT latent [1, 24, 1, h, w] doubled to [1, 24, 1, height, width] (latent cells), on the CPU."""
+    """Resize a DiT latent [1, 24, T, h, w] to [1, 24, T, height, width] (latent cells), returned on CPU.
+
+    Shared by Regenerate 2K Detail (T=1) and 2-Stage Video Hires / From latent (arbitrary 5k+2 T).
+    """
     import torch
     from backend import memory_management
 
     from .native import latent_upscaler
     patcher = _upscaler_model(path)
     model = patcher.model
+    # Exit inference_mode so moving the cached patcher onto GPU never assigns inference tensors to param.data.
     with torch.inference_mode(False):
         memory_management.load_models_gpu([patcher], memory_required=latent_upscaler.working_memory(
             latent.shape, height, width, model.conv_in.weight.dtype))

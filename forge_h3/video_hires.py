@@ -142,17 +142,7 @@ def draft_size(width: int, height: int, scale_label: str) -> tuple[int, int] | N
 
 
 def _interpolate_curve(curve: tuple[float, ...], steps: int, start_sigma: float) -> tuple[float, ...]:
-    scaled = [s * start_sigma / curve[0] for s in curve]
-    if steps == len(scaled):
-        return tuple(scaled)
-    if steps == 1:
-        return (scaled[0],)
-    out = []
-    for i in range(steps):
-        pos = i * (len(scaled) - 1) / (steps - 1)
-        lo = min(int(pos), len(scaled) - 2)
-        out.append(scaled[lo] + (scaled[lo + 1] - scaled[lo]) * (pos - lo))
-    return tuple(out)
+    return detail.interpolate_sigma_curve(curve, start_sigma, steps)
 
 
 def pdd_block_count(pdd_heads: int) -> int:
@@ -201,18 +191,7 @@ def build_stage2_sigmas(
 
 def stage2_schedule_override(sigmas: tuple[float, ...]):
     """Return Forge's `sampler_noise_scheduler_override` delivering `(*sigmas, 0.0)` as the active tail."""
-    tail = [float(s) for s in sigmas] + [0.0]
-
-    def override(n):
-        count = int(n) + 1
-        if count <= len(tail):
-            return torch.tensor(tail[-count:], dtype=torch.float32)
-        head = count - len(tail)
-        first = tail[0]
-        prefix = [1.0 - (1.0 - first) * i / head for i in range(head)]
-        return torch.tensor(prefix + tail, dtype=torch.float32)
-
-    return override
+    return detail.tail_schedule_override(sigmas)
 
 
 def resize_frame_tensor(frame: torch.Tensor | None, width: int, height: int) -> torch.Tensor | None:
@@ -251,15 +230,11 @@ def downsample_guide_latents(guide_latents, target_h_lat: int, target_w_lat: int
 def estimate_draft_tokens(frames: int, draft_w: int, draft_h: int) -> int:
     """Approximate DiT token count for a Stage-1 draft (video + audio + ~1024 text)."""
     n_frames = max(1, int(frames))
-    if n_frames == 1:
-        vt = 1
-    else:
-        # Matches video_vae.latent_frames: max(1, (frames - 5) // 17 * 5 + 2)
-        vt = max(1, (n_frames - 5) // 17 * 5 + 2)
-    vh = int(draft_h) // 16
-    vw = int(draft_w) // 16
+    vt = extend.latent_frames(n_frames)
+    vh = int(draft_h) // extend.SPATIAL
+    vw = int(draft_w) // extend.SPATIAL
     video_tok = vt * ((vh + 1) // 2) * ((vw + 1) // 2)
-    audio_tok = 2 * round(n_frames / FPS * 40)
+    audio_tok = 2 * round(n_frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
     return video_tok + audio_tok + 1024
 
 
@@ -273,6 +248,7 @@ class LatentUpscaleWindow:
     overlap_frames: int = 0
     prompt: str = ""
     seed: int = 0
+    source_window_index: int = 0
 
 
 def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int = MAX_REFINE_VIDEO_TOKENS) -> int:
@@ -286,7 +262,8 @@ def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int = M
 
 
 def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frames: int, *,
-                       first_overlap_frames: int = 0, prompt: str = "", seed: int = 0) -> list[LatentUpscaleWindow]:
+                       first_overlap_frames: int = 0, prompt: str = "", seed: int = 0,
+                       source_window_index: int = 0) -> list[LatentUpscaleWindow]:
     """Split [start_lat, end_lat) into phase-aligned 5k + 2 windows each <= max_lat."""
     span = end_lat - start_lat
     if span <= max_lat:
@@ -298,13 +275,12 @@ def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frame
                 overlap_frames=first_overlap_frames,
                 prompt=prompt,
                 seed=seed,
+                source_window_index=source_window_index,
             )
         ]
     ov_lat = extend.overlap_latent_t(overlap_frames)
     if ov_lat >= max_lat:
         ov_lat = 7 if max_lat > 7 else 2
-    stride = max(5, max_lat - ov_lat)
-    stride = max(5, (stride // 5) * 5)
     chunks: list[LatentUpscaleWindow] = []
     pos = start_lat
     chunk_idx = 0
@@ -328,6 +304,7 @@ def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frame
                 ),
                 prompt=prompt,
                 seed=seed + chunk_idx,
+                source_window_index=source_window_index,
             )
         )
         if chunk_end >= end_lat:
@@ -341,6 +318,7 @@ def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frame
 
 
 def _valid_stored_specs(specs, total_lat: int) -> bool:
+    """Validate stored window_specs satisfy H3's 5k + 2 temporal phase alignment (17 px frames per 5 latents)."""
     if not specs:
         return False
     if int(specs[0]["start_lat"]) != 0 or int(specs[-1]["end_lat"]) != total_lat:
@@ -402,6 +380,7 @@ def plan_latent_upscale_windows(
                 first_overlap_frames=first_ov,
                 prompt=str(spec.get("prompt") or ""),
                 seed=int(spec.get("seed", source.seed)),
+                source_window_index=idx,
             )
         )
     return planned
@@ -413,7 +392,20 @@ def resolve_from_latent_prompts(
     *,
     override_loras: bool = False,
 ) -> list[str]:
-    """Resolve per-window prompts for From latent mode (LoRA-aware, supports ---, empty restore, and Window 1)."""
+    """Resolve per-window prompts for From latent mode.
+
+    Precedence:
+      1. Inline `---` blocks override per original draft window when auto-chunking splits windows
+         and `len(inline) <= num_source_windows`, else per planned sub-window (prompt-box LoRAs
+         attach to Window 0 only).
+      2. Empty prompt text (blank or LoRA-tags-only) restores stored per-window prompts;
+         `override_loras=False` merges prompt-box LoRAs onto latent LoRAs, `True` uses prompt-box LoRAs only.
+      3. Prompt text matching Window 0's stripped text (e.g. after ↙️) restores Windows 1+ with prompt-box LoRAs.
+      4. Any other single prompt applies to all windows with prompt-box LoRAs on Window 0.
+
+    Invariant: `<lora:...>` tags are attached to Window 0 ONLY because Forge parses/loads LoRAs once from
+    `p.prompt` before sampling; Windows 1+ are encoded via `encode_window_conditioning`, which strips tags.
+    """
     if not windows:
         return [main_prompt or ""]
     prompt_tags = extend.extract_lora_tags(main_prompt)
@@ -421,9 +413,13 @@ def resolve_from_latent_prompts(
 
     inline = extend.split_inline_prompts(main_prompt)
     if len(inline) > 1:
+        n_sources = max(w.source_window_index for w in windows) + 1
+        use_source_idx = n_sources < len(windows) and len(inline) <= n_sources
         texts = [
-            extend.strip_lora_tags(inline[idx] if idx < len(inline) else inline[-1])
-            for idx in range(len(windows))
+            extend.strip_lora_tags(
+                inline[min(w.source_window_index if use_source_idx else idx, len(inline) - 1)]
+            )
+            for idx, w in enumerate(windows)
         ]
         return [extend.prepend_lora_tags(prompt_tags, texts[0]), *texts[1:]]
 
@@ -450,11 +446,22 @@ def resolve_from_latent_prompts(
     return [extend.prepend_lora_tags(prompt_tags, prompt_text), *([prompt_text] * (len(windows) - 1))]
 
 
+def _pad_or_trim_audio_latent(audio: torch.Tensor, target_t: int) -> torch.Tensor:
+    """Trim or edge-pad a 4D stereo audio latent `[1, C, 2, T]` to exactly `target_t` steps."""
+    if audio.shape[-1] > target_t:
+        return audio[..., :target_t]
+    if audio.shape[-1] < target_t:
+        pad = target_t - audio.shape[-1]
+        return torch.cat([audio, audio[..., -1:].expand(-1, -1, -1, pad)], dim=-1)
+    return audio
+
+
 def slice_source_audio_latent(audio_latent: torch.Tensor | None, start_lat: int,
                               win_frames: int) -> torch.Tensor | None:
-    """Slice a window's stereo audio latent aligned to start_lat (mod 5) and win_frames."""
+    """Slice a window's stereo audio latent aligned to start_lat (5 latents = 17 px frames) and win_frames."""
     if audio_latent is None:
         return None
+    # Each 5-latent temporal block covers 1+4+4+4+4 = 17 pixel frames (FRAME_PER_TOKEN).
     start_px = (int(start_lat) // 5) * 17
     start_at = round(start_px / FPS * extend.AUDIO_LATENTS_PER_SECOND)
     win_at = round(int(win_frames) / FPS * extend.AUDIO_LATENTS_PER_SECOND)
@@ -464,10 +471,7 @@ def slice_source_audio_latent(audio_latent: torch.Tensor | None, start_lat: int,
     sliced = audio_latent[:, :, :, start_at:end_at].detach().cpu().float()
     if sliced.shape[-1] == 0:
         return audio_latent[:, :, :, -1:].detach().cpu().float().repeat(1, 1, 1, win_at).contiguous()
-    if sliced.shape[-1] < win_at:
-        pad = win_at - sliced.shape[-1]
-        sliced = torch.cat([sliced, sliced[..., -1:].expand(-1, -1, -1, pad)], dim=-1)
-    return sliced.contiguous()
+    return _pad_or_trim_audio_latent(sliced, win_at).contiguous()
 
 
 def _check_anchor_size_for_from_latent(slot_label: str, path: str, target_w: int, target_h: int,
@@ -640,16 +644,9 @@ def restore_full_res_state(engine, saved: dict) -> None:
 
 
 def _extract_captured_conditioning(call: dict):
-    orig_args = list(call.get("args") or ())
-    orig_kwargs = dict(call.get("kwargs") or {})
-    is_img2img = call.get("kind") == "sample_img2img"
-    if is_img2img:
-        cur_c = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("conditioning")
-        cur_uc = orig_args[4] if len(orig_args) > 4 else orig_kwargs.get("unconditional_conditioning")
-    else:
-        cur_c = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("conditioning")
-        cur_uc = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("unconditional_conditioning")
-    image_cond = orig_kwargs.get("image_conditioning")
+    from . import continuation_runner
+
+    _is_i2i, _args, _kwargs, _x, cur_c, cur_uc, image_cond = continuation_runner.extract_captured_call(call)
     return cur_c, cur_uc, image_cond
 
 
@@ -677,13 +674,7 @@ def _prepare_refine_audio(engine, win_audio: torch.Tensor | None, dtype: torch.d
     audio_shape = engine.generation.shapes.audio
     if win_audio is None or not win_audio.numel() or len(audio_shape) < 4 or audio_shape[-1] <= 0:
         return torch.zeros(audio_shape, dtype=dtype)
-    audio = win_audio.detach().cpu().float()
-    expected_t = int(audio_shape[-1])
-    if audio.shape[-1] > expected_t:
-        audio = audio[..., :expected_t]
-    elif audio.shape[-1] < expected_t:
-        pad = expected_t - audio.shape[-1]
-        audio = torch.cat([audio, audio[..., -1:].expand(-1, -1, -1, pad)], dim=-1)
+    audio = _pad_or_trim_audio_latent(win_audio.detach().cpu().float(), int(audio_shape[-1]))
     if keep_audio:
         engine.generation.pinned_audio = audio
     return (audio * engine.generation.audio_scale).to(dtype)
@@ -714,9 +705,11 @@ def _run_single_stage2_refine(
     shape=None,
 ):
     """Run one Stage-2 Euler refine pass on an upscaled video latent (shared by 2-Stage & From latent)."""
-    from modules import rng, sd_samplers, shared
+    from modules import sd_samplers
 
+    from . import continuation_runner
     from .native import patches
+    from .native.veda import bridge as veda_bridge
 
     prev_unet = engine.forge_objects.unet
     prev_shift_v, prev_shift_a = engine.video_shift, engine.audio_shift
@@ -758,17 +751,12 @@ def _run_single_stage2_refine(
         p_s2.width = final_w
         p_s2.height = final_h
         p_s2.steps = s2_steps
+        # 0.99 (not 1.0) ensures Forge's sample_img2img invokes stage2_schedule_override with tail len(sigmas) + 1.
         p_s2.denoising_strength = 0.99
         p_s2.sampler_name = "Euler"
         p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
         p_s2.seeds = [seed]
-        p_s2.rng = rng.ImageRNG(
-            shape, [seed],
-            subseeds=getattr(p, "subseeds", None),
-            subseed_strength=getattr(p, "subseed_strength", 0.0),
-            seed_resize_from_h=getattr(p, "seed_resize_from_h", -1),
-            seed_resize_from_w=getattr(p, "seed_resize_from_w", -1),
-        )
+        p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
         stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
         packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
         p_s2.init_latent = packed_dev
@@ -791,16 +779,13 @@ def _run_single_stage2_refine(
             )
         finally:
             patches.end_sampling()
-        if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+        if continuation_runner.is_interrupted():
             return None
         return refined
     finally:
         engine.forge_objects.unet = prev_unet
         engine.set_flow_shifts(prev_shift_v, prev_shift_a)
-        if engine.generation is not None:
-            veda = getattr(engine.generation, "veda", None)
-            if veda is not None and hasattr(veda, "finish"):
-                veda.finish()
+        veda_bridge.finish_if_active(engine.generation)
         # Keep pinned_audio on engine.generation until decode_first_stage finishes reading it.
 
 
@@ -824,9 +809,10 @@ def make_stage2_hook(
     """Build the single-shot `engine.stage2_hook(engine, stage1_samples)` callback for Stage 2 refine."""
 
     def hook(engine, stage1_samples):
-        from modules import shared
+        from . import continuation_runner
+        from .native.veda import bridge as veda_bridge
 
-        if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+        if continuation_runner.is_interrupted():
             restore_full_res_state(engine, saved_state)
             return None
 
@@ -846,9 +832,7 @@ def make_stage2_hook(
         )
         upscaled_video = _upscale_or_copy(draft_video, target_h_lat, target_w_lat, upscaler_path)
 
-        stage1_veda = getattr(stage1_gen, "veda", None)
-        if stage1_veda is not None and hasattr(stage1_veda, "finish"):
-            stage1_veda.finish()
+        veda_bridge.finish_if_active(stage1_gen)
 
         restore_full_res_state(engine, saved_state)
         if cond_override is not None:
@@ -1011,8 +995,6 @@ def run_from_latent_windows(
     reserve_low_rank_fn=None,
 ):
     """Refine and chain Windows 2..N of a `2-Stage: From latent` job, pinning each refined high-res tail."""
-    from modules import shared
-
     from . import continuation_runner
 
     call = getattr(p, "h3_continuation_sample_call", None)
@@ -1047,6 +1029,7 @@ def run_from_latent_windows(
     deferred_end_head = getattr(p, "h3_continuation_end_head", None)
     cont_source = getattr(p, "h3_continuation_source", None)
     continuation = getattr(p, "h3_continuation", None)
+    cont_overlap = continuation.overlap_frames if (cont_source is not None and continuation is not None) else 0
     base_window_index = cont_source.window_index if cont_source is not None else 0
     prev_prompt_text = extend.strip_lora_tags(prompts[0])
     prev_has_first = engine.first_frame is not None
@@ -1061,22 +1044,18 @@ def run_from_latent_windows(
     target_h_lat, target_w_lat = final_h // 16, final_w // 16
 
     if save_latent and last_video_latent is not None:
-        extend.save_checkpoint(
+        running_total = prev_total_frames + max(0, len(acc_frames) - cont_overlap)
+        extend.save_single_window_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
-            frames=windows[0].frames, width=final_w, height=final_h,
-            seed=base_seed, previous_video=prev_video_path, window_index=base_window_index + 1,
-            total_frames=prev_total_frames + len(acc_frames),
-            window_specs=[
-                extend.window_spec_entry(
-                    0, int(last_video_latent.shape[2]),
-                    overlap_frames=0, prompt=prompts[0], seed=base_seed,
-                )
-            ],
+            width=final_w, height=final_h,
+            prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
+            frames=windows[0].frames, previous_video=prev_video_path,
+            window_index=base_window_index + 1, total_frames=running_total,
         )
 
     try:
         for idx in range(1, len(windows)):
-            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+            if continuation_runner.is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
                 break
@@ -1093,10 +1072,7 @@ def run_from_latent_windows(
             guide_latents = [tail_guide, deferred_end_head] if (is_bridge and is_last) else tail_guide
             engine.first_frame = None
             engine.last_frame = deferred_last if is_last else None
-            if hasattr(engine, "set_guide"):
-                engine.set_guide(None)
-            else:
-                engine.guide = None
+            continuation_runner.set_engine_guide(engine, None)
             engine.set_guide_latents(guide_latents)
             engine.set_capture_latents(True)
 
@@ -1142,13 +1118,13 @@ def run_from_latent_windows(
                 init_dtype=init_ref.dtype,
                 prepare_engine=True,
             )
-            if refined is None or getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False):
+            if refined is None or continuation_runner.is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
                 break
             engine.decode_first_stage(refined)
             gen = engine.generation
-            if getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False) or gen.frames is None:
+            if continuation_runner.is_interrupted() or gen.frames is None:
                 was_interrupted = True
                 print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
                 break
@@ -1163,50 +1139,43 @@ def run_from_latent_windows(
             last_seed = win_seed
             completed += 1
             if last_video_latent is not None:
-                full_video_latent, full_audio_latent = extend.append_latent_window(
-                    full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
-                    overlap_frames=win.overlap_frames,
-                )
-                end_lat = int(full_video_latent.shape[2])
-                win_lat_t = int(last_video_latent.shape[2])
-                refined_specs.append(
+                win_spec = [
                     extend.window_spec_entry(
-                        end_lat - win_lat_t, end_lat,
+                        0, int(last_video_latent.shape[2]),
                         overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
                     )
+                ]
+                full_video_latent, full_audio_latent, refined_specs = extend.stitch_latent_and_specs(
+                    full_video_latent, full_audio_latent, refined_specs,
+                    last_video_latent, last_audio_latent, win_spec,
+                    overlap_frames=win.overlap_frames, prepend=False,
                 )
+                trailing_ov = (
+                    continuation.overlap_frames
+                    if (is_bridge and is_last and deferred_end_head is not None)
+                    else 0
+                )
+                running_total = prev_total_frames + max(0, len(acc_frames) - cont_overlap - trailing_ov)
                 if save_latent:
-                    extend.save_checkpoint(
+                    extend.save_single_window_checkpoint(
                         checkpoint_path, last_video_latent, last_audio_latent,
-                        frames=win.frames, width=final_w, height=final_h,
-                        seed=win_seed, previous_video=prev_video_path,
-                        window_index=base_window_index + completed,
-                        total_frames=prev_total_frames + len(acc_frames),
-                        window_specs=[
-                            extend.window_spec_entry(
-                                0, int(last_video_latent.shape[2]),
-                                overlap_frames=0, prompt=win_prompt, seed=win_seed,
-                            )
-                        ],
+                        width=final_w, height=final_h,
+                        prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
+                        frames=win.frames, previous_video=prev_video_path,
+                        window_index=base_window_index + completed, total_frames=running_total,
                     )
                 if save_latent and save_full_latent and full_video_latent is not None:
-                    extend.save_checkpoint(
+                    extend.save_full_clip_checkpoint(
                         full_checkpoint_path, full_video_latent, full_audio_latent,
-                        frames=extend.pixel_frames(int(full_video_latent.shape[2])),
-                        width=final_w, height=final_h,
-                        seed=win_seed, previous_video=prev_video_path,
-                        window_index=base_window_index + completed,
-                        total_frames=prev_total_frames + len(acc_frames),
-                        is_full=True, window_specs=refined_specs,
+                        width=final_w, height=final_h, seed=win_seed,
+                        window_specs=refined_specs, previous_video=prev_video_path,
+                        window_index=base_window_index + completed, total_frames=running_total,
                     )
     finally:
         if base_unet is not None:
             engine.forge_objects.unet = base_unet
         if orig_guide is not None:
-            if hasattr(engine, "set_guide"):
-                engine.set_guide(orig_guide)
-            else:
-                engine.guide = orig_guide
+            continuation_runner.set_engine_guide(engine, orig_guide)
 
     return (
         acc_frames, acc_audio, last_video_latent, last_audio_latent,

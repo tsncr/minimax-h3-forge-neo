@@ -18,7 +18,9 @@ def _check_checkpoint_size(source, request, prefix: str, *, verb: str = "continu
 
 
 def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, soundtrack,
-                                 allow_inline_split: bool = True):
+                                 allow_inline_split: bool = True,
+                                 planned_windows: int | None = None,
+                                 last_window_frames: int | None = None):
     """Resolve inline '---' prompts, validate continuation settings, and load Start/End latents onto `p`."""
     inline_split = False
     first_prompt = None
@@ -35,6 +37,14 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
             continuation = resolved_cont
     if continuation is None or not continuation.active:
         return continuation
+
+    if continuation.is_backward and planned_windows is not None and planned_windows > 1:
+        raise H3Error(
+            "2-Stage From latent with a multi-window source cannot pin a Backward End-only latent; "
+            "clear End latent or upscale a single-window clip."
+        )
+    effective_windows = int(planned_windows) if planned_windows is not None else int(continuation.windows)
+    end_frames = int(last_window_frames) if last_window_frames is not None else int(request.frames)
 
     has_soundtrack = bool(
         request.output == "Video"
@@ -76,11 +86,11 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
             start_source.video_latent, start_source.audio_latent, continuation.overlap_frames
         )
         end_head = extend.slice_head(
-            end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, request.frames
+            end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, end_frames
         )
         p.h3_continuation_source = start_source
         p.h3_continuation_end_source = end_source
-        if continuation.windows == 1:
+        if effective_windows == 1:
             p.h3_continuation_tail = [start_tail, end_head]
             p.h3_continuation_end_head = None
         else:
@@ -193,25 +203,6 @@ def resolve_checkpoint_videos(cont_source, end_source, video_roots, processed) -
     return results[0][0], results[0][1], results[1][0], results[1][1]
 
 
-def _extract_initial_call(call: dict):
-    orig_args = list(call["args"])
-    orig_kwargs = dict(call["kwargs"])
-    is_img2img = call.get("kind") == "sample_img2img"
-    if is_img2img:
-        orig_x = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("noise")
-        if orig_x is None:
-            orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
-        orig_c = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("conditioning")
-        orig_uc = orig_args[4] if len(orig_args) > 4 else orig_kwargs.get("unconditional_conditioning")
-    else:
-        orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
-        orig_c = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("conditioning")
-        orig_uc = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("unconditional_conditioning")
-    if orig_x is None:
-        raise H3Error("Continuation could not capture the initial latent tensor from Forge's sampler.")
-    return is_img2img, orig_args, orig_kwargs, orig_x, orig_c, orig_uc
-
-
 def _build_window_sampler_call(is_img2img: bool, orig_args, orig_kwargs, p_win, win_noise, cur_c, cur_uc):
     call_args = list(orig_args)
     call_kwargs = dict(orig_kwargs)
@@ -241,11 +232,54 @@ def _build_window_sampler_call(is_img2img: bool, orig_args, orig_kwargs, p_win, 
     return call_args, call_kwargs
 
 
-def _set_engine_guide(engine, guide) -> None:
+def is_interrupted() -> bool:
+    """Return True when Forge's global interrupt or skip flag is raised."""
+    from modules import shared
+
+    return bool(getattr(shared.state, "interrupted", False) or getattr(shared.state, "skipped", False))
+
+
+def set_engine_guide(engine, guide) -> None:
     if hasattr(engine, "set_guide"):
         engine.set_guide(guide)
     else:
         engine.guide = guide
+
+
+_set_engine_guide = set_engine_guide
+
+
+def build_window_rng(p, shape, seed: int):
+    """Build a Forge ImageRNG seeded for one continuation or refine window."""
+    from modules import rng
+
+    return rng.ImageRNG(
+        shape,
+        [seed],
+        subseeds=getattr(p, "subseeds", None),
+        subseed_strength=getattr(p, "subseed_strength", 0.0),
+        seed_resize_from_h=getattr(p, "seed_resize_from_h", -1),
+        seed_resize_from_w=getattr(p, "seed_resize_from_w", -1),
+    )
+
+
+def extract_captured_call(call: dict):
+    """Unpack a captured Forge sampler call dict into `(is_img2img, args, kwargs, x, c, uc, image_cond)`."""
+    orig_args = list(call.get("args") or ())
+    orig_kwargs = dict(call.get("kwargs") or {})
+    is_img2img = call.get("kind") == "sample_img2img"
+    if is_img2img:
+        orig_x = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("noise")
+        if orig_x is None:
+            orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
+        orig_c = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("conditioning")
+        orig_uc = orig_args[4] if len(orig_args) > 4 else orig_kwargs.get("unconditional_conditioning")
+    else:
+        orig_x = orig_args[1] if len(orig_args) > 1 else orig_kwargs.get("x")
+        orig_c = orig_args[2] if len(orig_args) > 2 else orig_kwargs.get("conditioning")
+        orig_uc = orig_args[3] if len(orig_args) > 3 else orig_kwargs.get("unconditional_conditioning")
+    image_cond = orig_kwargs.get("image_conditioning")
+    return is_img2img, orig_args, orig_kwargs, orig_x, orig_c, orig_uc, image_cond
 
 
 def run_continuation_windows(p, request, continuation, engine, first_frames, first_audio,
@@ -253,8 +287,6 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                              prev_video_path: str = "", prev_total_frames: int = 0,
                              *, set_sparse_attention, reserve_video=None):
     """Chain Windows 2..N in-memory using clean-latent tails, saving a checkpoint after every window."""
-    from modules import rng, shared
-
     from . import video_hires
     from .native import patches
 
@@ -275,20 +307,16 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
         int(first_video_latent.shape[2]) if first_video_latent is not None else extend.latent_frames(request.frames)
     )
     window_specs = [extend.window_spec_entry(0, first_lat_t, overlap_frames=0, prompt=prompts[0], seed=base_seed)]
-    ckpt_path_obj = Path(checkpoint_path)
-    if ckpt_path_obj.name.lower().endswith(extend.SUFFIX.lower()):
-        full_checkpoint_path = extend.full_latent_path_for(
-            ckpt_path_obj.with_name(ckpt_path_obj.name[:-len(extend.SUFFIX)] + ".mp4")
-        )
-    else:
-        full_checkpoint_path = ckpt_path_obj.with_name(ckpt_path_obj.stem + extend.FULL_SUFFIX)
+    full_checkpoint_path = extend.full_latent_path_for(checkpoint_path)
     completed = 1
     was_interrupted = False
     deferred_last = getattr(p, "h3_continuation_deferred_last", None)
     deferred_first = getattr(p, "h3_continuation_deferred_first", None)
     deferred_end_head = getattr(p, "h3_continuation_end_head", None)
 
-    is_img2img, orig_args, orig_kwargs, orig_x, cur_c, cur_uc = _extract_initial_call(call)
+    is_img2img, orig_args, orig_kwargs, orig_x, cur_c, cur_uc, _image_cond = extract_captured_call(call)
+    if orig_x is None:
+        raise H3Error("Continuation could not capture the initial latent tensor from Forge's sampler.")
     sample_fn = call["fn"]
     orig_prompt = p.prompt
     orig_seeds = list(p.seeds)
@@ -308,22 +336,18 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
     )
     # Save Window 1 immediately so progress survives any interruption or OOM in later windows.
     if last_video_latent is not None:
-        extend.save_checkpoint(
+        extend.save_single_window_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
-            frames=request.frames, width=request.width, height=request.height,
-            seed=base_seed, previous_video=prev_video_path, window_index=base_window_index + 1,
+            width=request.width, height=request.height,
+            prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
+            frames=request.frames, previous_video=prev_video_path, window_index=base_window_index + 1,
             total_frames=prev_total_frames + max(0, len(acc_frames) - (continuation.overlap_frames if cont_source else 0)),
-            window_specs=[
-                extend.window_spec_entry(
-                    0, int(last_video_latent.shape[2]),
-                    overlap_frames=0, prompt=prompts[0], seed=base_seed,
-                )
-            ],
+            direction=continuation.direction,
         )
 
     try:
         for idx in range(1, continuation.windows):
-            if shared.state.interrupted or shared.state.skipped:
+            if is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
@@ -384,12 +408,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             set_sparse_attention(p)
             if reserve_video is not None:
                 reserve_video(p)
-            win_rng = rng.ImageRNG(
-                shape, [win_seed], subseeds=getattr(p, "subseeds", None),
-                subseed_strength=getattr(p, "subseed_strength", 0.0),
-                seed_resize_from_h=getattr(p, "seed_resize_from_h", -1),
-                seed_resize_from_w=getattr(p, "seed_resize_from_w", -1),
-            )
+            win_rng = build_window_rng(p, shape, win_seed)
             win_noise = win_rng.next().to(device=orig_x.device, dtype=orig_x.dtype)
             p_win = copy.copy(p)
             p_win.prompt = win_prompt
@@ -408,7 +427,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 samples = sample_fn(*call_args, **call_kwargs)
             finally:
                 patches.end_sampling()
-            if shared.state.interrupted or shared.state.skipped:
+            if is_interrupted():
                 was_interrupted = True
                 if win_saved_vh is not None:
                     video_hires.restore_full_res_state(engine, win_saved_vh)
@@ -421,7 +440,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             if win_saved_vh is not None:
                 p.h3_video_hires_saved = None
             gen = engine.generation
-            if shared.state.interrupted or shared.state.skipped or gen.frames is None:
+            if is_interrupted() or gen.frames is None:
                 was_interrupted = True
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
@@ -436,33 +455,19 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             completed += 1
             if last_video_latent is not None:
-                if is_backward:
-                    full_video_latent, full_audio_latent = extend.prepend_latent_window(
-                        full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
-                        overlap_frames=continuation.overlap_frames,
+                win_spec = [
+                    extend.window_spec_entry(
+                        0, int(last_video_latent.shape[2]),
+                        overlap_frames=(0 if is_backward else continuation.overlap_frames),
+                        prompt=win_prompt,
+                        seed=win_seed,
                     )
-                    ov_lat = extend.overlap_latent_t(continuation.overlap_frames)
-                    win_lat_t = int(last_video_latent.shape[2])
-                    shifted = extend.shift_window_specs(window_specs, win_lat_t - ov_lat)
-                    if shifted:
-                        shifted[0]["overlap_frames"] = continuation.overlap_frames
-                    window_specs = [
-                        extend.window_spec_entry(0, win_lat_t, overlap_frames=0, prompt=win_prompt, seed=win_seed),
-                        *shifted,
-                    ]
-                else:
-                    full_video_latent, full_audio_latent = extend.append_latent_window(
-                        full_video_latent, full_audio_latent, last_video_latent, last_audio_latent,
-                        overlap_frames=continuation.overlap_frames,
-                    )
-                    end_lat = int(full_video_latent.shape[2])
-                    win_lat_t = int(last_video_latent.shape[2])
-                    window_specs.append(
-                        extend.window_spec_entry(
-                            end_lat - win_lat_t, end_lat,
-                            overlap_frames=continuation.overlap_frames, prompt=win_prompt, seed=win_seed,
-                        )
-                    )
+                ]
+                full_video_latent, full_audio_latent, window_specs = extend.stitch_latent_and_specs(
+                    full_video_latent, full_audio_latent, window_specs,
+                    last_video_latent, last_audio_latent, win_spec,
+                    overlap_frames=continuation.overlap_frames, prepend=is_backward,
+                )
                 trailing_ov = (
                     continuation.overlap_frames
                     if (continuation.is_bridge and is_last and deferred_end_head is not None)
@@ -471,25 +476,20 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 running_total = prev_total_frames + max(
                     0, len(acc_frames) - (continuation.overlap_frames if cont_source else 0) - trailing_ov
                 )
-                extend.save_checkpoint(
+                extend.save_single_window_checkpoint(
                     checkpoint_path, last_video_latent, last_audio_latent,
-                    frames=request.frames, width=request.width, height=request.height,
-                    seed=win_seed, previous_video=prev_video_path, window_index=base_window_index + completed,
-                    total_frames=running_total,
-                    window_specs=[
-                        extend.window_spec_entry(
-                            0, int(last_video_latent.shape[2]),
-                            overlap_frames=0, prompt=win_prompt, seed=win_seed,
-                        )
-                    ],
+                    width=request.width, height=request.height,
+                    prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
+                    frames=request.frames, previous_video=prev_video_path,
+                    window_index=base_window_index + completed, total_frames=running_total,
+                    direction=continuation.direction,
                 )
                 if getattr(continuation, "save_full_latent", True) and full_video_latent is not None and completed > 1:
-                    extend.save_checkpoint(
+                    extend.save_full_clip_checkpoint(
                         full_checkpoint_path, full_video_latent, full_audio_latent,
-                        frames=extend.pixel_frames(int(full_video_latent.shape[2])),
-                        width=request.width, height=request.height,
-                        seed=win_seed, previous_video=prev_video_path, window_index=base_window_index + completed,
-                        total_frames=running_total, is_full=True, window_specs=window_specs,
+                        width=request.width, height=request.height, seed=win_seed,
+                        window_specs=window_specs, previous_video=prev_video_path,
+                        window_index=base_window_index + completed, total_frames=running_total,
                     )
     finally:
         p.prompt = orig_prompt

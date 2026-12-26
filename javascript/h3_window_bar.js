@@ -2,6 +2,7 @@
     "use strict";
 
     const TABS = ["txt2img", "img2img"];
+    // Keep in sync with forge_h3/extend.py (MAX_WINDOWS, PROMPT_SEPARATOR).
     const MAX_WINDOWS = 12;
     const SEPARATOR_RE = /^\s*---+\s*$/m;
     const mounted = new Map();
@@ -28,6 +29,25 @@
             btn.click();
         }
         return acc;
+    }
+
+    function makeAccordionJumpButton(tab, label, title, accordionId) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "h3-win-btn h3-win-settings";
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            ensureAccordionOpen(`${tab}_h3_panel`);
+            const target = ensureAccordionOpen(accordionId);
+            if (target) {
+                setTimeout(() => {
+                    target.scrollIntoView({ behavior: "smooth", block: "center" });
+                }, 60);
+            }
+        });
+        return btn;
     }
 
     function insertWindowSeparator(textarea) {
@@ -92,37 +112,18 @@
             updateTab(tab);
         });
 
-        const speedBtn = document.createElement("button");
-        speedBtn.type = "button";
-        speedBtn.className = "h3-win-btn h3-win-settings";
-        speedBtn.textContent = "Speed ▾";
-        speedBtn.title = "Expand and jump to 2-Stage Latent Upscale and Veda Sparse Attention options";
-        speedBtn.addEventListener("click", (e) => {
-            e.preventDefault();
-            ensureAccordionOpen(`${tab}_h3_panel`);
-            const target = ensureAccordionOpen(`${tab}_h3_accel`);
-            if (target) {
-                setTimeout(() => {
-                    target.scrollIntoView({ behavior: "smooth", block: "center" });
-                }, 60);
-            }
-        });
-
-        const settingsBtn = document.createElement("button");
-        settingsBtn.type = "button";
-        settingsBtn.className = "h3-win-btn h3-win-settings";
-        settingsBtn.textContent = "Finer options ▾";
-        settingsBtn.title = "Expand and jump to Windows, Overlap, Crossfade, and Next window prompts";
-        settingsBtn.addEventListener("click", (e) => {
-            e.preventDefault();
-            ensureAccordionOpen(`${tab}_h3_panel`);
-            const target = ensureAccordionOpen(`${tab}_h3_continuation`);
-            if (target) {
-                setTimeout(() => {
-                    target.scrollIntoView({ behavior: "smooth", block: "center" });
-                }, 60);
-            }
-        });
+        const speedBtn = makeAccordionJumpButton(
+            tab,
+            "Speed ▾",
+            "Expand and jump to 2-Stage Latent Upscale and Veda Sparse Attention options",
+            `${tab}_h3_accel`
+        );
+        const settingsBtn = makeAccordionJumpButton(
+            tab,
+            "Finer options ▾",
+            "Expand and jump to Windows, Overlap, Crossfade, and Next window prompts",
+            `${tab}_h3_continuation`
+        );
 
         const spacer = document.createElement("span");
         spacer.className = "h3-win-spacer";

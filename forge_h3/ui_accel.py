@@ -65,6 +65,7 @@ class AccelFields:
                 scale=2,
                 min_width=170,
             )
+            # UI slider ranges (1-6 steps, 0.20-0.91 sigma) are intentionally narrower than video_hires API bounds.
             self.hires_steps = gr.Slider(
                 minimum=1,
                 maximum=6,
@@ -187,7 +188,11 @@ class AccelFields:
 
     @property
     def accel_inputs(self):
-        """Exact PANEL_ACCEL slice order (12 inputs, appended after PANEL_ANCHORS)."""
+        """Exact PANEL_ACCEL slice order (12 inputs, appended after PANEL_ANCHORS).
+
+        `self.hires_override_loras` is intentionally appended separately at the end of `ui.Panel.inputs`
+        (index 58) to keep `PANEL_ACCEL = slice(45, 57)` and `PANEL_CONT_SAVE_FULL = 57` backward-compatible.
+        """
         return [
             self.hires_scale,
             self.attention_mode,
@@ -220,7 +225,9 @@ class AccelFields:
             frames,
             width,
             height,
+            control_model,
             control_video,
+            control_mask,
             guide_video,
             guide_audio,
             start_mode,
@@ -254,7 +261,7 @@ class AccelFields:
                 frames,
                 width,
                 height,
-                has_control=bool(control_video),
+                has_control=bool(control_model or control_video or control_mask),
                 has_guide=bool(guide_video or guide_audio),
                 regen_lora_found=lora_found,
                 has_start_latent=has_start_latent,
@@ -301,7 +308,9 @@ class AccelFields:
             native_frames,
             width_comp if width_comp is not None else gr.State(0),
             height_comp if height_comp is not None else gr.State(0),
+            self.control_model,
             self.control_video,
+            self.control_mask,
             self.guide_video,
             self.guide_audio,
             self.start_mode,
@@ -339,7 +348,9 @@ class AccelFields:
             self.hires_source_latent,
             self.hires_override_loras,
             native_frames,
+            self.control_model,
             self.control_video,
+            self.control_mask,
             self.guide_video,
             self.guide_audio,
             self.start_mode,

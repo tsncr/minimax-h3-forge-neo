@@ -77,26 +77,37 @@ def _rows(latent) -> int:
     return shape[-2] * shape[-1]
 
 
+def _sequence_tokens(generation: Generation, *, include_keyframes: bool) -> int:
+    tokens = _rows(generation.shapes.video) + _rows(generation.shapes.audio) + STILL_TEXT_TOKENS
+    if include_keyframes:
+        for kf in getattr(generation, "keyframes", ()) or ():
+            for key in ("latent", "audio_latent"):
+                if kf.get(key) is not None:
+                    tokens += _rows(kf[key])
+    for ref in getattr(generation, "refs", ()) or ():
+        for key in ("latent", "audio_latent"):
+            if ref.get(key) is not None:
+                tokens += _rows(ref[key])
+    tokens += sum(stop - start for start, stop in getattr(generation, "vision_spans", ()) or ())
+    return tokens
+
+
 def still_sampling_tokens(generation: Generation) -> int:
     """The DiT's sequence length for a still: the image, any audio rows, the references and the prompt's share. An
     edit's prompt also carries each picture's vision block, one token per 32x32 pixels of the text encoder's copy
     (about 1000 to 1500 at a 1024 short edge), which the encoder has already placed: they are counted exactly (aoleg's
     fork, 0.14.3)."""
-    tokens = _rows(generation.shapes.video) + _rows(generation.shapes.audio) + STILL_TEXT_TOKENS
-    for ref in generation.refs:
-        for key in ("latent", "audio_latent"):
-            if ref.get(key) is not None:
-                tokens += _rows(ref[key])
-    tokens += sum(stop - start for start, stop in generation.vision_spans)
-    return tokens
+    return _sequence_tokens(generation, include_keyframes=False)
 
 
 def still_sampling_memory(generation: Generation) -> int:
     return still_sampling_tokens(generation) * STILL_BYTES_PER_TOKEN + STILL_FIXED_BYTES
 
 
-# Video sampling working memory after MLP/QKV/out_proj/FinalLayer token chunking
-# (includes Veda head-chunk tile buffers, Triton workspace, and CUDA allocator headroom).
+# Video sampling peak working VRAM after MLP/QKV/out_proj/FinalLayer token chunking (native/dit.py).
+# Sparse (Veda) budget covers per-head-group tile buffers + Triton workspace (~88 KiB/tok + 2 GiB headroom);
+# dense budget covers full-sequence attention activations + allocator fragmentation (~112 KiB/tok + 2.25 GiB).
+# `_reserve_video` subtracts Forge's own `unet.model.memory_required([batch, 1, 1, packed])` from this target.
 VIDEO_SPARSE_BYTES_PER_TOKEN = 88 * 1024
 VIDEO_SPARSE_FIXED_BYTES = 2048 * 1024 * 1024
 VIDEO_DENSE_BYTES_PER_TOKEN = 112 * 1024
@@ -105,17 +116,7 @@ VIDEO_DENSE_FIXED_BYTES = 2304 * 1024 * 1024
 
 def video_sampling_tokens(generation: Generation) -> int:
     """Total DiT sequence tokens for a video generation: video, audio, keyframes/guides, refs, vision spans, text."""
-    tokens = _rows(generation.shapes.video) + _rows(generation.shapes.audio) + STILL_TEXT_TOKENS
-    for kf in getattr(generation, "keyframes", ()) or ():
-        for key in ("latent", "audio_latent"):
-            if kf.get(key) is not None:
-                tokens += _rows(kf[key])
-    for ref in getattr(generation, "refs", ()) or ():
-        for key in ("latent", "audio_latent"):
-            if ref.get(key) is not None:
-                tokens += _rows(ref[key])
-    tokens += sum(stop - start for start, stop in getattr(generation, "vision_spans", ()) or ())
-    return tokens
+    return _sequence_tokens(generation, include_keyframes=True)
 
 
 def video_sampling_memory(generation: Generation, *, attention_mode: str = "default") -> int:
@@ -637,6 +638,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         return pixels[0].float().movedim(-1, 0)[:, None]
 
     def decode_first_stage(self, x: torch.Tensor):
+        # Intentionally omit @torch.inference_mode(): Stage-2 sampling & ModelPatcher moves inside stage2_hook
+        # break under inference_mode (zombie Parameter version counters). Enter inference_mode only after it returns.
         hook = getattr(self, "stage2_hook", None)
         if hook is not None:
             self.stage2_hook = None

@@ -1026,6 +1026,275 @@ class FromLatentTests(unittest.TestCase):
             self.assertEqual(res[7], 3)
             self.assertEqual(encode_calls, [])
 
+    def test_prepare_continuation_request_multi_window_bridge_and_backward(self):
+        import tempfile
+        from pathlib import Path
+
+        from forge_h3 import continuation_runner, extend
+        from forge_h3.contracts import H3Error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            start_ckpt = Path(tmp) / f"start{extend.SUFFIX}"
+            end_ckpt = Path(tmp) / f"end{extend.SUFFIX}"
+            # 22 latent frames = 73 px frames (5*4+2); 22-latent head fits in 73f window with 22f overlap.
+            vid = torch.zeros(1, 24, 22, 8, 8)
+            extend.save_checkpoint(start_ckpt, vid, None, frames=73, width=128, height=128, seed=1)
+            extend.save_checkpoint(end_ckpt, vid, None, frames=73, width=128, height=128, seed=2)
+
+            req = types.SimpleNamespace(
+                output="Video", width=128, height=128, frames=124, include_audio=False,
+                first_frame=None, last_frame=None,
+            )
+            bridge_cont = extend.ContinuationSettings(
+                save_latent=True,
+                continue_from=str(start_ckpt),
+                continue_to=str(end_ckpt),
+                windows=1,
+                overlap_frames=22,
+                stitch_previous=False,
+                direction=extend.DIRECTION_BRIDGE,
+            )
+            p_bridge = types.SimpleNamespace(prompt="bridge scene", h3_guide=None)
+            continuation_runner.prepare_continuation_request(
+                p_bridge, req, bridge_cont, is_img2img=False, soundtrack=None,
+                allow_inline_split=False, planned_windows=3, last_window_frames=73,
+            )
+            self.assertEqual(len(p_bridge.h3_continuation_tail), 1)
+            self.assertIsNotNone(p_bridge.h3_continuation_end_head)
+            self.assertEqual(p_bridge.h3_continuation_end_head["resolved_frame_index"], 73 - 22)
+
+            backward_cont = extend.ContinuationSettings(
+                save_latent=True,
+                continue_from=str(end_ckpt),
+                windows=1,
+                overlap_frames=22,
+                stitch_previous=False,
+                direction=extend.DIRECTION_BACKWARD,
+            )
+            p_back = types.SimpleNamespace(prompt="backward scene", h3_guide=None)
+            with self.assertRaises(H3Error):
+                continuation_runner.prepare_continuation_request(
+                    p_back, req, backward_cont, is_img2img=False, soundtrack=None,
+                    allow_inline_split=False, planned_windows=2, last_window_frames=73,
+                )
+
+    def test_auto_chunked_two_window_draft_aligns_stored_and_inline_prompts(self):
+        from pathlib import Path
+
+        from forge_h3 import extend, video_hires
+
+        # Two 124f (37-latent) draft windows with 22f (7-latent) overlap -> total 67 latents.
+        # At 1920x1152, max_refine_latent_frames == 22 (73f), so each draft window chunks into 2+ sub-windows.
+        specs = [
+            extend.window_spec_entry(0, 37, overlap_frames=0, prompt="<lora:acc8:1.0> Draft scene one", seed=10),
+            extend.window_spec_entry(30, 67, overlap_frames=22, prompt="Draft scene two", seed=11),
+        ]
+        state = extend.ContinuationState(
+            path=Path("draft.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 67, 8, 8),
+            audio_latent=None,
+            frames=extend.pixel_frames(67),
+            width=960,
+            height=576,
+            seed=10,
+            is_full=True,
+            window_specs=tuple(specs),
+        )
+        planned = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
+        self.assertGreater(len(planned), 2)
+        src0 = [w for w in planned if w.source_window_index == 0]
+        src1 = [w for w in planned if w.source_window_index == 1]
+        self.assertGreaterEqual(len(src0), 2)
+        self.assertGreaterEqual(len(src1), 2)
+        self.assertEqual(len(src0) + len(src1), len(planned))
+        self.assertTrue(all(w.prompt == "<lora:acc8:1.0> Draft scene one" for w in src0))
+        self.assertTrue(all(w.prompt == "Draft scene two" for w in src1))
+
+        restored = video_hires.resolve_from_latent_prompts("", planned)
+        self.assertEqual(restored[0], "<lora:acc8:1.0> Draft scene one")
+        for i, w in enumerate(planned):
+            expected = "Draft scene one" if w.source_window_index == 0 else "Draft scene two"
+            self.assertEqual(extend.strip_lora_tags(restored[i]), expected)
+
+        inline = video_hires.resolve_from_latent_prompts("<lora:ref:0.8> Scene A\n---\nScene B", planned)
+        self.assertEqual(inline[0], "<lora:ref:0.8> Scene A")
+        for i, w in enumerate(planned):
+            expected = "Scene A" if w.source_window_index == 0 else "Scene B"
+            self.assertEqual(extend.strip_lora_tags(inline[i]), expected)
+
+    def test_run_from_latent_windows_preserves_loras_and_subtracts_cont_overlap(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        from forge_h3 import extend, video_hires
+
+        class FakeUnet:
+            def __init__(self):
+                self.model = types.SimpleNamespace(predictor=types.SimpleNamespace())
+
+            def clone(self):
+                return self
+
+        class ChunkEngine:
+            def __init__(self):
+                self.unet = FakeUnet()
+                self.forge_objects = types.SimpleNamespace(unet=self.unet)
+                self.video_shift = 12.0
+                self.audio_shift = 12.0
+                self.first_frame = None
+                self.last_frame = None
+                self.guide = None
+                self.guide_latents = None
+                self.capture_latents = False
+                self.generation = types.SimpleNamespace(
+                    seed=1,
+                    shapes=types.SimpleNamespace(
+                        video=(1, 24, 12, 16, 16),
+                        video_size=24 * 12 * 16 * 16,
+                        audio=(1, 32, 2, 65),
+                        pack=lambda v, a: torch.zeros(1, 1, 1, 1),
+                    ),
+                    video_latent=torch.zeros(1, 24, 12, 16, 16),
+                    audio_latent=torch.zeros(1, 32, 2, 65),
+                    frames=torch.zeros(39, 3, 256, 256),
+                    waveform=torch.zeros(2, round(39 / 24 * 32000)),
+                    pinned_audio=None,
+                    audio_scale=1.0,
+                    veda=None,
+                )
+
+            def set_guide(self, g):
+                self.guide = g
+
+            def set_guide_latents(self, gl):
+                self.guide_latents = gl
+
+            def set_capture_latents(self, flag):
+                self.capture_latents = flag
+
+            def set_flow_shifts(self, v, a):
+                self.video_shift, self.audio_shift = v, a
+
+            def prepare(self, _f, _w, _h, seed):
+                self.generation.seed = seed
+                return (1, 1, 1, 1)
+
+            def decode_first_stage(self, _x):
+                self.generation.video_latent = torch.zeros(1, 24, 12, 16, 16)
+                self.generation.audio_latent = torch.zeros(1, 32, 2, 65)
+
+        class DummySampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        class DummyRNG:
+            def __init__(self, shape, *_a, **_k):
+                self.shape = shape
+
+            def next(self):
+                return torch.zeros(self.shape)
+
+        fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
+        fake_rng = types.SimpleNamespace(ImageRNG=DummyRNG)
+        fake_sd_samplers = types.SimpleNamespace(create_sampler=lambda _n, _e: DummySampler())
+        fake_modules = types.SimpleNamespace(shared=fake_shared, rng=fake_rng, sd_samplers=fake_sd_samplers)
+        fake_patches = types.SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+
+        wins = [
+            video_hires.LatentUpscaleWindow(0, 12, 39, overlap_frames=0, prompt="win one", seed=1, source_window_index=0),
+            video_hires.LatentUpscaleWindow(5, 17, 39, overlap_frames=22, prompt="win two", seed=2, source_window_index=1),
+        ]
+        prompts = ["<lora:style:0.75> win one", "win two"]
+        src_state = extend.ContinuationState(
+            path=Path("full.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 17, 8, 8),
+            audio_latent=None,
+            frames=extend.pixel_frames(17),
+            width=128,
+            height=128,
+            seed=1,
+            is_full=True,
+        )
+        cont_source = extend.ContinuationState(
+            path=Path("prev.h3cont.safetensors"),
+            video_latent=torch.zeros(1, 24, 12, 16, 16),
+            audio_latent=None,
+            frames=39,
+            width=256,
+            height=256,
+            seed=0,
+            total_frames=50,
+            window_index=1,
+        )
+        cont_settings = extend.ContinuationSettings(save_latent=True, overlap_frames=22, stitch_previous=True)
+        req = types.SimpleNamespace(width=256, height=256, frames=39, include_audio=False)
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
+        )
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt=prompts[0],
+            negative_prompt="",
+            h3_continuation=cont_settings,
+            h3_continuation_source=cont_source,
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 1), "cond", "uc"),
+                "kwargs": {},
+            },
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "modules": fake_modules,
+                "modules.shared": fake_shared,
+                "modules.rng": fake_rng,
+                "modules.sd_samplers": fake_sd_samplers,
+                "forge_h3.native.patches": fake_patches,
+            },
+        ), patch.object(
+            video_hires.detail,
+            "upscale_latent",
+            side_effect=lambda lat, h, w, _p: torch.full((lat.shape[0], lat.shape[1], lat.shape[2], h, w), 1.0),
+        ), patch(
+            "forge_h3.continuation_runner.encode_window_conditioning",
+            return_value="cond2",
+        ), tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / f"out{extend.SUFFIX}"
+            full_ckpt = Path(tmp) / f"out{extend.FULL_SUFFIX}"
+            video_hires.run_from_latent_windows(
+                p,
+                req,
+                settings,
+                ChunkEngine(),
+                source_state=src_state,
+                windows=wins,
+                prompts=prompts,
+                first_frames=np.zeros((39, 256, 256, 3), dtype=np.uint8),
+                first_audio=None,
+                first_video_latent=torch.zeros(1, 24, 12, 16, 16),
+                first_audio_latent=None,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=ckpt,
+                full_checkpoint_path=full_ckpt,
+                save_latent=True,
+                save_full_latent=True,
+                prev_video_path="prev.mp4",
+                prev_total_frames=50,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+            )
+            saved = extend.load_checkpoint(ckpt)
+            # B2: trailing .h3cont preserves Window 0's <lora:...> tag even though Window 1 stripped tags.
+            self.assertIn("<lora:style:0.75>", saved.window_specs[0]["prompt"])
+            self.assertIn("win two", saved.window_specs[0]["prompt"])
+            # B6: acc_frames = 39 + (39 - 22) = 56; total = 50 + (56 - 22 cont_overlap) = 84.
+            self.assertEqual(saved.total_frames, 84)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1921,6 +1921,85 @@ class FullLatentTests(unittest.TestCase):
             self.assertIsNone(extend.extract_latent_preview_frame(bad, which="last"))
             self.assertIsNone(extend.extract_latent_preview_frame(sib_ckpt, which="invalid"))
 
+    def test_full_latent_path_for_strips_all_latent_suffixes(self):
+        base = Path("/tmp/clips/scene")
+        expected = Path("/tmp/clips/scene.h3full.safetensors").resolve()
+        self.assertEqual(extend.full_latent_path_for(base.with_suffix(".mp4")), expected)
+        self.assertEqual(extend.full_latent_path_for(Path(f"{base}{extend.SUFFIX}")), expected)
+        self.assertEqual(extend.full_latent_path_for(Path(f"{base}{extend.FULL_SUFFIX}")), expected)
+
+    def test_attach_lora_tags_if_missing(self):
+        self.assertEqual(
+            extend.attach_lora_tags_if_missing("next scene", "<lora:acc:1.0> first scene"),
+            "<lora:acc:1.0> next scene",
+        )
+        self.assertEqual(
+            extend.attach_lora_tags_if_missing("<lora:custom:0.5> next scene", "<lora:acc:1.0> first scene"),
+            "<lora:custom:0.5> next scene",
+        )
+        self.assertEqual(extend.attach_lora_tags_if_missing("next scene", "plain prompt"), "next scene")
+
+    def test_backward_checkpoint_roundtrips_direction_and_preview_seek(self):
+        from unittest import mock
+
+        from PIL import Image
+
+        extend._LATENT_PREVIEW_CACHE.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp4 = root / "back.mp4"
+            mp4.write_bytes(b"fake")
+            ckpt = root / f"back{extend.SUFFIX}"
+            extend.save_checkpoint(
+                ckpt, torch.zeros(1, 24, 12, 36, 64), None,
+                frames=39, width=1024, height=576, seed=7,
+                previous_video=str(mp4), total_frames=100, is_full=False,
+                direction=extend.DIRECTION_BACKWARD,
+            )
+            summary = extend.inspect_checkpoint(ckpt)
+            loaded = extend.load_checkpoint(ckpt)
+            self.assertEqual(summary.direction, extend.DIRECTION_BACKWARD)
+            self.assertEqual(loaded.direction, extend.DIRECTION_BACKWARD)
+
+            seen_calls = []
+
+            def fake_read(path, *, which="first", frame_index=None, ffmpeg=""):
+                seen_calls.append((Path(path).resolve(), which, frame_index))
+                return Image.new("RGB", (1024, 576), (0, 0, 0))
+
+            with mock.patch("forge_h3.media.read_frame", side_effect=fake_read):
+                extend.extract_latent_preview_frame(ckpt, which="first")
+                extend.extract_latent_preview_frame(ckpt, which="last")
+
+            self.assertEqual(
+                seen_calls,
+                [
+                    (mp4.resolve(), "first", 0),
+                    (mp4.resolve(), "first", 38),
+                ],
+            )
+
+    def test_stitch_latent_and_specs_append_and_prepend(self):
+        v1 = torch.zeros(1, 24, 12, 8, 8)
+        v2 = torch.ones(1, 24, 12, 8, 8)
+        s1 = [extend.window_spec_entry(0, 12, overlap_frames=0, prompt="first", seed=1)]
+        s2 = [extend.window_spec_entry(0, 12, overlap_frames=0, prompt="second", seed=2)]
+
+        # 22f overlap = 7 latents -> 12 + 12 - 7 = 17 latents
+        app_v, app_a, app_specs = extend.stitch_latent_and_specs(
+            v1, None, s1, v2, None, s2, overlap_frames=22, prepend=False
+        )
+        self.assertIsNone(app_a)
+        self.assertEqual(tuple(app_v.shape), (1, 24, 17, 8, 8))
+        self.assertEqual([(s["start_lat"], s["end_lat"], s["overlap_frames"]) for s in app_specs], [(0, 12, 0), (5, 17, 22)])
+
+        pre_v, pre_a, pre_specs = extend.stitch_latent_and_specs(
+            v2, None, s2, v1, None, s1, overlap_frames=22, prepend=True
+        )
+        self.assertIsNone(pre_a)
+        self.assertEqual(tuple(pre_v.shape), (1, 24, 17, 8, 8))
+        self.assertEqual([(s["start_lat"], s["end_lat"], s["overlap_frames"]) for s in pre_specs], [(0, 12, 0), (5, 17, 22)])
+
 
 if __name__ == "__main__":
     unittest.main()
