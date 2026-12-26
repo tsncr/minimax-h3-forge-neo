@@ -75,6 +75,15 @@ class ContinuationFields:
                         visible=False, elem_id=f"{self.tab}_h3_cont_from",
                     )
                     start_hidden(self.cont_from)
+                    self.start_latent_preview = gr.Image(
+                        type="pil",
+                        interactive=False,
+                        label="Start latent — last frame",
+                        height=130,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_start_latent_preview",
+                    )
+                    start_hidden(self.start_latent_preview)
                 with gr.Column(visible=False, scale=1, min_width=180, elem_id=f"{self.tab}_h3_end_slot",
                                elem_classes=["h3-slot"]) as self.end_slot:
                     start_hidden(self.end_slot)
@@ -98,6 +107,15 @@ class ContinuationFields:
                         visible=False, elem_id=f"{self.tab}_h3_cont_to",
                     )
                     start_hidden(self.cont_to)
+                    self.end_latent_preview = gr.Image(
+                        type="pil",
+                        interactive=False,
+                        label="End latent — first frame",
+                        height=130,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_end_latent_preview",
+                    )
+                    start_hidden(self.end_latent_preview)
             self.cont_status = gr.Markdown(
                 "", visible=False, elem_id=f"{self.tab}_h3_cont_status", elem_classes=["h3-bar-status"]
             )
@@ -271,6 +289,69 @@ class ContinuationFields:
             update_cont_prompts_visibility, inputs=[self.cont_windows],
             outputs=[self.cont_prompts], queue=False, show_progress=False,
         )
+        def _latent_preview_env():
+            roots = ()
+            ffmpeg = ""
+            taesd_folder = ""
+            try:
+                from pathlib import Path
+
+                from modules import paths_internal, shared
+
+                from . import video_save
+
+                opts = getattr(shared, "opts", None)
+                roots = tuple(video_save.allowed_video_roots(opts))
+                ffmpeg = str(getattr(opts, "h3_ffmpeg_path", "") or "")
+                models_path = getattr(paths_internal, "models_path", "")
+                if models_path:
+                    taesd_folder = str(Path(models_path) / "VAE-taesd")
+            except Exception:
+                pass
+            return roots, ffmpeg, taesd_folder
+
+        def _preview_for(mode_val, file_obj, which: str):
+            try:
+                mode = extend.parse_anchor_mode(mode_val)
+            except H3Error:
+                mode = extend.ANCHOR_NONE
+            if mode != extend.ANCHOR_LATENT:
+                return gr.update(visible=False)
+            if not extend.extract_file_path(file_obj):
+                return gr.update(value=None, visible=False)
+            roots, ffmpeg, taesd_folder = _latent_preview_env()
+            img = extend.extract_latent_preview_frame(
+                file_obj,
+                which=which,
+                allowed_roots=roots,
+                ffmpeg=ffmpeg,
+                taesd_folder=taesd_folder,
+            )
+            return gr.update(value=img, visible=img is not None)
+
+        def update_start_latent_preview(mode_val, file_obj):
+            return _preview_for(mode_val, file_obj, "last")
+
+        def update_end_latent_preview(mode_val, file_obj):
+            return _preview_for(mode_val, file_obj, "first")
+
+        for comp in (self.cont_from, self.start_mode):
+            comp.change(
+                update_start_latent_preview,
+                inputs=[self.start_mode, self.cont_from],
+                outputs=[self.start_latent_preview],
+                queue=False,
+                show_progress=False,
+            )
+        for comp in (self.cont_to, self.end_mode):
+            comp.change(
+                update_end_latent_preview,
+                inputs=[self.end_mode, self.cont_to],
+                outputs=[self.end_latent_preview],
+                queue=False,
+                show_progress=False,
+            )
+
         watched_bar = [
             self.start_mode, self.end_mode, self.cont_from, self.cont_to, self.cont_save, self.cont_stitch,
             self.cont_windows, self.cont_overlap, self.cont_crossfade, native_frames, self.audio,

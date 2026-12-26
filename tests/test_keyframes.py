@@ -163,6 +163,7 @@ class GalleryTests(unittest.TestCase):
         eval(fs.readFileSync({json.dumps(str(js_path))}, "utf8"));
         const api = globalThis.__h3FrameCrop;
         const out = {{
+            slots: api.SLOTS,
             wide: api.computeCropOverlay(2000, 1000, 1000, 1000),
             tall: api.computeCropOverlay(1000, 2000, 1000, 1000),
             same: api.computeCropOverlay(1024, 576, 1024, 576),
@@ -176,6 +177,17 @@ class GalleryTests(unittest.TestCase):
         """
         proc = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
         data = json.loads(proc.stdout)
+        latent_slots = {s["frameId"]: s for s in data["slots"] if s["frameId"].endswith("_latent_preview")}
+        self.assertEqual(
+            set(latent_slots),
+            {
+                "txt2img_h3_start_latent_preview",
+                "txt2img_h3_end_latent_preview",
+                "img2img_h3_start_latent_preview",
+                "img2img_h3_end_latent_preview",
+            },
+        )
+        self.assertTrue(all(slot.get("alwaysCrop") is True for slot in latent_slots.values()))
         self.assertEqual(data["wide"]["axis"], "x")
         self.assertAlmostEqual(data["wide"]["cropFrac"], 0.25, places=6)
         self.assertEqual(data["wide"]["cropPx"], 1000)

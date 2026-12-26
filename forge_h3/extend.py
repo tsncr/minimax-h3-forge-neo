@@ -1416,3 +1416,133 @@ def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
         return (f"extend +{added} frames (+{added / FPS:.2f} s) after {settings.overlap_frames}f overlap"
                 f"{fade_note} (latent auto-saved)")
     return "save continuation latent next to MP4"
+
+
+_LATENT_PREVIEW_CACHE: dict[tuple[str, int, str], object] = {}
+_LATENT_PREVIEW_CACHE_MAX = 8
+_TAEH3_PREVIEW_CACHE: dict[str, object] = {}
+
+
+def sibling_video_for(checkpoint_path: str | Path) -> Path | None:
+    """Return the companion `.mp4` next to a `.h3cont` / `.h3full` checkpoint if it exists."""
+    ckpt = Path(checkpoint_path)
+    name = ckpt.name
+    lower = name.lower()
+    for suffix in ALL_LATENT_SUFFIXES:
+        if lower.endswith(suffix.lower()):
+            stem = name[:-len(suffix)]
+            candidate = ckpt.with_name(f"{stem}.mp4")
+            try:
+                resolved = candidate.resolve(strict=True)
+            except (OSError, ValueError):
+                return None
+            return resolved if resolved.is_file() else None
+    return None
+
+
+def _decode_latent_boundary_taeh3(ckpt_path: Path, which: str, taesd_folder: str):
+    """Best-effort CPU preview decode using an already-present `taeh3.safetensors` (never downloads)."""
+    try:
+        from PIL import Image
+        from safetensors import safe_open
+
+        from .native import taeh3
+
+        taeh3_path = taeh3.path_in(taesd_folder)
+        if not taeh3_path or not Path(taeh3_path).is_file():
+            return None
+        with safe_open(str(ckpt_path), framework="pt", device="cpu") as reader:
+            if "video_latent" not in reader.keys():
+                return None
+            lat_slice = reader.get_slice("video_latent")
+            shape = lat_slice.get_shape()
+            if len(shape) != 5 or shape[2] < 1:
+                return None
+            total_t = int(shape[2])
+            if which == "first":
+                end = min(total_t, 7)
+                lat = lat_slice[:, :, :end, :, :]
+            else:
+                tail_t = min(total_t, 17)
+                start = ((total_t - tail_t) // 5) * 5 if total_t > tail_t else 0
+                lat = lat_slice[:, :, start:total_t, :, :]
+        lat = lat.float().cpu()
+        with torch.inference_mode(False):
+            model = _TAEH3_PREVIEW_CACHE.get(taeh3_path)
+            if model is None:
+                model = taeh3.load(taeh3_path, lambda: None, device="cpu")
+                _TAEH3_PREVIEW_CACHE.clear()
+                _TAEH3_PREVIEW_CACHE[taeh3_path] = model
+            with torch.no_grad():
+                if getattr(model, "temporal", True):
+                    frames = taeh3.decode_video(model.decoder, lat)
+                    frame = frames[0, 0 if which == "first" else -1]
+                else:
+                    frame = model.decoder(lat[:, :, 0 if which == "first" else -1]).clamp(0, 1)[0]
+        arr = frame.clamp(0, 1).mul(255).round().to(torch.uint8).permute(1, 2, 0).contiguous().numpy()
+        return Image.fromarray(arr, mode="RGB")
+    except Exception:
+        return None
+
+
+def extract_latent_preview_frame(
+    path_or_file,
+    *,
+    which: str = "last",
+    allowed_roots=(),
+    ffmpeg: str = "",
+    taesd_folder: str = "",
+):
+    """Extract the first or last preview frame for a `.h3cont` / `.h3full` latent anchor.
+
+    Prefers the companion MP4 (via `previous_video` within `allowed_roots` or sibling `.mp4`) using FFmpeg,
+    resizes to the latent's `(width, height)` so crop overlay pixel counts stay exact, and falls back to an
+    already-installed `taeh3.safetensors` when no MP4 is available. Returns a PIL Image or None.
+    """
+    if which not in ("first", "last"):
+        return None
+    raw = extract_file_path(path_or_file)
+    if not raw:
+        return None
+    ckpt = Path(raw)
+    try:
+        mtime_ns = ckpt.stat().st_mtime_ns
+    except OSError:
+        return None
+    cache_key = (str(ckpt), mtime_ns, which)
+    cached = _LATENT_PREVIEW_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        summary = inspect_checkpoint(ckpt)
+    except H3Error:
+        return None
+
+    img = None
+    video_path, _note = resolve_previous_video(summary, allowed_roots=allowed_roots)
+    if video_path is None:
+        video_path = sibling_video_for(ckpt)
+    if video_path is not None:
+        frame_index = None
+        if which == "first" and not summary.is_full and summary.total_frames > summary.frames:
+            frame_index = max(0, summary.total_frames - summary.frames)
+        try:
+            from . import media
+
+            img = media.read_frame(video_path, which=which, frame_index=frame_index, ffmpeg=ffmpeg)
+        except Exception:
+            img = None
+        if img is not None and summary.width > 0 and summary.height > 0 and img.size != (summary.width, summary.height):
+            from PIL import Image
+
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+            img = img.resize((summary.width, summary.height), resample)
+
+    if img is None and taesd_folder:
+        img = _decode_latent_boundary_taeh3(ckpt, which, taesd_folder)
+
+    if img is not None:
+        if len(_LATENT_PREVIEW_CACHE) >= _LATENT_PREVIEW_CACHE_MAX:
+            _LATENT_PREVIEW_CACHE.pop(next(iter(_LATENT_PREVIEW_CACHE)))
+        _LATENT_PREVIEW_CACHE[cache_key] = img
+    return img

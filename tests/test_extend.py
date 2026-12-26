@@ -1845,6 +1845,82 @@ class FullLatentTests(unittest.TestCase):
             plan = video_hires.plan_latent_upscale_windows(loaded, 256, 256)
             self.assertEqual(video_hires.resolve_from_latent_prompts("", plan), ["single shot prompt"])
 
+    def test_sibling_video_for_and_extract_latent_preview_frame(self):
+        from unittest import mock
+
+        from PIL import Image
+
+        extend._LATENT_PREVIEW_CACHE.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "outputs"
+            upload_dir = root / "gradio_upload"
+            out_dir.mkdir()
+            upload_dir.mkdir()
+
+            mp4 = out_dir / "clip.mp4"
+            mp4.write_bytes(b"fake")
+            ckpt_cont = upload_dir / f"clip{extend.SUFFIX}"
+            extend.save_checkpoint(
+                ckpt_cont, torch.zeros(1, 24, 12, 36, 64), None,
+                frames=39, width=1024, height=576, seed=1,
+                previous_video=str(mp4), total_frames=100, is_full=False,
+            )
+
+            seen_calls = []
+
+            def fake_read(path, *, which="first", frame_index=None, ffmpeg=""):
+                seen_calls.append((Path(path).resolve(), which, frame_index))
+                return Image.new("RGB", (1920, 1080), (12, 34, 56))
+
+            with mock.patch("forge_h3.media.read_frame", side_effect=fake_read):
+                # Start anchor uses last frame, resized back to latent (1024, 576)
+                im_start = extend.extract_latent_preview_frame(
+                    {"path": str(ckpt_cont)}, which="last", allowed_roots=[out_dir]
+                )
+                # Cached second call does not invoke read_frame again
+                im_start_cached = extend.extract_latent_preview_frame(
+                    {"path": str(ckpt_cont)}, which="last", allowed_roots=[out_dir]
+                )
+                # End anchor on non-full stitched .h3cont seeks to total_frames - frames
+                im_end = extend.extract_latent_preview_frame(
+                    {"path": str(ckpt_cont)}, which="first", allowed_roots=[out_dir]
+                )
+
+            self.assertEqual(im_start.size, (1024, 576))
+            self.assertIs(im_start, im_start_cached)
+            self.assertEqual(im_end.size, (1024, 576))
+            self.assertEqual(
+                seen_calls,
+                [
+                    (mp4.resolve(), "last", None),
+                    (mp4.resolve(), "first", 61),
+                ],
+            )
+
+            # Sibling .mp4 fallback when previous_video metadata is empty
+            sib_mp4 = out_dir / "sib.mp4"
+            sib_mp4.write_bytes(b"fake")
+            sib_ckpt = out_dir / f"sib{extend.FULL_SUFFIX}"
+            extend.save_checkpoint(
+                sib_ckpt, torch.zeros(1, 24, 12, 24, 40), None,
+                frames=39, width=640, height=384, seed=2,
+                previous_video="", is_full=True,
+            )
+            self.assertEqual(extend.sibling_video_for(sib_ckpt), sib_mp4.resolve())
+            with mock.patch("forge_h3.media.read_frame", side_effect=fake_read):
+                im_sib = extend.extract_latent_preview_frame(sib_ckpt, which="first")
+            self.assertEqual(im_sib.size, (640, 384))
+            self.assertEqual(seen_calls[-1], (sib_mp4.resolve(), "first", None))
+
+            # Empty / missing / invalid files return None cleanly
+            self.assertIsNone(extend.extract_latent_preview_frame("", which="last"))
+            self.assertIsNone(extend.extract_latent_preview_frame(root / "missing.h3cont.safetensors", which="last"))
+            bad = root / "bad.h3cont.safetensors"
+            bad.write_text("not safetensors")
+            self.assertIsNone(extend.extract_latent_preview_frame(bad, which="last"))
+            self.assertIsNone(extend.extract_latent_preview_frame(sib_ckpt, which="invalid"))
+
 
 if __name__ == "__main__":
     unittest.main()

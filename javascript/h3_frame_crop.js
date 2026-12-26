@@ -5,6 +5,10 @@
         { tab: "txt2img", frameId: "txt2img_h3_start_frame", scaleId: "txt2img_h3_start_frame_scale" },
         { tab: "txt2img", frameId: "txt2img_h3_last_frame", scaleId: "txt2img_h3_end_frame_scale" },
         { tab: "img2img", frameId: "img2img_h3_last_frame", scaleId: "img2img_h3_end_frame_scale" },
+        { tab: "txt2img", frameId: "txt2img_h3_start_latent_preview", alwaysCrop: true },
+        { tab: "txt2img", frameId: "txt2img_h3_end_latent_preview", alwaysCrop: true },
+        { tab: "img2img", frameId: "img2img_h3_start_latent_preview", alwaysCrop: true },
+        { tab: "img2img", frameId: "img2img_h3_end_latent_preview", alwaysCrop: true },
     ];
 
     function computeCropOverlay(natW, natH, targetW, targetH) {
@@ -71,6 +75,7 @@
     }
 
     globalThis.__h3FrameCrop = {
+        SLOTS,
         computeCropOverlay,
         computeContainedRect,
     };
@@ -201,9 +206,12 @@
         const frameEl = document.getElementById(slot.frameId);
         if (!frameEl) return;
         bindDimensionInputs(slot.tab);
-        bindScaleInputs(slot.scaleId);
+        if (slot.scaleId) {
+            bindScaleInputs(slot.scaleId);
+        }
 
-        if (!isVisible(frameEl) || !isCropSelected(slot.scaleId)) {
+        const cropEnabled = slot.alwaysCrop ? true : isCropSelected(slot.scaleId);
+        if (!isVisible(frameEl) || !cropEnabled) {
             hideOverlaysIn(frameEl);
             return;
         }

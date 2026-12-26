@@ -266,5 +266,65 @@ class ReadAudioTests(unittest.TestCase):
             read_audio(path)
 
 
+class ReadFrameTests(unittest.TestCase):
+    def _png_bytes(self, color=(10, 20, 30), size=(32, 24)) -> bytes:
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_first_last_frame_index_and_fallback(self):
+        from unittest import mock
+
+        from forge_h3 import media
+
+        png = self._png_bytes((200, 100, 50), (64, 48))
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, png, b"")
+
+        with mock.patch("forge_h3.media.find_ffmpeg", return_value="ffmpeg"), \
+                mock.patch("forge_h3.media.subprocess.run", side_effect=fake_run):
+            im_first = media.read_frame("clip.mp4", which="first")
+            im_seek = media.read_frame("clip.mp4", which="first", frame_index=48)
+            im_last = media.read_frame("clip.mp4", which="last")
+
+        self.assertEqual(im_first.size, (64, 48))
+        self.assertEqual(im_first.getpixel((0, 0)), (200, 100, 50))
+        self.assertNotIn("-ss", calls[0])
+        self.assertIn("-ss", calls[1])
+        self.assertAlmostEqual(float(calls[1][calls[1].index("-ss") + 1]), 2.0, places=3)
+        self.assertIn("-sseof", calls[2])
+        self.assertIn("reverse", calls[2])
+        self.assertEqual(im_seek.size, (64, 48))
+        self.assertEqual(im_last.size, (64, 48))
+
+        # Empty stdout on -sseof -1 triggers retry without -sseof
+        retry_calls = []
+
+        def fake_retry(cmd, **_kw):
+            retry_calls.append(cmd)
+            if "-sseof" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return subprocess.CompletedProcess(cmd, 0, png, b"")
+
+        with mock.patch("forge_h3.media.find_ffmpeg", return_value="ffmpeg"), \
+                mock.patch("forge_h3.media.subprocess.run", side_effect=fake_retry):
+            im_retry = media.read_frame("clip.mp4", which="last")
+
+        self.assertEqual(len(retry_calls), 2)
+        self.assertIn("-sseof", retry_calls[0])
+        self.assertNotIn("-sseof", retry_calls[1])
+        self.assertEqual(im_retry.size, (64, 48))
+
+        with self.assertRaisesRegex(H3Error, "Unsupported frame selector"):
+            media.read_frame("clip.mp4", which="middle")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ Video frames go to FFmpeg as raw RGB through its standard input: writing them as
 sampling a whole clip.
 """
 
+import io
 import os
 import re
 import secrets
@@ -140,6 +141,49 @@ def read_video(path, width, height, max_frames, ffmpeg="", cover=False):
     frame = width * height * 3
     count = len(result.stdout) // frame
     return np.frombuffer(result.stdout[:count * frame], dtype=np.uint8).reshape(count, height, width, 3)
+
+
+def read_frame(path, *, which: str = "first", frame_index: int | None = None, ffmpeg: str = ""):
+    """Extract a single RGB PIL Image ('first' or 'last' frame) from a video using FFmpeg."""
+    if which not in ("first", "last"):
+        raise H3Error(f"Unsupported frame selector: {which!r} (expected 'first' or 'last').")
+    from PIL import Image
+
+    exe = find_ffmpeg(ffmpeg)
+    name = Path(path).name
+    if which == "first":
+        commands = [
+            [
+                exe, "-v", "error", "-nostdin",
+                *(["-ss", f"{int(frame_index) / FPS:.6f}"] if frame_index is not None and int(frame_index) > 0 else []),
+                "-i", str(path), "-an", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+            ]
+        ]
+    else:
+        commands = [
+            [
+                exe, "-v", "error", "-nostdin", "-sseof", "-1",
+                "-i", str(path), "-an", "-vf", "reverse", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+            ],
+            [
+                exe, "-v", "error", "-nostdin",
+                "-i", str(path), "-an", "-vf", "reverse", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+            ],
+        ]
+
+    last_err = "empty output"
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, check=False)
+        except OSError as exc:
+            raise H3Error(f"FFmpeg could not start to read {name}: {exc}") from None
+        if result.returncode == 0 and result.stdout:
+            img = Image.open(io.BytesIO(result.stdout)).convert("RGB")
+            img.load()
+            return img
+        lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
+        last_err = lines[-1] if lines else "empty output"
+    raise H3Error(f"FFmpeg could not read the {which} frame of {name}: {last_err}")
 
 
 def _write_wave(audio, path, samples):

@@ -179,6 +179,19 @@
     border-top: 1px solid var(--border-color-primary, rgba(128, 128, 128, 0.2));
 }
 
+.h3-prompt-bar .h3-hires-opts-row:not(.hide):not(.hidden):not([hidden]) {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-color-primary, rgba(128, 128, 128, 0.18));
+}
+
+.h3-prompt-bar .h3-hires-opts-row > * {
+    margin: 0;
+}
+
 .h3-accel-status {
     color: var(--body-text-color-subdued, #6b7280);
 }

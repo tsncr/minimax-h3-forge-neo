@@ -51,6 +51,40 @@ class AccelFields:
                 elem_id=f"{self.tab}_h3_attention_mode",
                 elem_classes=["h3-seg"],
             )
+        with gr.Row(
+            visible=False,
+            elem_id=f"{self.tab}_h3_hires_opts_row",
+            elem_classes=["h3-bar-row", "h3-hires-opts-row"],
+        ) as self.hires_opts_row:
+            start_hidden(self.hires_opts_row)
+            self.hires_refiner = gr.Dropdown(
+                choices=list(video_hires.REFINER_CHOICES),
+                value=video_hires.REFINER_CURRENT,
+                label="Stage 2 refiner",
+                elem_id=f"{self.tab}_h3_hires_refiner",
+                scale=2,
+                min_width=170,
+            )
+            self.hires_steps = gr.Slider(
+                minimum=1,
+                maximum=6,
+                step=1,
+                value=video_hires.DEFAULT_STEPS,
+                label="Refine steps",
+                elem_id=f"{self.tab}_h3_hires_steps",
+                scale=1,
+                min_width=130,
+            )
+            self.hires_strength = gr.Slider(
+                minimum=0.20,
+                maximum=0.91,
+                step=0.01,
+                value=video_hires.DEFAULT_STRENGTH_CURRENT,
+                label="Refine strength (start sigma)",
+                elem_id=f"{self.tab}_h3_hires_strength",
+                scale=2,
+                min_width=160,
+            )
         self.hires_source_latent = gr.File(
             file_types=[".safetensors"],
             label="Source latent (.h3full.safetensors or .h3cont.safetensors)",
@@ -90,6 +124,8 @@ class AccelFields:
                 "**2-Stage Latent Upscale** keeps **Width × Height** as the final output resolution, "
                 "drafts at a smaller grid (`0.5x` or `0.6x`), upscales in 3D latent space "
                 "(auto-downloads 0.69 GB upscaler once), and runs a short Euler refine pass. "
+                "**Stage 2 refiner**, **Refine steps**, and **Refine strength** appear in the top H3 bar "
+                "whenever 2-Stage is active. "
                 "Choose **`From latent`** to upscale + refine a saved `.h3full.safetensors` or "
                 "`.h3cont.safetensors` clip as a separate step — multi-window and long drafts "
                 "automatically chunk within a safe token budget and chain high-res tails seamlessly. "
@@ -97,29 +133,6 @@ class AccelFields:
                 "(2 steps = balanced `0.80 → 0.63`, 1 = subtle, 3 = strong; Refine strength is used for "
                 "non-PDD models / Regenerate 2K)."
             )
-            with gr.Row():
-                self.hires_refiner = gr.Dropdown(
-                    choices=list(video_hires.REFINER_CHOICES),
-                    value=video_hires.REFINER_CURRENT,
-                    label="Stage 2 refiner",
-                    elem_id=f"{self.tab}_h3_hires_refiner",
-                )
-                self.hires_steps = gr.Slider(
-                    minimum=1,
-                    maximum=6,
-                    step=1,
-                    value=video_hires.DEFAULT_STEPS,
-                    label="Refine steps",
-                    elem_id=f"{self.tab}_h3_hires_steps",
-                )
-                self.hires_strength = gr.Slider(
-                    minimum=0.20,
-                    maximum=0.91,
-                    step=0.01,
-                    value=video_hires.DEFAULT_STRENGTH_CURRENT,
-                    label="Refine strength (start sigma)",
-                    elem_id=f"{self.tab}_h3_hires_strength",
-                )
             self.hires_keep_audio = gr.Checkbox(
                 value=True,
                 label="Keep Stage 1 audio",
@@ -270,6 +283,7 @@ class AccelFields:
                 gr.update(value=lora_note, visible=bool(lora_note)),
                 gr.update(visible=settings.is_from_latent),
                 gr.update(visible=settings.is_from_latent),
+                gr.update(visible=settings.active),
             )
 
         def on_refiner_change(refiner):
@@ -301,6 +315,7 @@ class AccelFields:
             self.hires_lora_note,
             self.hires_source_latent,
             self.hires_override_loras,
+            self.hires_opts_row,
         ]
         accel_kw = dict(
             fn=update_accel_status,
