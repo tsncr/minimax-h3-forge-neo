@@ -1460,7 +1460,10 @@ class BridgeModeTests(unittest.TestCase):
             self.assertEqual(ckpt.window_index, 4)  # 1 (src_a) + 1 (bridge) + 2 (src_b)
             self.assertEqual(sidecar["continuation"]["window_index"], ckpt.window_index)
             self.assertEqual(sidecar["continuation"]["direction"], extend.DIRECTION_BRIDGE)
-            self.assertEqual(sidecar["continuation"]["end_video"], str(clip_b.resolve()))
+            self.assertEqual(sidecar["continuation"]["end_video"], clip_b.name)
+            resolved_prev, prev_note = extend.resolve_previous_video(ckpt)
+            self.assertEqual(prev_note, "")
+            self.assertEqual(resolved_prev, Path(processed.video_path).resolve())
             self.assertEqual(ckpt.total_frames, 328)
             self.assertEqual(sidecar["continuation"]["total_frames"], 328)
 

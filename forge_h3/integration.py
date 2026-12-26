@@ -179,6 +179,26 @@ def small_size_choice() -> str:
     return value if value in SMALL_SIZES else SMALL_SIZE_CANVAS
 
 
+EMBED_MP4_METADATA_SETTING = "h3_embed_mp4_metadata"
+RELATIVE_PATHS_SETTING = "h3_relative_paths"
+
+
+def embed_mp4_metadata(opts=None) -> bool:
+    """Whether exported MP4s embed Forge infotext in the container comment tag (default True)."""
+    if opts is None:
+        from modules import shared
+        opts = shared.opts
+    return bool(getattr(opts, EMBED_MP4_METADATA_SETTING, True))
+
+
+def use_relative_paths(opts=None) -> bool:
+    """Whether checkpoints and JSON sidecars store portable POSIX relative paths (default True)."""
+    if opts is None:
+        from modules import shared
+        opts = shared.opts
+    return bool(getattr(opts, RELATIVE_PATHS_SETTING, True))
+
+
 def generation_sizes(p, request) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
     """(output, canvas, first) as (width, height): the size Forge returns (twice Width and Height with Regenerate 2K
     Detail), the size it is generated at, and the size of the first pass (half the canvas with Regenerate 2K Detail,
@@ -1608,14 +1628,28 @@ def _finalize_continuation_checkpoints(
     full_video_latent,
     full_audio_latent,
     full_window_specs,
+    relative_paths: bool = True,
+    video_roots=(),
 ) -> tuple[str, str]:
     """Save the trailing .h3cont checkpoint and optional combined .h3full checkpoint."""
+    ckpt_prev_video = extend.portable_video_path(
+        final_video_path,
+        base_dir=Path(checkpoint_path).parent,
+        allowed_roots=video_roots,
+        relative=relative_paths,
+    )
+    full_prev_video = extend.portable_video_path(
+        final_video_path,
+        base_dir=Path(full_checkpoint_path).parent,
+        allowed_roots=video_roots,
+        relative=relative_paths,
+    )
     saved_latent = ""
     if stitched_end and end_source is not None:
         saved_latent = extend.save_checkpoint(
             checkpoint_path, end_source.video_latent, end_source.audio_latent,
             frames=end_source.frames, width=end_source.width, height=end_source.height,
-            seed=end_source.seed, previous_video=final_video_path,
+            seed=end_source.seed, previous_video=ckpt_prev_video,
             window_index=saved_window_index,
             total_frames=total_frames,
             window_specs=end_source.window_specs or None,
@@ -1640,7 +1674,7 @@ def _finalize_continuation_checkpoints(
             checkpoint_path, last_video_latent, last_audio_latent,
             width=request.width, height=request.height,
             prompt=last_prompt, seed=last_seed, reference_prompt=p.prompt,
-            previous_video=final_video_path, window_index=saved_window_index,
+            previous_video=ckpt_prev_video, window_index=saved_window_index,
             total_frames=total_frames, direction=direction,
         )
         processed.comments += f"H3 continuation latent saved to {saved_latent}\n"
@@ -1693,7 +1727,7 @@ def _finalize_continuation_checkpoints(
                     full_checkpoint_path, combined_v, combined_a,
                     width=request.width, height=request.height,
                     seed=last_seed, window_specs=combined_specs,
-                    previous_video=final_video_path,
+                    previous_video=full_prev_video,
                     window_index=saved_window_index, total_frames=total_frames,
                 )
                 processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
@@ -1720,8 +1754,11 @@ def _write_video_sidecar(
     stitched_end,
     bridge_completed,
     export_fps: int = FPS,
+    relative_paths: bool = True,
+    video_roots=(),
 ) -> Path:
     """Write the JSON metadata sidecar next to an exported H3 MP4."""
+    sidecar_path = Path(output).with_suffix(".json")
     fps_mult = max(1, int(export_fps or FPS) // FPS)
     sidecar_frames = int(total_frames) * fps_mult
     sidecar = dict(prompt=p.prompt, negative_prompt=p.negative_prompt, seed=generation.seed, width=request.width,
@@ -1737,8 +1774,20 @@ def _write_video_sidecar(
             side_dir = extend.DIRECTION_BACKWARD
         else:
             side_dir = extend.DIRECTION_FORWARD
-        sidecar.update(extend.metadata_sidecar_text(stitched_prev, len(export_frames) // fps_mult, total_frames,
-                                                    saved_window_index, direction=side_dir, end_video=stitched_end))
+        stored_prev = extend.portable_video_path(
+            stitched_prev,
+            base_dir=sidecar_path.parent,
+            allowed_roots=video_roots,
+            relative=relative_paths,
+        )
+        stored_end = extend.portable_video_path(
+            stitched_end,
+            base_dir=sidecar_path.parent,
+            allowed_roots=video_roots,
+            relative=relative_paths,
+        )
+        sidecar.update(extend.metadata_sidecar_text(stored_prev, len(export_frames) // fps_mult, total_frames,
+                                                    saved_window_index, direction=side_dir, end_video=stored_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
     if vh is not None and vh.active:
@@ -1749,7 +1798,6 @@ def _write_video_sidecar(
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
     if attn_mode != veda_bridge.ATTN_DEFAULT:
         sidecar["attention_mode"] = attn_mode
-    sidecar_path = Path(output).with_suffix(".json")
     sidecar_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
     return sidecar_path
 
@@ -1758,6 +1806,8 @@ def _write_video(p, processed, request, generation):
     from modules import shared
 
     ffmpeg = getattr(shared.opts, "h3_ffmpeg_path", "")
+    embed_meta = embed_mp4_metadata(shared.opts)
+    relative_paths = use_relative_paths(shared.opts)
     # [T, H, W, 3] uint8, the form FFmpeg reads
     frames = _frames_to_uint8(generation.frames)
     soundtrack = getattr(p, "h3_soundtrack", None)
@@ -1765,6 +1815,7 @@ def _write_video(p, processed, request, generation):
     if request.include_audio:
         audio = _waveform_to_numpy(generation.waveform) if soundtrack is None else soundtrack
     info_text = processed.infotexts[0] if processed.infotexts else processed.info
+    mp4_infotext = info_text if embed_meta else ""
     target = video_target(p, generation.seed)
     continuation = getattr(p, "h3_continuation", None)
     cont_source = getattr(p, "h3_continuation_source", None)
@@ -1785,6 +1836,12 @@ def _write_video(p, processed, request, generation):
         continuation_runner.resolve_checkpoint_videos(cont_source, end_source, video_roots, processed)
         if continuation is not None
         else ("", 0, "", 0)
+    )
+    stored_prev_video = extend.portable_video_path(
+        prev_video_path,
+        base_dir=checkpoint_path.parent,
+        allowed_roots=video_roots,
+        relative=relative_paths,
     )
 
     vh = getattr(p, "h3_video_hires", None)
@@ -1813,7 +1870,7 @@ def _write_video(p, processed, request, generation):
             full_checkpoint_path=full_checkpoint_path,
             save_latent=bool(continuation is not None and continuation.save_latent),
             save_full_latent=bool(continuation is None or continuation.save_full_latent),
-            prev_video_path=prev_video_path,
+            prev_video_path=stored_prev_video,
             prev_total_frames=prev_total_frames,
             setup_attention_fn=_set_sparse_attention,
             reserve_video_fn=_reserve_video,
@@ -1825,7 +1882,7 @@ def _write_video(p, processed, request, generation):
         (frames, audio, last_video_latent, last_audio_latent,
          completed_windows, last_seed, was_interrupted) = _run_continuation_windows(
             p, request, continuation, p.sd_model, frames, audio, last_video_latent, last_audio_latent,
-            checkpoint_path, prev_video_path=prev_video_path, prev_total_frames=prev_total_frames,
+            checkpoint_path, prev_video_path=stored_prev_video, prev_total_frames=prev_total_frames,
         )
         full_res = getattr(p, "h3_continuation_full_result", None)
         if full_res is not None:
@@ -1852,7 +1909,7 @@ def _write_video(p, processed, request, generation):
         output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
             _export_and_stitch_continuation(
                 target, frames, audio, continuation, prev_video_path,
-                prev_total_frames, info_text, export_cancelled, processed,
+                prev_total_frames, mp4_infotext, export_cancelled, processed,
                 end_video_path=end_video_path, end_total_frames=end_total_frames,
                 bridge_completed=bridge_completed,
                 fps=export_fps,
@@ -1862,7 +1919,7 @@ def _write_video(p, processed, request, generation):
         export_frames = frames
         export_audio = audio
         output = export_video(export_frames, export_audio, target,
-                              ffmpeg=ffmpeg, infotext=info_text, cancelled=export_cancelled,
+                              ffmpeg=ffmpeg, infotext=mp4_infotext, cancelled=export_cancelled,
                               fps=export_fps)
         final_video_path = output
         total_frames = len(export_frames) // fps_mult
@@ -1900,6 +1957,8 @@ def _write_video(p, processed, request, generation):
         full_video_latent=full_video_latent,
         full_audio_latent=full_audio_latent,
         full_window_specs=full_window_specs,
+        relative_paths=relative_paths,
+        video_roots=video_roots,
     )
     sidecar_path = _write_video_sidecar(
         output,
@@ -1919,6 +1978,8 @@ def _write_video(p, processed, request, generation):
         stitched_end=stitched_end,
         bridge_completed=bridge_completed,
         export_fps=export_fps,
+        relative_paths=relative_paths,
+        video_roots=video_roots,
     )
     processed.video_path = final_video_path
     h3_files = [final_video_path, str(sidecar_path)]
@@ -1934,9 +1995,10 @@ def _write_video(p, processed, request, generation):
         # the original stays; the upscaled copy is the result the UI shows
         upscale_module.free_vram()
         larger = export_video(export_frames, export_audio, Path(output).with_name(Path(output).stem + "-upscaled.mp4"),
-                              ffmpeg=ffmpeg, infotext=info_text,
+                              ffmpeg=ffmpeg, infotext=mp4_infotext,
                               cancelled=export_cancelled,
-                              transform=upscale_module.frame_function(chosen))
+                              transform=upscale_module.frame_function(chosen),
+                              fps=export_fps)
         processed.video_path = larger
         processed.h3_video_path = larger
         processed.h3_saved_files = [larger, *h3_files[1:]]

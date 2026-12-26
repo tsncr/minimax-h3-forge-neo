@@ -22,6 +22,7 @@ import time
 import torch
 
 from ..contracts import BETTER_SOUND_INFOTEXT
+from . import oom_diag
 from .layout import time_shift_sigma
 
 SMALL_AREA = 57600
@@ -118,37 +119,38 @@ def redo_with_engine(engine, frames: torch.Tensor, audio: torch.Tensor) -> torch
     started = time.perf_counter()
     count, (height, width) = frames.shape[1], frames.shape[-2:]
     w, h = small_size(width, height)
-    small = _shrink(frames.detach().float().cpu(), w, h)                  # [3, T, h, w]
-    video = engine._encode_video(small.movedim(0, -1))                     # [1, 24, T', h/16, w/16]
-    keyframes, refs = small_conditions(engine, w, h, count)
+    with oom_diag.phase("better_sound"):
+        small = _shrink(frames.detach().float().cpu(), w, h)                  # [3, T, h, w]
+        video = engine._encode_video(small.movedim(0, -1))                     # [1, 24, T', h/16, w/16]
+        keyframes, refs = small_conditions(engine, w, h, count)
 
-    unet = engine.forge_objects_original.unet  # the DiT before this generation's LoRAs
-    shapes = StreamShapes(video=tuple(video.shape), audio=tuple(audio.shape))
-    packed = shapes.video_size + math.prod(shapes.audio[1:])
-    memory = unet.model.memory_required([1, 1, 1, packed]) if hasattr(unet.model, "memory_required") else 0
-    memory_management.load_models_gpu([unet], memory_required=memory)
-    diffusion_model = unet.model.diffusion_model
-    dtype = getattr(unet.model, "computation_dtype", None) or torch.bfloat16
-    device = memory_management.get_torch_device()
+        unet = engine.forge_objects_original.unet  # the DiT before this generation's LoRAs
+        shapes = StreamShapes(video=tuple(video.shape), audio=tuple(audio.shape))
+        packed = shapes.video_size + math.prod(shapes.audio[1:])
+        memory = unet.model.memory_required([1, 1, 1, packed]) if hasattr(unet.model, "memory_required") else 0
+        memory_management.load_models_gpu([unet], memory_required=memory)
+        diffusion_model = unet.model.diffusion_model
+        dtype = getattr(unet.model, "computation_dtype", None) or torch.bfloat16
+        device = memory_management.get_torch_device()
 
-    context = (states if states.ndim == 3 else states.unsqueeze(0)).to(device, dtype)
-    payload = diffusion_model.condition_payload(context.shape[1], shapes, keyframes, refs, generation.vision_spans,
-                                                generation.seed, 1.0)
-    sigmas = video_sigmas()
-    options = {"minimax_h3_sigma_shift_video": SHIFT_VIDEO, "minimax_h3_sigma_shift_audio": SHIFT_AUDIO,
-               "sample_sigmas": torch.tensor(sigmas, dtype=torch.float32)}
-    video = video.to(device, dtype)
-    mask = torch.zeros((1, 1, *video.shape[2:]), device=device, dtype=dtype)
+        context = (states if states.ndim == 3 else states.unsqueeze(0)).to(device, dtype)
+        payload = diffusion_model.condition_payload(context.shape[1], shapes, keyframes, refs, generation.vision_spans,
+                                                    generation.seed, 1.0)
+        sigmas = video_sigmas()
+        options = {"minimax_h3_sigma_shift_video": SHIFT_VIDEO, "minimax_h3_sigma_shift_audio": SHIFT_AUDIO,
+                   "sample_sigmas": torch.tensor(sigmas, dtype=torch.float32)}
+        video = video.to(device, dtype)
+        mask = torch.zeros((1, 1, *video.shape[2:]), device=device, dtype=dtype)
 
-    def model(held, x, sigma):
-        timestep = torch.full((1,), sigma * 1000.0, device=device, dtype=torch.float32)
-        out = diffusion_model.forward_streams([held, x.to(device, dtype)], timestep, context, dict(options),
-                                              minimax_payload=payload, denoise_mask=mask)
-        return out[1].float()
+        def model(held, x, sigma):
+            timestep = torch.full((1,), sigma * 1000.0, device=device, dtype=torch.float32)
+            out = diffusion_model.forward_streams([held, x.to(device, dtype)], timestep, context, dict(options),
+                                                  minimax_payload=payload, denoise_mask=mask)
+            return out[1].float()
 
-    noise = torch.randn(audio.shape, generator=torch.Generator("cpu").manual_seed(int(generation.seed)),
-                        dtype=torch.float32).to(device)
-    redone = redo(model, video, audio.float().to(device), noise, sigmas, stop=_interrupted)
+        noise = torch.randn(audio.shape, generator=torch.Generator("cpu").manual_seed(int(generation.seed)),
+                            dtype=torch.float32).to(device)
+        redone = redo(model, video, audio.float().to(device), noise, sigmas, stop=_interrupted)
     print(f"[MiniMax H3] Better sound: the audio redone without the LoRAs at {w}x{h}, {STEPS} steps, "
           f"in {time.perf_counter() - started:.1f} s")
     return redone.to(audio.device, audio.dtype)

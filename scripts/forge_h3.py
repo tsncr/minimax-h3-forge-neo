@@ -154,6 +154,28 @@ def settings():
             "still images always show a single frame)"
         ),
     )
+    shared.opts.add_option(
+        integration.EMBED_MP4_METADATA_SETTING,
+        shared.OptionInfo(
+            True,
+            "[H3] Embed prompt metadata in MP4",
+            section=section,
+        ).info(
+            "embed Forge infotext (prompt, seed, LoRAs) in the MP4 comment tag so dragging the MP4 back into "
+            "Forge restores parameters; turn off for share-safe MP4 exports with empty comment metadata"
+        ),
+    )
+    shared.opts.add_option(
+        integration.RELATIVE_PATHS_SETTING,
+        shared.OptionInfo(
+            True,
+            "[H3] Store relative paths in latents & sidecars",
+            section=section,
+        ).info(
+            "store POSIX-style relative paths (instead of raw drive letters/usernames) in .h3cont/.h3full "
+            "checkpoints and .json sidecars for privacy and Windows/Linux portability"
+        ),
+    )
     if REFORGE:
         reforge.add_settings(section)
 

@@ -10,11 +10,12 @@ All helpers here are plain Python / NumPy / PyTorch (no Forge imports), so CPU t
 
 import html
 import json
+import ntpath
 import os
 import re
 import secrets
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 import torch
@@ -520,12 +521,150 @@ class ContinuationState:
     direction: str = DIRECTION_FORWARD
 
 
+_GRADIO_HASH_RE = re.compile(r"[0-9a-f]{8,64}")
+
+
+def _is_windows_abs(raw: str) -> bool:
+    norm = raw.replace("/", "\\")
+    return raw.startswith("\\") or norm.startswith("\\\\") or bool(ntpath.splitdrive(norm)[0])
+
+
+def _has_windows_drive(raw: str) -> bool:
+    norm = raw.replace("/", "\\")
+    return bool(ntpath.splitdrive(norm)[0]) and not norm.startswith("\\\\")
+
+
+def _is_gradio_temp_path(raw: str) -> bool:
+    parts = [p.lower() for p in re.split(r"[\\/]+", raw) if p]
+    for idx, part in enumerate(parts):
+        if part != "gradio":
+            continue
+        if idx > 0 and parts[idx - 1] in ("temp", "tmp", "t", "cache"):
+            return True
+        if idx + 1 < len(parts) and _GRADIO_HASH_RE.fullmatch(parts[idx + 1]):
+            return True
+    return False
+
+
+def _safe_basename(raw: str) -> str:
+    name = ntpath.basename(raw.replace("/", "\\")).strip()
+    if not name or name in (".", "..") or "\x00" in name or ":" in name:
+        return ""
+    return name
+
+
+def _normalize_relative_posix(raw: str) -> str:
+    parts = [p for p in raw.replace("\\", "/").split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def portable_video_path(
+    video_path: str | Path | None,
+    *,
+    base_dir: str | Path | None = None,
+    allowed_roots=(),
+    relative: bool = True,
+) -> str:
+    """Format a video path for checkpoint/sidecar metadata as a portable POSIX relative path.
+
+    When `relative=True` (default):
+    - Gradio temp paths (`C:\\Users\\...\\Temp\\gradio\\...`, `/tmp/gradio/...`) are never stored raw; only
+      the basename (or `""`) is returned.
+    - Paths containing `..` traversal segments return `""`.
+    - Paths inside `base_dir` (e.g. checkpoint/sidecar parent) or any root in `allowed_roots` are stored as a
+      POSIX-style relative path (e.g. `00042-12345.mp4` or `2026-12-26/00042-12345.mp4`).
+    - Any other absolute host/UNC/backslash-rooted path is redacted to its basename (or `""`) so drive letters
+      and usernames never leak into `.h3cont`/`.h3full` headers or `.json` sidecars.
+    When `relative=False`, returns the raw stripped string unchanged for legacy compatibility.
+    """
+    raw = str(video_path or "").strip()
+    if not raw or "\x00" in raw:
+        return ""
+    if not relative:
+        return raw
+    if ".." in [p for p in re.split(r"[\\/]+", raw) if p]:
+        return ""
+    if _is_gradio_temp_path(raw):
+        return _safe_basename(raw)
+
+    is_win_abs = _is_windows_abs(raw)
+    is_posix_abs = raw.startswith("/")
+    if not is_win_abs and not is_posix_abs:
+        return _normalize_relative_posix(raw)
+
+    # UNC (`\\host\share\...`) or drive-less rooted Windows path (`\Users\Alice\...`) -> redact to basename.
+    if raw.replace("/", "\\").startswith("\\\\") or raw.startswith("\\"):
+        return _safe_basename(raw)
+
+    # Cross-platform pure-Windows relative computation (works on Linux too when testing Windows paths).
+    if _has_windows_drive(raw):
+        win_candidate = PureWindowsPath(raw)
+        if base_dir:
+            base_str = str(base_dir).strip()
+            if _has_windows_drive(base_str):
+                try:
+                    rel = win_candidate.relative_to(PureWindowsPath(base_str))
+                    if rel.parts and ".." not in rel.parts:
+                        return rel.as_posix()
+                except ValueError:
+                    pass
+        win_matches: list[tuple[int, str]] = []
+        for root in allowed_roots or ():
+            root_str = str(root or "").strip()
+            if not root_str or not _has_windows_drive(root_str):
+                continue
+            try:
+                rel = win_candidate.relative_to(PureWindowsPath(root_str))
+                if rel.parts and ".." not in rel.parts:
+                    win_matches.append((len(rel.parts), rel.as_posix()))
+            except ValueError:
+                continue
+        if win_matches:
+            win_matches.sort(key=lambda item: item[0])
+            return win_matches[0][1]
+
+    if os.name == "nt" or not is_win_abs:
+        try:
+            candidate = Path(raw).resolve()
+        except (OSError, ValueError):
+            return _safe_basename(raw)
+        if base_dir:
+            try:
+                base = Path(base_dir).resolve()
+                if candidate.is_relative_to(base):
+                    rel = candidate.relative_to(base)
+                    if rel.parts and ".." not in rel.parts:
+                        return rel.as_posix()
+            except (OSError, ValueError):
+                pass
+        matches: list[tuple[int, str]] = []
+        for root in allowed_roots or ():
+            if not root:
+                continue
+            try:
+                root_resolved = Path(root).resolve()
+                if candidate.is_relative_to(root_resolved):
+                    rel = candidate.relative_to(root_resolved)
+                    if rel.parts and ".." not in rel.parts:
+                        matches.append((len(rel.parts), rel.as_posix()))
+            except (OSError, ValueError):
+                continue
+        if matches:
+            matches.sort(key=lambda item: item[0])
+            return matches[0][1]
+
+    return _safe_basename(raw)
+
+
 def resolve_previous_video(state: ContinuationState, allowed_roots=(),
                            label: str = "previous video") -> tuple[Path | None, str]:
     """Validate previous_video metadata from a checkpoint before passing it to FFmpeg.
 
-    Restricts the target to an existing `.mp4` file inside the checkpoint's parent directory or one of
-    `allowed_roots`, preventing arbitrary path reads or UNC credential leaks from untrusted files.
+    Supports portable POSIX/Windows relative paths (resolved against `state.path.parent` and every root in
+    `allowed_roots`) as well as legacy absolute paths inside those roots, while rejecting `..` path traversal,
+    symlinks escaping allowed roots, null bytes, and UNC network paths.
     """
     raw = (state.previous_video or "").strip()
     if not raw:
@@ -535,22 +674,52 @@ def resolve_previous_video(state: ContinuationState, allowed_roots=(),
         return None, f"Skipped stitching {label} (invalid path)."
     if raw.replace("/", "\\").startswith("\\\\"):
         return None, f"Skipped stitching {label} (network path blocked)."
+    raw_parts = [p for p in re.split(r"[\\/]+", raw) if p]
+    if ".." in raw_parts:
+        return None, f"Skipped stitching {label} (path traversal blocked)."
+
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for root in (state.path.parent, *(allowed_roots or ())):
+        if not root:
+            continue
+        try:
+            resolved_root = Path(root).resolve()
+        except (OSError, ValueError):
+            continue
+        if resolved_root not in seen_roots:
+            seen_roots.add(resolved_root)
+            roots.append(resolved_root)
+
+    is_win_abs = _is_windows_abs(raw)
+    is_posix_abs = raw.startswith("/")
+    if not is_win_abs and not is_posix_abs:
+        rel_posix = "/".join(p for p in raw.replace("\\", "/").split("/") if p and p != ".")
+        if not rel_posix:
+            return None, f"Skipped stitching {label} (invalid path)."
+        for root in roots:
+            candidate = root / rel_posix
+            try:
+                resolved = candidate.resolve(strict=True)
+            except (OSError, ValueError):
+                continue
+            if not any(resolved.is_relative_to(r) for r in roots):
+                return None, f"Skipped stitching {label} outside checkpoint/output directory: {resolved.name}"
+            if not resolved.is_file() or resolved.suffix.lower() != ".mp4":
+                return None, f"Skipped stitching {label} (not an .mp4 file): {resolved.name}"
+            return resolved, ""
+        return None, f"{cap_label} not found for stitching: {_safe_basename(rel_posix) or rel_posix}"
+
+    if os.name != "nt" and is_win_abs:
+        return None, f"{cap_label} not found for stitching: {_safe_basename(raw) or raw}"
+
     candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = state.path.parent / candidate
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, ValueError):
         return None, f"{cap_label} not found for stitching: {candidate.name}"
     if not resolved.is_file() or resolved.suffix.lower() != ".mp4":
         return None, f"Skipped stitching {label} (not an .mp4 file): {resolved.name}"
-    roots = [state.path.parent.resolve()]
-    for root in allowed_roots:
-        if root:
-            try:
-                roots.append(Path(root).resolve())
-            except (OSError, ValueError):
-                continue
     if not any(resolved.is_relative_to(root) for root in roots):
         return None, f"Skipped stitching {label} outside checkpoint/output directory: {resolved.name}"
     return resolved, ""
@@ -1802,6 +1971,15 @@ def _unique_trim_paths(out_dir: Path, stem: str, keep_frames: int, suffix: str) 
         idx += 1
 
 
+def _default_relative_paths() -> bool:
+    try:
+        from modules import shared
+
+        return bool(getattr(shared.opts, "h3_relative_paths", True))
+    except Exception:
+        return True
+
+
 def trim_checkpoint(
     path_or_file,
     keep_frames: int,
@@ -1809,6 +1987,7 @@ def trim_checkpoint(
     output_dir: str | Path | None = None,
     allowed_roots=(),
     ffmpeg: str = "",
+    relative_paths: bool | None = None,
 ) -> tuple[str, str]:
     """Slice a `.h3cont` or `.h3full` latent (and companion MP4, if found) to the first `keep_frames` (`17k + 5`).
 
@@ -1861,6 +2040,13 @@ def trim_checkpoint(
         except Exception as exc:
             print(f"[MiniMax H3] Trim latent: companion MP4 could not be trimmed ({exc}); saving latent only.")
 
+    use_relative = _default_relative_paths() if relative_paths is None else bool(relative_paths)
+    stored_prev = portable_video_path(
+        trimmed_mp4,
+        base_dir=out_ckpt.parent,
+        allowed_roots=allowed_roots,
+        relative=use_relative,
+    )
     saved_path = save_checkpoint(
         out_ckpt,
         trimmed_video,
@@ -1869,7 +2055,7 @@ def trim_checkpoint(
         width=state.width,
         height=state.height,
         seed=state.seed,
-        previous_video=trimmed_mp4,
+        previous_video=stored_prev,
         window_index=state.window_index,
         total_frames=(mp4_keep_frames if trimmed_mp4 else keep),
         is_full=state.is_full,

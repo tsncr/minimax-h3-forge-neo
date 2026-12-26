@@ -515,14 +515,15 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         # the largest picture's working memory too: with the text encoder and the DiT resident, a 1536x1024 sheet left
         # the VAE's attention to fall back to slices (session 11)
         largest = max(images, key=lambda image: image.shape[1] * image.shape[2])
-        memory_management.load_models_gpu([video_vae.patcher],
-                                          memory_required=encode_memory(largest.shape[:3], video_vae.vae_dtype))
-        latents = []
-        for image in images:
-            pixels = image.movedim(-1, 1).unsqueeze(2).mul(2.0).sub(1.0)  # [1, 3, 1, h, w] in [-1, 1]
-            latent = video_vae.first_stage_model.encode(pixels.to(video_vae.device, video_vae.vae_dtype))
-            latents.append(latent.float().cpu())
-        return latents
+        with oom_diag.phase("video_vae_encode"):
+            memory_management.load_models_gpu([video_vae.patcher],
+                                              memory_required=encode_memory(largest.shape[:3], video_vae.vae_dtype))
+            latents = []
+            for image in images:
+                pixels = image.movedim(-1, 1).unsqueeze(2).mul(2.0).sub(1.0)  # [1, 3, 1, h, w] in [-1, 1]
+                latent = video_vae.first_stage_model.encode(pixels.to(video_vae.device, video_vae.vae_dtype))
+                latents.append(latent.float().cpu())
+            return latents
 
     @torch.inference_mode()
     def _encode_video(self, frames) -> torch.Tensor:
@@ -533,10 +534,11 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         # resident, a 768x1344 control clip ran out of memory (session 11)
         video_vae = self.forge_objects.vae
         pixels = torch.as_tensor(frames).movedim(-1, 0).unsqueeze(0)  # [1, 3, T, h, w]
-        memory_management.load_models_gpu([video_vae.patcher], memory_required=encode_memory(pixels.shape, video_vae.vae_dtype))
-        scale = 127.5 if pixels.dtype == torch.uint8 else 0.5
-        pixels = pixels.to(video_vae.vae_dtype).div(scale).sub(1.0)
-        return video_vae.first_stage_model.encode(pixels, device=video_vae.device).float().cpu()
+        with oom_diag.phase("video_vae_encode"):
+            memory_management.load_models_gpu([video_vae.patcher], memory_required=encode_memory(pixels.shape, video_vae.vae_dtype))
+            scale = 127.5 if pixels.dtype == torch.uint8 else 0.5
+            pixels = pixels.to(video_vae.vae_dtype).div(scale).sub(1.0)
+            return video_vae.first_stage_model.encode(pixels, device=video_vae.device).float().cpu()
 
     def _encode_guide(self, guide, shapes) -> dict:
         # ComfyUI MiniMaxH3AddGuide: the frames as one clip, the audio cut to the clip's audio left after the anchor
@@ -595,12 +597,13 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         pictures = [tuple(image.shape[-3:-1]) for image in images]
         blocks = [tuple(video["frames"].shape[1:3]) for video in videos for _ in range(0, video["frames"].shape[0], 2)]
         engine = self.text_processing_engine_h3
-        memory_management.load_models_gpu([self.forge_objects.clip.patcher],
-                                          memory_required=engine.working_memory(pictures, blocks))
-        # the same pictures and audio labels for the prompt and the negative prompt: they come before either text
-        # a blank reference for part of the denoising: the prompt with the black picture, then without it
-        blank = getattr(self, "blank_window", None) is not None and bool(images)
-        states = engine(prompt, images=images, audios=len(self.reference_audios), videos=videos, plain_too=blank)
+        with oom_diag.phase("text_encode"):
+            memory_management.load_models_gpu([self.forge_objects.clip.patcher],
+                                              memory_required=engine.working_memory(pictures, blocks))
+            # the same pictures and audio labels for the prompt and the negative prompt: they come before either text
+            # a blank reference for part of the denoising: the prompt with the black picture, then without it
+            blank = getattr(self, "blank_window", None) is not None and bool(images)
+            states = engine(prompt, images=images, audios=len(self.reference_audios), videos=videos, plain_too=blank)
         if states and not getattr(prompt, "is_negative_prompt", False):
             self.positive_states = states[0].detach()
         return states

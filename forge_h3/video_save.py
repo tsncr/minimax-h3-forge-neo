@@ -13,6 +13,8 @@ from zipfile import ZipFile
 from . import extend
 from .contracts import H3Error
 
+portable_video_path = extend.portable_video_path
+
 
 def unlink_quiet(*paths: Path | None) -> None:
     """Remove temporary files best-effort without masking primary errors."""
@@ -207,6 +209,7 @@ def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
         return gr.update(value=[], visible=False), plaintext_to_html(f"No free file name in {dest_dir}.")
 
     dest_mp4 = (dest_dir / f"{dest_stem}.mp4").resolve()
+    use_relative = bool(getattr(opts, "h3_relative_paths", True))
     fullfns: list[str] = []
     filenames: list[str] = []
     created: list[Path] = []
@@ -220,12 +223,19 @@ def save_h3_video_files(data: dict, *, do_make_zip: bool = False):
                 dest = (dest_dir / f"{dest_stem}{sfx}").resolve()
                 try:
                     state = extend.load_checkpoint(src)
+                    stored_prev = extend.portable_video_path(
+                        dest_mp4,
+                        base_dir=dest.parent,
+                        allowed_roots=allowed_roots,
+                        relative=use_relative,
+                    )
                     extend.save_checkpoint(
                         dest, state.video_latent, state.audio_latent,
                         frames=state.frames, width=state.width, height=state.height,
-                        seed=state.seed, previous_video=str(dest_mp4),
+                        seed=state.seed, previous_video=stored_prev,
                         window_index=state.window_index, total_frames=state.total_frames,
                         is_full=state.is_full, window_specs=state.window_specs,
+                        direction=state.direction,
                     )
                 except (H3Error, ValueError) as exc:
                     print(f"[MiniMax H3] copying continuation checkpoint unchanged ({exc})")

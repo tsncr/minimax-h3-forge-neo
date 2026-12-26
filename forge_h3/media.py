@@ -443,3 +443,35 @@ def trim_video(src_path, dst_path, keep_frames: int, *, ffmpeg: str = "") -> Pat
             raise H3Error("H3 video trim failed: " + detail)
         os.replace(encoded, target)
     return target
+
+
+def strip_metadata(src_path, dst_path, *, ffmpeg: str = "") -> Path:
+    """Losslessly copy an MP4 with all container metadata stripped for share-safe exports."""
+    source = Path(src_path).resolve()
+    if not source.is_file():
+        raise H3Error(f"Source video not found: {source.name}")
+    target = Path(dst_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    with _scratch_folder(target.parent, ".h3-strip-") as scratch:
+        cleaned = scratch / "clean.mp4"
+        command = [
+            executable, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source),
+            "-c", "copy",
+            "-map_metadata", "-1",
+            "-movflags", "+faststart",
+            str(cleaned),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, check=False, timeout=600,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 metadata strip failed: {exc}") from exc
+        if result.returncode != 0 or not cleaned.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 metadata strip failed: " + detail)
+        os.replace(cleaned, target)
+    return target

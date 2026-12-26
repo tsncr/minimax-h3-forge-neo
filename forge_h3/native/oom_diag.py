@@ -21,6 +21,7 @@ _PACKAGE_ANCHORS = (
     "/torch/",
     "/scripts/",
 )
+_UNC_PATH_RE = re.compile(r"\\\\[^\s'\",)\]]+")
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\",)\]]+")
 _POSIX_PATH_RE = re.compile(r"/(?:home|Users|mnt|opt|var|tmp|root|etc|srv)/[^\s'\",)\]]+")
 _MAX_MSG_LEN = 300
@@ -67,7 +68,8 @@ def sanitize_frame_path(filename: str) -> str:
 
 def sanitize_message(text: str) -> str:
     """Scrub embedded absolute filesystem paths from an exception message and clamp length."""
-    cleaned = _WIN_PATH_RE.sub("<path>", str(text or ""))
+    cleaned = _UNC_PATH_RE.sub("<path>", str(text or ""))
+    cleaned = _WIN_PATH_RE.sub("<path>", cleaned)
     cleaned = _POSIX_PATH_RE.sub("<path>", cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > _MAX_MSG_LEN:

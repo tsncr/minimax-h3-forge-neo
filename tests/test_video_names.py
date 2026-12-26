@@ -196,7 +196,10 @@ class ManualSaveVideoTests(unittest.TestCase):
         self.assertEqual(saved[0].read_bytes(), b"video-bytes")
         self.assertEqual(json.loads(saved[1].read_text(encoding="utf-8"))["prompt"], "clip")
         copied_state = extend.load_checkpoint(saved[2])
-        self.assertEqual(Path(copied_state.previous_video).resolve(), saved[0].resolve())
+        self.assertEqual(copied_state.previous_video, saved[0].name)
+        resolved_prev, note = extend.resolve_previous_video(copied_state)
+        self.assertEqual(note, "")
+        self.assertEqual(resolved_prev, saved[0].resolve())
         self.assertIn("00000-42-clip.mp4", html)
 
     def test_collision_suffixes_all_sidecars_and_zip(self):
@@ -222,7 +225,10 @@ class ManualSaveVideoTests(unittest.TestCase):
                 f"00000-42-clip-2{extend.SUFFIX}",
             ]))
         copied_state = extend.load_checkpoint(zipped["value"][3])
-        self.assertEqual(Path(copied_state.previous_video).resolve(), Path(zipped["value"][1]).resolve())
+        self.assertEqual(copied_state.previous_video, Path(zipped["value"][1]).name)
+        resolved_zip_prev, zip_note = extend.resolve_previous_video(copied_state)
+        self.assertEqual(zip_note, "")
+        self.assertEqual(resolved_zip_prev, Path(zipped["value"][1]).resolve())
 
     def test_upscaled_video_saves_with_matching_sidecars(self):
         _mp4, sidecar, ckpt = self._make_clip(self.txt2img_dir)
@@ -238,7 +244,10 @@ class ManualSaveVideoTests(unittest.TestCase):
             f"00000-42-clip-upscaled{extend.SUFFIX}",
         ])
         copied_state = extend.load_checkpoint(update["value"][2])
-        self.assertEqual(Path(copied_state.previous_video).resolve(), Path(update["value"][0]).resolve())
+        self.assertEqual(copied_state.previous_video, Path(update["value"][0]).name)
+        resolved_up_prev, up_note = extend.resolve_previous_video(copied_state)
+        self.assertEqual(up_note, "")
+        self.assertEqual(resolved_up_prev, Path(update["value"][0]).resolve())
 
     def test_save_to_dirs_for_ui_respects_safe_subfolder_and_blocks_traversal(self):
         mp4, sidecar, ckpt = self._make_clip(self.img2img_dir)
@@ -380,7 +389,10 @@ class ManualSaveVideoTests(unittest.TestCase):
         self.assertTrue(reloaded.is_full)
         self.assertEqual(len(reloaded.window_specs), 2)
         self.assertEqual(reloaded.window_specs[1]["prompt"], "second")
-        self.assertEqual(reloaded.previous_video, str(saved[0].resolve()))
+        self.assertEqual(reloaded.previous_video, saved[0].name)
+        resolved_full_prev, full_note = extend.resolve_previous_video(reloaded)
+        self.assertEqual(full_note, "")
+        self.assertEqual(resolved_full_prev, saved[0].resolve())
 
 
 class RefinerTests(unittest.TestCase):
