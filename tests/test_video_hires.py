@@ -1400,6 +1400,37 @@ class FromLatentTests(unittest.TestCase):
                 (2048, 1216),
             )
 
+    def test_refine_token_budget_adapts_to_vram(self):
+        from pathlib import Path
+
+        gib = 1024 ** 3
+        self.assertEqual(video_hires.refine_token_budget(None), 56_000)
+        self.assertEqual(video_hires.refine_token_budget(8 * gib), 24_000)
+        self.assertEqual(video_hires.refine_token_budget(12 * gib), 32_000)
+        self.assertEqual(video_hires.refine_token_budget(16 * gib), 40_000)
+        self.assertEqual(video_hires.refine_token_budget(24 * gib), 56_000)
+        self.assertEqual(video_hires.refine_token_budget(32 * gib), 88_000)
+        self.assertEqual(video_hires.refine_token_budget(48 * gib), 152_000)
+        self.assertEqual(video_hires.refine_token_budget(96 * gib), 256_000)
+
+        state = extend.ContinuationState(
+            path=Path("draft.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 37, 36, 60),
+            audio_latent=None,
+            frames=124,
+            width=960,
+            height=576,
+            seed=1,
+            is_full=True,
+        )
+        with patch.object(video_hires, "detect_total_vram_bytes", return_value=24 * gib):
+            planned_24 = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
+        with patch.object(video_hires, "detect_total_vram_bytes", return_value=32 * gib):
+            planned_32 = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
+        self.assertEqual(len(planned_24), 2)
+        self.assertEqual(len(planned_32), 1)
+        self.assertEqual(planned_32[0].frames, 124)
+
 
 if __name__ == "__main__":
     unittest.main()

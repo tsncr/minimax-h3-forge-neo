@@ -28,9 +28,40 @@ _applied_log = set()
 # mlp.fc1 at 1344x768, 124 frames: 1.8 GB in bf16), next to the layer's own output of the same size; in pieces of this many
 # rows it stays under half a gigabyte, which the script reserves (integration._reserve_low_rank).
 ROWS = 8192
-# Total unique LoRA weight budget (at compute precision) allowed to stay cached in GPU VRAM across quantized layers.
-# Small LoRAs (8-step Acc, style LoRAs) stay resident; giant LoRAs (e.g. 6.2 GB rank-576 Regenerate 2K) stream per layer.
+# 24 GiB baseline unique LoRA weight budget (at compute precision) allowed to stay cached in GPU VRAM.
+# Scales dynamically with GPU VRAM via `cache_budget_bytes()` (e.g. 5 GiB @ 32 GiB, 13 GiB @ 48 GiB).
 CACHE_BUDGET_BYTES = 1024 * 1024 * 1024
+_DEFAULT_CACHE_BUDGET_BYTES = CACHE_BUDGET_BYTES
+_MIN_CACHE_BUDGET_BYTES = 256 * 1024 * 1024
+_MAX_CACHE_BUDGET_BYTES = 16 * 1024 * 1024 * 1024
+
+
+def _detect_total_vram_bytes(device=None) -> int | None:
+    """Return total CUDA VRAM in bytes for `device` (or current device), or None off CUDA."""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        dev = device if (isinstance(device, torch.device) and device.type == "cuda") else torch.cuda.current_device()
+        return int(torch.cuda.get_device_properties(dev).total_memory)
+    except Exception:
+        return None
+
+
+def cache_budget_bytes(vram_bytes: int | None = None, *, device=None) -> int:
+    """Dynamic GPU LoRA weight cache budget: 256 MiB (<=12 GiB), 512 MiB (16), 1 GiB (24), 5 GiB (32), 13 GiB (48)."""
+    if vram_bytes is None and CACHE_BUDGET_BYTES != _DEFAULT_CACHE_BUDGET_BYTES:
+        return int(CACHE_BUDGET_BYTES)
+    if vram_bytes is None:
+        vram_bytes = _detect_total_vram_bytes(device)
+    if vram_bytes is None or vram_bytes <= 0:
+        return int(CACHE_BUDGET_BYTES)
+    vram_gib = float(vram_bytes) / float(1024 ** 3)
+    if vram_gib <= 24.0:
+        gib = max(0.25, (vram_gib - 8.0) / 16.0)
+    else:
+        gib = 1.0 + 0.5 * (vram_gib - 24.0)
+    scaled = int(round(gib * 1024 * 1024 * 1024))
+    return max(_MIN_CACHE_BUDGET_BYTES, min(_MAX_CACHE_BUDGET_BYTES, scaled))
 
 
 def piece_bytes(out_features: int, element_size: int = 2) -> int:
@@ -253,7 +284,8 @@ def reserve_bytes(unet) -> int:
             )
     if not widest:
         return 0
-    weight_reserve = total_lora_bytes if total_lora_bytes <= CACHE_BUDGET_BYTES else max_layer_bytes
+    budget = cache_budget_bytes(device=getattr(unet, "load_device", None))
+    weight_reserve = total_lora_bytes if total_lora_bytes <= budget else max_layer_bytes
     return 2 * piece_bytes(widest) + weight_reserve
 
 
@@ -284,7 +316,15 @@ def low_rank(diffusion_model):
     if swapped:
         seen: set[int] = set()
         total_weight_bytes = sum(_terms_weight_bytes(hook.terms, seen) for _, _, hook in swapped)
-        allow_cache = total_weight_bytes <= CACHE_BUDGET_BYTES
+        dev = next(
+            (
+                w.device
+                for mod, _, _ in swapped
+                if (w := getattr(mod, "weight", None)) is not None and w.device.type == "cuda"
+            ),
+            None,
+        )
+        allow_cache = total_weight_bytes <= cache_budget_bytes(device=dev)
         for _, _, hook in swapped:
             hook.cache_on_device = allow_cache
             if not allow_cache and hook._cache:

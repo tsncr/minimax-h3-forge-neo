@@ -41,8 +41,37 @@ MIN_STEPS = 1
 MAX_STEPS = 12
 MIN_STRENGTH = 0.05
 MAX_STRENGTH = 0.98
-# Safe per-window video token ceiling for Stage-2 refine (~73f @ 1920x1152, ~90f @ 1664x1152, ~192f @ 1280x768).
+# 24 GiB baseline token ceiling for Stage-2 refine (~73f @ 1920x1152, ~90f @ 1664x1152, ~192f @ 1280x768).
 MAX_REFINE_VIDEO_TOKENS = 56_000
+MIN_REFINE_VIDEO_TOKENS = 20_000
+MAX_ADAPTIVE_REFINE_VIDEO_TOKENS = 256_000
+
+
+def detect_total_vram_bytes(device=None) -> int | None:
+    """Return total CUDA VRAM in bytes for `device` (or current device), or None off CUDA."""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        dev = device if (isinstance(device, torch.device) and device.type == "cuda") else torch.cuda.current_device()
+        return int(torch.cuda.get_device_properties(dev).total_memory)
+    except Exception:
+        return None
+
+
+def refine_token_budget(vram_bytes: int | None = None) -> int:
+    """Scale Stage-2 refine video-token budget to GPU VRAM (56k @ 24 GiB, 88k @ 32 GiB, 152k @ 48 GiB)."""
+    if vram_bytes is None:
+        vram_bytes = detect_total_vram_bytes()
+    if vram_bytes is None or vram_bytes <= 0:
+        return MAX_REFINE_VIDEO_TOKENS
+    vram_gib = float(vram_bytes) / float(1024 ** 3)
+    if vram_gib <= 24.0:
+        tokens = int(round(MAX_REFINE_VIDEO_TOKENS - (24.0 - vram_gib) * 2_000))
+    else:
+        tokens = int(round(MAX_REFINE_VIDEO_TOKENS + (vram_gib - 24.0) * 4_000))
+    return max(MIN_REFINE_VIDEO_TOKENS, min(MAX_ADAPTIVE_REFINE_VIDEO_TOKENS, tokens))
+
+
 FROM_LATENT_FACTOR_MIN = 1.0
 FROM_LATENT_FACTOR_MAX = 4.0
 FROM_LATENT_FACTOR_STEP = 0.05
@@ -308,12 +337,13 @@ class LatentUpscaleWindow:
     source_window_index: int = 0
 
 
-def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int = MAX_REFINE_VIDEO_TOKENS) -> int:
+def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int | None = None) -> int:
     """Maximum 5k + 2 latent frame length fitting within token_budget at target_w x target_h."""
+    budget = refine_token_budget() if token_budget is None else int(token_budget)
     w = max(32, int(target_w or 0))
     h = max(32, int(target_h or 0))
     tokens_per_lat = max(1, (h // 32) * (w // 32))
-    raw_t = max(12, int(token_budget) // tokens_per_lat)
+    raw_t = max(12, budget // tokens_per_lat)
     k = max(2, (raw_t - 2) // 5)
     return 5 * k + 2
 
@@ -401,7 +431,7 @@ def plan_latent_upscale_windows(
     target_h: int,
     *,
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
-    token_budget: int = MAX_REFINE_VIDEO_TOKENS,
+    token_budget: int | None = None,
 ) -> list[LatentUpscaleWindow]:
     """Plan phase-aligned Stage-2 refine windows for a ContinuationState or CheckpointSummary."""
     if hasattr(source, "video_latent"):

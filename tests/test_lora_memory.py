@@ -180,6 +180,50 @@ class LoraMemoryTests(unittest.TestCase):
         with patch.object(lora, "CACHE_BUDGET_BYTES", total_bytes - 1):
             self.assertEqual(lora.reserve_bytes(unet), 2 * lora.piece_bytes(64) + max(fc1_bytes, fc2_bytes))
 
+    def test_cache_budget_bytes_adapts_to_vram_and_switches_streaming(self):
+        lora = self._load()
+        mib = 1024 ** 2
+        gib = 1024 ** 3
+        with patch.object(lora, "_detect_total_vram_bytes", return_value=None):
+            self.assertEqual(lora.cache_budget_bytes(), 1 * gib)
+        self.assertEqual(lora.cache_budget_bytes(8 * gib), 256 * mib)
+        self.assertEqual(lora.cache_budget_bytes(12 * gib), 256 * mib)
+        self.assertEqual(lora.cache_budget_bytes(16 * gib), 512 * mib)
+        self.assertEqual(lora.cache_budget_bytes(24 * gib), 1 * gib)
+        self.assertEqual(lora.cache_budget_bytes(32 * gib), 5 * gib)
+        self.assertEqual(lora.cache_budget_bytes(48 * gib), 13 * gib)
+        self.assertEqual(lora.cache_budget_bytes(96 * gib), 16 * gib)
+
+        # Verify dynamic VRAM detection drives both reserve_bytes and low_rank caching vs streaming.
+        root = nn.Module()
+        root.fc1 = _QuantLinear(16, 32)
+        down = torch.randn(4, 16)
+        up = torch.randn(32, 4)
+        p1 = OnlineLoRAPatch((1.0, _Adapter(up, down), 1.0, None, None))
+        root.fc1.weight_function = [p1]
+        layer_bytes = (down.numel() + up.numel()) * 2
+        unet = types.SimpleNamespace(
+            model=types.SimpleNamespace(diffusion_model=root),
+            patches={},
+            weight_wrapper_patches={"diffusion_model.fc1.weight": [p1]},
+        )
+        x = torch.randn(4, 16)
+        model = nn.Sequential(root.fc1)
+        # Under default budget (small LoRA), caches normally; with huge fake tensor bytes via helper patch, streams.
+        with patch.object(lora, "_detect_total_vram_bytes", return_value=12 * gib):
+            self.assertEqual(lora.reserve_bytes(unet), 2 * lora.piece_bytes(32) + layer_bytes)
+            with patch.object(lora, "cache_budget_bytes", return_value=layer_bytes - 1):
+                with lora.low_rank(model):
+                    root.fc1(x)
+                self.assertFalse(root.fc1.forward.cache_on_device)
+                self.assertEqual(root.fc1.forward._cache, {})
+                self.assertEqual(lora.reserve_bytes(unet), 2 * lora.piece_bytes(32) + layer_bytes)
+            with patch.object(lora, "cache_budget_bytes", return_value=layer_bytes):
+                with lora.low_rank(model):
+                    root.fc1(x)
+                self.assertTrue(root.fc1.forward.cache_on_device)
+                self.assertEqual(len(root.fc1.forward._cache), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
