@@ -215,6 +215,22 @@ class TAEH3StoryboardTests(unittest.TestCase):
             loaded = t.load(str(fp16_file), lambda: None, device="cpu")
             self.assertEqual(loaded.decoder[1].weight.dtype, torch.float32)
 
+    def test_reset_live_preview_step_enables_step_one_and_subsequent_windows(self):
+        import types
+
+        from forge_h3.native import progress
+
+        # Simulate Forge initializing current_image_sampling_step = 0 (or stuck at 7 from a previous 8-step window).
+        for initial in (0, 7):
+            state = types.SimpleNamespace(current_image_sampling_step=initial)
+            progress.reset_live_preview_step(state)
+            self.assertEqual(state.current_image_sampling_step, -1)
+            # Forge checks: sampling_step - current_image_sampling_step >= interval
+            # k-diffusion step 1 passes i=0, step 2 passes i=1.
+            self.assertGreaterEqual(0 - state.current_image_sampling_step, 1)
+            self.assertLess(0 - state.current_image_sampling_step, 2)
+            self.assertGreaterEqual(1 - state.current_image_sampling_step, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,7 @@ def begin_sampling() -> None:
     says how far each step is (progress.py)."""
     global _sampling_h3
     _sampling_h3 = True
+    progress.reset_live_preview_step()
     progress.start()
 
 

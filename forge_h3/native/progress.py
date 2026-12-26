@@ -61,6 +61,13 @@ def raise_if_interrupted(fallback_latent=None, state=None) -> None:
     raise _interrupted_exception_type()()
 
 
+def reset_live_preview_step(state=None) -> None:
+    """Reset Forge's live-preview step tracker to -1 so 0-indexed step 1 (and Stage-2/Window-2+ passes) preview right away."""
+    state = _state_or_none(state)
+    if state is not None and hasattr(state, "current_image_sampling_step"):
+        state.current_image_sampling_step = -1
+
+
 def _cuda_event(device):
     """A recorded event on the GPU's current stream, or None where there is none to wait for (a CPU run)."""
     if getattr(device, "type", None) != "cuda":
