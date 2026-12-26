@@ -37,6 +37,13 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
             continuation = resolved_cont
     if continuation is None or not continuation.active:
         return continuation
+    if (
+        request.output != "Video"
+        and not continuation.continue_from
+        and not continuation.continue_to
+        and continuation.windows <= 1
+    ):
+        return None
 
     if continuation.is_backward and planned_windows is not None and planned_windows > 1:
         raise H3Error(

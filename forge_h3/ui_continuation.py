@@ -30,7 +30,7 @@ class ContinuationFields:
                     elem_classes=["h3-seg"],
                 )
                 self.cont_save = gr.Checkbox(
-                    value=False,
+                    value=True,
                     label="Save continuation latent",
                     elem_id=f"{self.tab}_h3_cont_save",
                     elem_classes=["h3-bar-check"],

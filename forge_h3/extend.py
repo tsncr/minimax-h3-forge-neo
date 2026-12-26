@@ -1388,6 +1388,8 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
     if not settings.active:
         return
     if request.output != "Video":
+        if not settings.continue_from and not settings.continue_to and settings.windows <= 1:
+            return
         raise H3Error("H3 Continuation is for Video output only: turn off Continuation or switch Output to Video.")
     if settings.is_bridge:
         if not settings.continue_from or not settings.continue_to:

@@ -142,6 +142,7 @@ class GradioSmoke(unittest.TestCase):
                 panel.veda_full_steps, panel.veda_full_layers, panel.veda_verbose, panel.hires_source_latent,
             ])
             self.assertIs(panel.inputs[integration.PANEL_CONT_SAVE_FULL], panel.cont_save_full)
+            self.assertTrue(panel.cont_save.value)
             self.assertTrue(panel.cont_save_full.value)
             self.assertIs(panel.inputs[integration.PANEL_HIRES_OVERRIDE_LORAS], panel.hires_override_loras)
             self.assertFalse(panel.hires_override_loras.value)

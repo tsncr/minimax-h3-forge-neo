@@ -210,6 +210,15 @@ class ExtendCheckpointAndBlendingTests(unittest.TestCase):
         extend.validate_request(resumed, req_fl2va, is_img2img=False, has_guide=False)
         extend.validate_request(resumed, req_ref, is_img2img=True, has_guide=False)
 
+        save_only = extend.ContinuationSettings(save_latent=True)
+        extend.validate_request(save_only, req_still, is_img2img=False, has_guide=False)
+        from forge_h3 import continuation_runner
+
+        self.assertIsNone(
+            continuation_runner.prepare_continuation_request(
+                types.SimpleNamespace(h3_guide=None), req_still, save_only, is_img2img=False, soundtrack=None
+            )
+        )
         with self.assertRaises(H3Error):
             extend.validate_request(resumed, req_still, is_img2img=False, has_guide=False)
         with self.assertRaises(H3Error):
