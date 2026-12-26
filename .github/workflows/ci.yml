@@ -36,11 +36,11 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install numpy pillow safetensors pytest ruff playwright
+          python3 -m pip install numpy pillow safetensors pytest ruff playwright fastapi uvicorn httpx av "gradio==4.40.0" "huggingface_hub<1.0"
           python3 -m playwright install --with-deps chromium
 
       - name: Lint Python with ruff
-        run: ruff check forge_h3 tests scripts/forge_h3.py
+        run: ruff check forge_h3 tests scripts/forge_h3.py tools/h3_orphan_reaper.py
 
       - name: Check JavaScript syntax
         run: |
@@ -49,7 +49,7 @@ jobs:
           done
 
       - name: Run Python test suite
-        run: python3 -m pytest --ignore=tests/test_h3_js_playwright.py
+        run: python3 -m pytest --ignore=tests/test_h3_js_playwright.py --ignore=tests/test_spot_repair_studio_playwright.py --ignore=tests/test_live_stack_e2e.py
 
-      - name: Run Playwright JS test suite
-        run: python3 -m pytest -v tests/test_h3_js_playwright.py
+      - name: Run Playwright JS and live-stack E2E test suites
+        run: python3 -m pytest -v tests/test_h3_js_playwright.py tests/test_spot_repair_studio_playwright.py tests/test_live_stack_e2e.py
