@@ -60,7 +60,7 @@ class AccelFields:
         start_hidden(self.hires_source_latent)
         self.hires_override_loras = gr.Checkbox(
             value=False,
-            label="Override LoRAs from prompt",
+            label="Ignore latent LoRAs",
             info=(
                 "Ignore LoRA tags saved in the latent and use only <lora:...> tags in the prompt box "
                 "(leave box empty for base model; stored per-window prompts are still restored)."

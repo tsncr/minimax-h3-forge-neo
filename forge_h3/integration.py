@@ -83,7 +83,7 @@ PANEL_ANCHORS = slice(40, 45)
 PANEL_ACCEL = slice(45, 57)
 # then Save full stitched latent (.h3full.safetensors) checkbox (ui_continuation.py), default True
 PANEL_CONT_SAVE_FULL = 57
-# then Override LoRAs from prompt checkbox (ui_accel.py), default False
+# then Ignore latent LoRAs checkbox (ui_accel.py), default False
 PANEL_HIRES_OVERRIDE_LORAS = 58
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
@@ -628,7 +628,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
             )
             continuation = dc_replace(continuation, windows=1)
         if video_hires_settings.override_loras:
-            print("[MiniMax H3] From latent: overriding latent LoRAs with prompt box LoRAs")
+            print("[MiniMax H3] From latent: ignoring latent LoRAs (using prompt box LoRAs only)")
         vh_prompts = video_hires.resolve_from_latent_prompts(
             raw_prompt, vh_windows, override_loras=video_hires_settings.override_loras
         )
