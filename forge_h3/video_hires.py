@@ -1525,6 +1525,17 @@ def run_from_latent_windows(
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             last_seed = win_seed
             completed += 1
+            # Release per-window intermediates before the next window loads models.
+            refined = None
+            upscaled_video = None
+            gen.frames = None
+            gen.waveform = None
+            gen.pinned_audio = None
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             if last_video_latent is not None:
                 win_spec = [
                     extend.window_spec_entry(
@@ -1563,6 +1574,10 @@ def run_from_latent_windows(
             engine.forge_objects.unet = base_unet
         if orig_guide is not None:
             continuation_runner.set_engine_guide(engine, orig_guide)
+        try:
+            detail.clear_lora_cache()
+        except Exception:
+            pass
 
     return (
         acc_frames, acc_audio, last_video_latent, last_audio_latent,

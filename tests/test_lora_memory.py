@@ -224,6 +224,316 @@ class LoraMemoryTests(unittest.TestCase):
                 self.assertTrue(root.fc1.forward.cache_on_device)
                 self.assertEqual(len(root.fc1.forward._cache), 1)
 
+    def test_greedy_partial_caching_and_stats(self):
+        lora = self._load()
+        torch.manual_seed(2)
+        layers = [_QuantLinear(16, 16) for _ in range(4)]
+        layer_bytes = (4 * 16 + 16 * 4) * 2
+        for layer in layers:
+            down = torch.randn(4, 16)
+            up = torch.randn(16, 4)
+            layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(up, down), 1.0, None, None))]
+        x = torch.randn(3, 16)
+        model = nn.Sequential(*layers)
+        merged = model(x)
+
+        # Budget fits 2.5 layers -> first 2 cached, last 2 streamed.
+        budget = int(layer_bytes * 2.5)
+        with patch.object(lora, "CACHE_BUDGET_BYTES", budget):
+            with lora.low_rank(model):
+                out = model(x)
+        self.assertTrue(torch.allclose(out, merged, atol=1e-4))
+        self.assertTrue(layers[0].forward.cache_on_device)
+        self.assertTrue(layers[1].forward.cache_on_device)
+        self.assertFalse(layers[2].forward.cache_on_device)
+        self.assertFalse(layers[3].forward.cache_on_device)
+        self.assertEqual(len(layers[0].forward._cache), 1)
+        self.assertEqual(len(layers[1].forward._cache), 1)
+        self.assertEqual(layers[2].forward._cache, {})
+        self.assertEqual(layers[3].forward._cache, {})
+        stats = lora.last_stats()
+        self.assertEqual(stats["layers"], 4)
+        self.assertEqual(stats["cached_layers"], 2)
+        self.assertEqual(stats["streamed_layers"], 2)
+        self.assertEqual(stats["cached_bytes"], 2 * layer_bytes)
+        self.assertFalse(stats["cached"])
+
+    def test_live_free_vram_scales_budget_and_evicts_under_pressure(self):
+        lora = self._load()
+        torch.manual_seed(3)
+        layers = [_QuantLinear(16, 16) for _ in range(3)]
+        for layer in layers:
+            down = torch.randn(4, 16)
+            up = torch.randn(16, 4)
+            layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(up, down), 1.0, None, None))]
+        x = torch.randn(2, 16)
+        model = nn.Sequential(*layers)
+        layer_bytes = (4 * 16 + 16 * 4) * 2
+        cuda_dev = torch.device("cuda:0")
+
+        # Simulate resident CUDA weights while keeping tensors on CPU for execution.
+        fake_weight = types.SimpleNamespace(device=cuda_dev)
+        with patch.object(lora, "_free_vram_bytes", return_value=lora.FREE_VRAM_FLOOR_BYTES + 4 * layer_bytes):
+            with patch.object(lora, "cache_budget_bytes", return_value=1):
+                with patch.object(lora, "_DEFAULT_CACHE_BUDGET_BYTES", lora.CACHE_BUDGET_BYTES):
+                    with patch.object(lora, "_detect_total_vram_bytes", return_value=24 * 1024**3):
+                        orig_getattr = getattr
+                        # Run low_rank with dev resolved to cuda:0 via a patched weight check.
+                        for layer in layers:
+                            layer._orig_w = layer.weight
+                        with patch("forge_h3.native.lora.getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
+                            with lora.low_rank(model):
+                                stats_ok = lora.last_stats()
+                        self.assertEqual(stats_ok["cached_layers"], 3)
+                        self.assertGreater(stats_ok["budget_bytes"], 1)
+
+        # Now populate real CPU caches and drop live free VRAM below floor -> auto-evicts all.
+        with lora.low_rank(model):
+            model(x)
+        self.assertEqual(sum(len(layer.forward._cache) for layer in layers), 3)
+        with patch.object(lora, "_free_vram_bytes", return_value=lora.FREE_VRAM_FLOOR_BYTES // 2):
+            orig_getattr = getattr
+            with patch("forge_h3.native.lora.getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
+                with lora.low_rank(model):
+                    stats_low = lora.last_stats()
+        self.assertEqual(stats_low["cached_layers"], 0)
+        self.assertEqual(stats_low["streamed_layers"], 3)
+        self.assertEqual(sum(len(layer.forward._cache) for layer in layers), 0)
+
+    def test_mid_pass_floor_guard_refuses_pin(self):
+        lora = self._load()
+        torch.manual_seed(4)
+        layer = _QuantLinear(16, 32)
+        layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(32, 4), torch.randn(4, 16)), 1.0, None, None))]
+        x = torch.randn(2, 16)
+        model = nn.Sequential(layer)
+        with lora.low_rank(model):
+            self.assertTrue(layer.forward.cache_on_device)
+            with patch.object(lora, "_free_vram_bytes", return_value=lora.FREE_VRAM_FLOOR_BYTES - 1):
+                layer(x)
+        self.assertFalse(layer.forward.cache_on_device)
+        self.assertEqual(layer.forward._cache, {})
+        self.assertEqual(layer.forward.cached_bytes, 0)
+
+    def test_mid_step_oom_evicts_caches_and_retries_once(self):
+        lora = self._load()
+        torch.manual_seed(5)
+        l0 = _QuantLinear(16, 32)
+        l1 = _QuantLinear(32, 16)
+        l0.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(32, 4), torch.randn(4, 16)), 1.0, None, None))]
+        l1.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(16, 4), torch.randn(4, 32)), 1.0, None, None))]
+        x = torch.randn(2, 16)
+        model = nn.Sequential(l0, l1)
+        merged = model(x)
+
+        before_evictions = lora._EVICTION_COUNT
+        with lora.low_rank(model):
+            # Populate layer 0 cache first, then inject a one-shot OOM on layer 1.
+            h0 = l0(x)
+            self.assertEqual(len(l0.forward._cache), 1)
+            orig_apply = l1.forward._apply_terms
+            calls = {"n": 0}
+
+            def flaky_apply(out, inp, terms):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate 256.00 MiB")
+                return orig_apply(out, inp, terms)
+
+            with patch.object(l1.forward, "_apply_terms", side_effect=flaky_apply):
+                out = l1(h0)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(l0.forward._cache, {})
+        self.assertFalse(l1.forward.cache_on_device)
+        self.assertEqual(lora._EVICTION_COUNT, before_evictions + 1)
+        self.assertTrue(torch.allclose(out, merged, atol=1e-4))
+
+    def test_end_sampling_evicts_all_cached_loras(self):
+        from pathlib import Path
+
+        import forge_stubs
+
+        lora = self._load()
+        stubs = forge_stubs.engine_modules()
+        backend_mod = stubs["backend"]
+        for name in ("loader", "memory_management"):
+            mod = types.ModuleType(f"backend.{name}")
+            setattr(backend_mod, name, mod)
+            stubs.setdefault(f"backend.{name}", mod)
+        stubs.setdefault("backend.nn", types.ModuleType("backend.nn"))
+        stubs.setdefault("backend.nn.krea", types.ModuleType("backend.nn.krea"))
+        stubs["backend.nn"].krea = stubs["backend.nn.krea"]
+        stubs.setdefault("backend.nn.llm", types.ModuleType("backend.nn.llm"))
+        stubs.setdefault("backend.nn.llm.llama", types.ModuleType("backend.nn.llm.llama"))
+        stubs["backend.nn.llm"].llama = stubs["backend.nn.llm.llama"]
+        ops_mod = stubs.setdefault("backend.operations", types.ModuleType("backend.operations"))
+        ops_mod.using_forge_operations = lambda *a, **k: None
+        stubs.setdefault("backend.sampling", types.ModuleType("backend.sampling"))
+        stubs.setdefault("backend.sampling.condition", types.ModuleType("backend.sampling.condition"))
+        stubs["backend.sampling"].condition = stubs["backend.sampling.condition"]
+        sd_mod = stubs.setdefault("backend.state_dict", types.ModuleType("backend.state_dict"))
+        sd_mod.load_state_dict = lambda *a, **k: {}
+        hf_mod = stubs.setdefault("huggingface_guess", types.ModuleType("huggingface_guess"))
+        hf_mod.detection = types.SimpleNamespace()
+        hf_mod.model_list = types.SimpleNamespace()
+        tr_mod = stubs.setdefault("transformers", types.ModuleType("transformers"))
+        tr_mu = stubs.setdefault("transformers.modeling_utils", types.ModuleType("transformers.modeling_utils"))
+        tr_mu.no_init_weights = lambda: None
+        tr_mod.modeling_utils = tr_mu
+
+        native_dir = Path(__file__).resolve().parent.parent / "forge_h3" / "native"
+        native_pkg = types.ModuleType("forge_h3.native")
+        native_pkg.__path__ = [str(native_dir)]
+        native_pkg.__package__ = "forge_h3.native"
+        native_pkg.lora = lora
+        stubs["forge_h3.native"] = native_pkg
+        stubs["forge_h3.native.lora"] = lora
+
+        plain_siblings = (
+            "filebacked", "gguf_vision", "h3_image", "model", "oom_diag", "ph3",
+            "platos_key", "quanto", "release", "sol_vae", "steppe", "taeh3",
+        )
+        for name in plain_siblings:
+            mod = types.ModuleType(f"forge_h3.native.{name}")
+            setattr(native_pkg, name, mod)
+            stubs[f"forge_h3.native.{name}"] = mod
+
+        named_siblings = {
+            "progress": {"stop": lambda: None, "reset_live_preview_step": lambda: None, "start": lambda: None},
+            "engine": {"MiniMaxH3Engine": object},
+            "islands": {"floating_dtype": None, "fp32_islands": None, "restore_fp32": None},
+            "text_encoder": {"PH3ImageQwen3VL": object, "Qwen3VL32B": object},
+            "transformer": {"MiniMaxH3Model": object},
+            "vae": {"AutoencoderMiniMaxH3": object},
+        }
+        for name, attrs in named_siblings.items():
+            mod = forge_stubs.module(f"forge_h3.native.{name}", **attrs)
+            setattr(native_pkg, name, mod)
+            stubs[f"forge_h3.native.{name}"] = mod
+
+        saved_patches = sys.modules.pop("forge_h3.native.patches", None)
+        try:
+            with patch.dict(sys.modules, stubs):
+                from forge_h3.native import patches
+
+                torch.manual_seed(6)
+                layer = _QuantLinear(16, 32)
+                layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(32, 4), torch.randn(4, 16)), 1.0, None, None))]
+                x = torch.randn(2, 16)
+                model = nn.Sequential(layer)
+                with lora.low_rank(model):
+                    layer(x)
+                self.assertEqual(len(layer.forward._cache), 1)
+                self.assertGreater(layer.forward.cached_bytes, 0)
+
+                with patch.object(patches.progress, "stop"):
+                    patches.end_sampling()
+                self.assertEqual(layer.forward._cache, {})
+                self.assertEqual(layer.forward.cached_bytes, 0)
+        finally:
+            sys.modules.pop("forge_h3.native.patches", None)
+            if saved_patches is not None:
+                sys.modules["forge_h3.native.patches"] = saved_patches
+
+    def test_stream_prefetcher_overlap_dedup_low_vram_and_clear(self):
+        lora = self._load()
+        events_log: list[str] = []
+
+        class _FakeStream:
+            def __init__(self, device=None):
+                self.device = device
+
+            def wait_event(self, ev):
+                events_log.append(f"wait:{ev.idx}")
+
+        class _FakeEvent:
+            _next_idx = 0
+
+            def __init__(self):
+                self.idx = _FakeEvent._next_idx
+                _FakeEvent._next_idx += 1
+
+            def record(self, _stream):
+                events_log.append(f"record:{self.idx}")
+
+            def synchronize(self):
+                events_log.append(f"sync:{self.idx}")
+
+        class _FakeStreamCtx:
+            def __init__(self, _stream):
+                pass
+
+            def __enter__(self):
+                events_log.append("enter_stream")
+                return self
+
+            def __exit__(self, *_exc):
+                events_log.append("exit_stream")
+                return False
+
+        cur_stream = _FakeStream()
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            Stream=_FakeStream,
+            Event=_FakeEvent,
+            stream=lambda s: _FakeStreamCtx(s),
+            current_stream=lambda _dev: cur_stream,
+        )
+
+        # Build two hooks; hook1 shares one `down` tensor across two terms.
+        l0 = _QuantLinear(8, 16)
+        l1 = _QuantLinear(8, 16)
+        h0 = lora.LowRankForward(l0)
+        h1 = lora.LowRankForward(l1)
+        h0.active = h1.active = True
+        h0.cache_on_device = h1.cache_on_device = False
+        shared_down = torch.randn(4, 8)
+        up_a = torch.randn(8, 4)
+        up_b = torch.randn(8, 4)
+        h0.set_terms("k0", [(torch.randn(4, 8), torch.randn(16, 4), 1.0, None)])
+        h1.set_terms("k1", [(shared_down, up_a, 1.0, 0), (shared_down, up_b, 1.0, 8)])
+
+        staged_ids: list[int] = []
+        orig_empty = torch.empty
+
+        def cpu_empty(*args, **kwargs):
+            # Disable real pin_memory on CPU-only test runners.
+            kwargs.pop("pin_memory", None)
+            return orig_empty(*args, **kwargs)
+
+        with patch.object(torch, "cuda", fake_cuda), patch.object(torch, "empty", side_effect=cpu_empty):
+            pf = lora._StreamPrefetcher([h0, h1], torch.device("cpu"))
+            orig_stage = pf._pool.stage
+
+            def counting_stage(slot_idx, tensor, dtype):
+                staged_ids.append(id(tensor))
+                return orig_stage(slot_idx, tensor, dtype)
+
+            pf._pool.stage = counting_stage
+            with patch.object(lora, "_free_vram_bytes", return_value=10 * 1024**3):
+                pf.prefetch_next(h0, torch.device("cpu"), torch.float32)
+            # Shared `down` is staged exactly once (plus up_a and up_b = 3 tensors total).
+            self.assertEqual(len(staged_ids), 3)
+            self.assertIn("record:0", events_log)
+            moved = pf.take(h1, torch.device("cpu"), torch.float32)
+            self.assertIs(moved[0][0], moved[1][0])
+            self.assertIn("wait:0", events_log)
+
+            # Low VRAM skips prefetch so take() falls back cleanly to synchronous _move_terms.
+            events_log.clear()
+            with patch.object(lora, "_free_vram_bytes", return_value=1024):
+                pf.prefetch_next(h0, torch.device("cpu"), torch.float32)
+            self.assertNotIn("enter_stream", events_log)
+            fallback = pf.take(h1, torch.device("cpu"), torch.float32)
+            self.assertIs(fallback[0][0], fallback[1][0])
+
+            # clear() synchronizes recorded events and drops staging buffers.
+            events_log.clear()
+            pf.clear()
+            self.assertIn("sync:0", events_log)
+            self.assertEqual(pf._pending, {})
+            self.assertEqual(pf._hooks, [])
+
 
 if __name__ == "__main__":
     unittest.main()

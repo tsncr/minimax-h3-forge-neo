@@ -104,6 +104,12 @@ def end_sampling() -> None:
     global _sampling_h3
     _sampling_h3 = False
     progress.stop()
+    try:
+        from . import lora
+
+        lora.evict_all_caches(clear_cuda=True)
+    except Exception:
+        pass
 
 
 def _is_h3_text_encoder(asd: dict) -> bool:

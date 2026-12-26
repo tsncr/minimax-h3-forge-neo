@@ -19,6 +19,7 @@ a new LoRA set (or none) is simply what the next forward finds.
 """
 
 import contextlib
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +35,14 @@ CACHE_BUDGET_BYTES = 1024 * 1024 * 1024
 _DEFAULT_CACHE_BUDGET_BYTES = CACHE_BUDGET_BYTES
 _MIN_CACHE_BUDGET_BYTES = 256 * 1024 * 1024
 _MAX_CACHE_BUDGET_BYTES = 16 * 1024 * 1024 * 1024
+# Keep at least 1.0 GiB of live free CUDA VRAM when greedily caching LoRA layers during sampling.
+FREE_VRAM_FLOOR_BYTES = 1024 * 1024 * 1024
+PREFETCH_MIN_FREE_BYTES = 256 * 1024 * 1024
+
+_ACTIVE_HOOKS: weakref.WeakSet = weakref.WeakSet()
+_ACTIVE_PREFETCHERS: weakref.WeakSet = weakref.WeakSet()
+_EVICTION_COUNT = 0
+_LAST_STATS: dict[str, int | bool] = {}
 
 
 def _detect_total_vram_bytes(device=None) -> int | None:
@@ -45,6 +54,34 @@ def _detect_total_vram_bytes(device=None) -> int | None:
         return int(torch.cuda.get_device_properties(dev).total_memory)
     except Exception:
         return None
+
+
+def _free_vram_bytes(device) -> int | None:
+    """Return usable free CUDA VRAM (driver free + cached allocator slack) on `device`, or None off CUDA."""
+    if not (isinstance(device, torch.device) and device.type == "cuda"):
+        return None
+    try:
+        if not torch.cuda.is_available():
+            return None
+        free_mem, _total_mem = torch.cuda.mem_get_info(device)
+        slack = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
+        return int(free_mem) + slack
+    except Exception:
+        return None
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _dtype_itemsize(dtype) -> int:
+    try:
+        return max(1, int(dtype.itemsize))
+    except Exception:
+        return 2
 
 
 def cache_budget_bytes(vram_bytes: int | None = None, *, device=None) -> int:
@@ -62,6 +99,27 @@ def cache_budget_bytes(vram_bytes: int | None = None, *, device=None) -> int:
         gib = 1.0 + 0.5 * (vram_gib - 24.0)
     scaled = int(round(gib * 1024 * 1024 * 1024))
     return max(_MIN_CACHE_BUDGET_BYTES, min(_MAX_CACHE_BUDGET_BYTES, scaled))
+
+
+def evict_all_caches(*, clear_cuda: bool = False) -> int:
+    """Evict all cached GPU LoRA weights and async prefetch buffers; returns bytes evicted."""
+    evicted = 0
+    for prefetcher in list(_ACTIVE_PREFETCHERS):
+        try:
+            prefetcher.clear()
+        except Exception:
+            pass
+    for hook in list(_ACTIVE_HOOKS):
+        evicted += hook.evict()
+        if hook.active:
+            hook.cache_on_device = False
+    if clear_cuda and evicted > 0:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    return evicted
 
 
 def piece_bytes(out_features: int, element_size: int = 2) -> int:
@@ -208,6 +266,115 @@ def _plain_loras(functions, module=None):
     return tuple(key), terms
 
 
+class _PinnedStagingPool:
+    """Two-slot reusable pinned host buffer pool (keeps pinned RAM bounded to ~2 LoRA layers)."""
+
+    def __init__(self):
+        self._slots: list[dict[int, torch.Tensor]] = [{}, {}]
+
+    def stage(self, slot_idx: int, tensor: torch.Tensor, dtype) -> torch.Tensor:
+        slot = self._slots[slot_idx]
+        tid = id(tensor)
+        buf = slot.get(tid)
+        if buf is None or buf.shape != tensor.shape or buf.dtype != dtype:
+            buf = torch.empty(tensor.shape, dtype=dtype, device="cpu", pin_memory=True)
+            slot[tid] = buf
+        buf.copy_(tensor, non_blocking=False)
+        return buf
+
+    def clear(self) -> None:
+        self._slots = [{}, {}]
+
+
+class _StreamPrefetcher:
+    """Double-buffered async H2D prefetcher for streamed LoRA layers on a dedicated CUDA stream."""
+
+    def __init__(self, hooks: list, device: torch.device):
+        self._hooks = list(hooks)
+        self._index_by_hook = {hook: idx for idx, hook in enumerate(self._hooks)}
+        self._device = device
+        self._stream = torch.cuda.Stream(device=device)
+        self._slot_events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._event_recorded = [False, False]
+        self._pool = _PinnedStagingPool()
+        self._slot_cursor = 0
+        self._pending: dict = {}
+        _ACTIVE_PREFETCHERS.add(self)
+
+    def prefetch_next(self, current_hook, device: torch.device, dtype) -> None:
+        idx = self._index_by_hook.get(current_hook)
+        if idx is None or idx + 1 >= len(self._hooks):
+            return
+        next_hook = self._hooks[idx + 1]
+        if next_hook in self._pending or next_hook.cache_on_device or not next_hook.terms:
+            return
+        if device != self._device:
+            return
+        avail = _free_vram_bytes(device)
+        next_bytes = _terms_weight_bytes(next_hook.terms, element_size=_dtype_itemsize(dtype))
+        if avail is not None and avail < max(PREFETCH_MIN_FREE_BYTES, next_bytes * 2):
+            return
+        slot_idx = self._slot_cursor % 2
+        self._slot_cursor += 1
+        event = self._slot_events[slot_idx]
+        try:
+            if self._event_recorded[slot_idx]:
+                event.synchronize()
+            moved_downs: dict[int, torch.Tensor] = {}
+            moved_terms = []
+            unique_gpu: list[torch.Tensor] = []
+            seen_gpu: set[int] = set()
+            with torch.cuda.stream(self._stream):
+                for down, up, scale, row in next_hook.terms:
+                    down_id = id(down)
+                    g_down = moved_downs.get(down_id)
+                    if g_down is None:
+                        d_buf = self._pool.stage(slot_idx, down, dtype) if down.device.type == "cpu" else down
+                        g_down = d_buf.to(device, dtype=dtype, non_blocking=True)
+                        moved_downs[down_id] = g_down
+                        if id(g_down) not in seen_gpu:
+                            seen_gpu.add(id(g_down))
+                            unique_gpu.append(g_down)
+                    u_buf = self._pool.stage(slot_idx, up, dtype) if up.device.type == "cpu" else up
+                    g_up = u_buf.to(device, dtype=dtype, non_blocking=True)
+                    if id(g_up) not in seen_gpu:
+                        seen_gpu.add(id(g_up))
+                        unique_gpu.append(g_up)
+                    moved_terms.append((g_down, g_up, scale, row))
+                event.record(self._stream)
+                self._event_recorded[slot_idx] = True
+            self._pending[next_hook] = (device, dtype, moved_terms, event, unique_gpu)
+        except RuntimeError:
+            self._pending.pop(next_hook, None)
+
+    def take(self, hook, device: torch.device, dtype):
+        entry = self._pending.pop(hook, None)
+        if entry is None:
+            return _move_terms(hook.terms, device, dtype)
+        entry_dev, entry_dtype, moved_terms, event, unique_gpu = entry
+        if entry_dev != device or entry_dtype != dtype:
+            return _move_terms(hook.terms, device, dtype)
+        cur_stream = torch.cuda.current_stream(device)
+        cur_stream.wait_event(event)
+        for tensor in unique_gpu:
+            if tensor.device.type == "cuda" and hasattr(tensor, "record_stream"):
+                tensor.record_stream(cur_stream)
+        return moved_terms
+
+    def clear(self) -> None:
+        for idx, event in enumerate(self._slot_events):
+            if self._event_recorded[idx]:
+                try:
+                    event.synchronize()
+                except Exception:
+                    pass
+                self._event_recorded[idx] = False
+        self._pending.clear()
+        self._pool.clear()
+        self._hooks.clear()
+        self._index_by_hook.clear()
+
+
 class LowRankForward:
     """The layer's own forward (quantized while its weight_function is set aside) plus its LoRAs as low-rank terms."""
 
@@ -218,24 +385,23 @@ class LowRankForward:
         self.terms = []     # (down, up, scale, row) as Forge stores them; row None for every output row
         self.active = False
         self.cache_on_device = True
+        self.cached_bytes = 0
+        self.prefetcher = None
         self._cache = {}    # (device, dtype) -> [(down, up, scale, row)] ready for the input
+        _ACTIVE_HOOKS.add(self)
 
     def set_terms(self, key, terms):
         # (down, up, scale) covers the whole output
-        self.key, self.terms, self._cache = key, [tuple(term) + (None,) * (4 - len(term)) for term in terms], {}
+        self.evict()
+        self.key, self.terms = key, [tuple(term) + (None,) * (4 - len(term)) for term in terms]
 
-    def __call__(self, x, *args, **kwargs):
-        out = self.original(x, *args, **kwargs)
-        if not self.active:
-            return out
-        key = (x.device, x.dtype)
-        terms = self._cache.get(key)
-        if terms is None:
-            terms = _move_terms(self.terms, x.device, x.dtype)
-            # Offloaded layers and oversized LoRAs stream weights per call instead of pinning them in VRAM.
-            weight = getattr(self.module, "weight", None)
-            if self.cache_on_device and (weight is None or weight.device == x.device):
-                self._cache = {key: terms}
+    def evict(self) -> int:
+        freed = self.cached_bytes if self._cache else 0
+        self._cache = {}
+        self.cached_bytes = 0
+        return freed
+
+    def _apply_terms(self, out, x, terms):
         projected = {}  # the fused q/k/v terms and the two halves of a SwapHalves share their down projection
         for down, up, scale, row in terms:
             low = projected.get(id(down))
@@ -244,6 +410,40 @@ class LowRankForward:
             # the layer's output is a fresh tensor: it takes the update in place
             out = _add_update(out, low, up, scale, row)
         return out
+
+    def __call__(self, x, *args, **kwargs):
+        if self.active and not self.cache_on_device and self.prefetcher is not None:
+            self.prefetcher.prefetch_next(self, x.device, x.dtype)
+        out = self.original(x, *args, **kwargs)
+        if not self.active:
+            return out
+        key = (x.device, x.dtype)
+        try:
+            terms = self._cache.get(key)
+            if terms is None:
+                if not self.cache_on_device and self.prefetcher is not None:
+                    terms = self.prefetcher.take(self, x.device, x.dtype)
+                else:
+                    terms = _move_terms(self.terms, x.device, x.dtype)
+                # Offloaded layers and oversized LoRAs stream weights per call instead of pinning them in VRAM.
+                weight = getattr(self.module, "weight", None)
+                if self.cache_on_device and (weight is None or weight.device == x.device):
+                    avail = _free_vram_bytes(x.device)
+                    if avail is None or avail >= FREE_VRAM_FLOOR_BYTES:
+                        self._cache = {key: terms}
+                        self.cached_bytes = _terms_weight_bytes(self.terms, element_size=_dtype_itemsize(x.dtype))
+                    else:
+                        self.cache_on_device = False
+            return self._apply_terms(out, x, terms)
+        except RuntimeError as exc:
+            if not _is_oom_error(exc):
+                raise
+            global _EVICTION_COUNT
+            _EVICTION_COUNT += 1
+            evict_all_caches(clear_cuda=True)
+            self.cache_on_device = False
+            terms = _move_terms(self.terms, x.device, x.dtype)
+            return self._apply_terms(out, x, terms)
 
 
 def _quantized_layers(diffusion_model):
@@ -291,15 +491,18 @@ def reserve_bytes(unet) -> int:
 
 @contextlib.contextmanager
 def low_rank(diffusion_model):
-    """For one DiT forward: the quantized layers whose weight_function holds only plain LoRAs keep their quantized
-    matmul plus the low-rank terms; their weight_function is put back afterwards, so Forge's own state never changes."""
+    """For one DiT forward: quantized layers with plain LoRAs keep their quantized matmul plus low-rank terms.
+
+    Greedily caches as many resident layers as fit above `FREE_VRAM_FLOOR_BYTES`, streams remaining layers with
+    two-slot pinned-memory async prefetching on CUDA, and restores Forge's `weight_function` afterwards.
+    """
     swapped = []
     for module in _quantized_layers(diffusion_model):
         functions = module.weight_function
         hook = module.__dict__.get("forward")
         if not functions or getattr(module, "bias_function", None):
-            if isinstance(hook, LowRankForward) and hook._cache:
-                hook._cache = {}
+            if isinstance(hook, LowRankForward):
+                hook.evict()
             continue
         plain = _plain_loras(functions, module)
         if plain is None:
@@ -313,6 +516,8 @@ def low_rank(diffusion_model):
         module.weight_function = []
         hook.active = True
         swapped.append((module, functions, hook))
+
+    prefetcher = None
     if swapped:
         seen: set[int] = set()
         total_weight_bytes = sum(_terms_weight_bytes(hook.terms, seen) for _, _, hook in swapped)
@@ -324,33 +529,81 @@ def low_rank(diffusion_model):
             ),
             None,
         )
-        budget = cache_budget_bytes(device=dev)
-        allow_cache = total_weight_bytes <= budget
+        static_budget = cache_budget_bytes(device=dev)
+        effective_budget = static_budget
+        if dev is not None and CACHE_BUDGET_BYTES == _DEFAULT_CACHE_BUDGET_BYTES:
+            avail = _free_vram_bytes(dev)
+            if avail is not None:
+                currently_cached = sum(hook.cached_bytes for _, _, hook in swapped if hook._cache)
+                effective_budget = min(
+                    _MAX_CACHE_BUDGET_BYTES,
+                    max(0, avail + currently_cached - FREE_VRAM_FLOOR_BYTES),
+                )
+
+        cached_seen: set[int] = set()
+        cached_bytes = 0
+        cached_layers = 0
+        streamed_hooks = []
+        for module, _functions, hook in swapped:
+            weight = getattr(module, "weight", None)
+            offloaded = weight is not None and dev is not None and weight.device != dev
+            if offloaded:
+                hook.cache_on_device = False
+                hook.evict()
+                streamed_hooks.append(hook)
+                continue
+            layer_bytes = _terms_weight_bytes(hook.terms, set(cached_seen))
+            if cached_bytes + layer_bytes <= effective_budget:
+                hook.cache_on_device = True
+                _terms_weight_bytes(hook.terms, cached_seen)
+                cached_bytes += layer_bytes
+                cached_layers += 1
+            else:
+                hook.cache_on_device = False
+                hook.evict()
+                streamed_hooks.append(hook)
+
+        streamed_layers = len(streamed_hooks)
+        all_cached = cached_layers == len(swapped)
+        if streamed_hooks and dev is not None and dev.type == "cuda":
+            try:
+                if torch.cuda.is_available():
+                    prefetcher = _StreamPrefetcher(streamed_hooks, dev)
+                    for hook in streamed_hooks:
+                        hook.prefetcher = prefetcher
+            except Exception:
+                prefetcher = None
+
         _LAST_STATS.clear()
         _LAST_STATS.update({
             "layers": len(swapped),
             "weight_bytes": total_weight_bytes,
-            "cached": allow_cache,
-            "budget_bytes": budget,
+            "cached": all_cached,
+            "budget_bytes": effective_budget,
+            "cached_layers": cached_layers,
+            "streamed_layers": streamed_layers,
+            "cached_bytes": cached_bytes,
+            "evictions": _EVICTION_COUNT,
         })
-        for _, _, hook in swapped:
-            hook.cache_on_device = allow_cache
-            if not allow_cache and hook._cache:
-                hook._cache = {}
-        log_key = (len(swapped), allow_cache)
+        log_key = (len(swapped), cached_layers, streamed_layers)
         if log_key not in _applied_log:
             _applied_log.add(log_key)
-            mode = "" if allow_cache else ", streaming weights"
+            if all_cached:
+                mode = ""
+            elif cached_layers > 0:
+                mode = f" ({cached_layers} cached in VRAM, {streamed_layers} async-streamed)"
+            else:
+                mode = ", streaming weights"
             print(f"[MiniMax H3] on-the-fly LoRA: {len(swapped)} quantized layers keep their quantized matmul, with the LoRA as a low-rank term{mode}")
     try:
         yield len(swapped)
     finally:
+        if prefetcher is not None:
+            prefetcher.clear()
         for module, functions, hook in swapped:
             module.weight_function = functions
+            hook.prefetcher = None
             hook.active = False
-
-
-_LAST_STATS: dict[str, int | bool] = {}
 
 
 def last_stats() -> dict[str, int | bool]:

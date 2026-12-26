@@ -295,11 +295,30 @@ def convert_lora(lora: dict) -> tuple[dict, dict]:
 # Forge glue: kept apart so the tests can stand in for them
 
 
+_lora_patches_cache: dict[tuple[str, int, int], dict] = {}
+
+
+def clear_lora_cache() -> None:
+    """Release cached parsed Regenerate 2K LoRA patches from system RAM."""
+    _lora_patches_cache.clear()
+
+
 def lora_patches(path: str) -> dict:
-    """The LoRA as Forge's patch dict for the extension's DiT."""
+    """The LoRA as Forge's patch dict for the extension's DiT (cached per file stat across windows)."""
     import torch
     from backend.patcher.lora import load_lora
     from backend.utils import load_torch_file
+
+    cache_key = None
+    try:
+        if os.path.isfile(path):
+            st = os.stat(path)
+            cache_key = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+            cached = _lora_patches_cache.get(cache_key)
+            if cached is not None:
+                return cached
+    except OSError:
+        cache_key = None
 
     # Exit inference_mode so lazily loaded LoRA tensors remain normal tensors for ModelPatcher.
     with torch.inference_mode(False):
@@ -307,6 +326,8 @@ def lora_patches(path: str) -> dict:
     patches, unmatched = load_lora(converted, key_map)
     if unmatched:
         print(f"[MiniMax H3] Regenerate 2K LoRA: {len(unmatched)} tensors not used")
+    if cache_key is not None:
+        _lora_patches_cache[cache_key] = patches
     return patches
 
 

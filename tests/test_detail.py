@@ -502,5 +502,62 @@ class SizeTests(unittest.TestCase):
         self.assertEqual((width % 64, height % 64), (0, 0))
 
 
+class LoraCacheTests(unittest.TestCase):
+    @unittest.skipIf(torch is None, "needs torch")
+    def test_lora_patches_caches_by_stat_and_clears(self):
+        import sys
+        import types
+
+        load_calls = 0
+
+        def fake_load_torch_file(_path):
+            nonlocal load_calls
+            load_calls += 1
+            return {"k": torch.zeros(1)}
+
+        backend_mod = types.ModuleType("backend")
+        patcher_mod = types.ModuleType("backend.patcher")
+        lora_mod = types.ModuleType("backend.patcher.lora")
+        utils_mod = types.ModuleType("backend.utils")
+        lora_mod.load_lora = lambda converted, _key_map: ({"loaded": converted["k"]}, [])
+        utils_mod.load_torch_file = fake_load_torch_file
+        backend_mod.patcher = patcher_mod
+        patcher_mod.lora = lora_mod
+        backend_mod.utils = utils_mod
+
+        stubs = {
+            "backend": backend_mod,
+            "backend.patcher": patcher_mod,
+            "backend.patcher.lora": lora_mod,
+            "backend.utils": utils_mod,
+        }
+        detail.clear_lora_cache()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "regen_2k.safetensors"
+                path.write_bytes(b"v1")
+                with patch.dict(sys.modules, stubs), patch.object(
+                    detail, "convert_lora", side_effect=lambda sd: (sd, {})
+                ):
+                    first = detail.lora_patches(str(path))
+                    second = detail.lora_patches(str(path))
+                    self.assertIs(first, second)
+                    self.assertEqual(load_calls, 1)
+
+                    # Mutating file size/mtime invalidates cache entry.
+                    path.write_bytes(b"v2-changed")
+                    third = detail.lora_patches(str(path))
+                    self.assertIsNot(first, third)
+                    self.assertEqual(load_calls, 2)
+
+                    # clear_lora_cache() releases cached entries.
+                    detail.clear_lora_cache()
+                    fourth = detail.lora_patches(str(path))
+                    self.assertIsNot(third, fourth)
+                    self.assertEqual(load_calls, 3)
+        finally:
+            detail.clear_lora_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

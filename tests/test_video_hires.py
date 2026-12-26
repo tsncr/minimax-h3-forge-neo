@@ -941,6 +941,8 @@ class FromLatentTests(unittest.TestCase):
             def decode_first_stage(self, _x):
                 self.generation.video_latent = torch.zeros(1, 24, 12, 16, 16)
                 self.generation.audio_latent = torch.zeros(1, 32, 2, 65)
+                self.generation.frames = torch.zeros(39, 3, 256, 256)
+                self.generation.waveform = torch.zeros(2, round(39 / 24 * 32000))
 
         class DummySampler:
             def sample_img2img(self, _p, x, *_a, **_k):
