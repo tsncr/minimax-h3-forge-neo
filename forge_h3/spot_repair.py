@@ -1068,6 +1068,11 @@ def _write_mask_mp4_ffmpeg(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: 
         str(fps),
         "-i",
         "-",
+    ]
+    if w % 2 or h % 2:
+        # H.264 yuv420p requires even dimensions; pad by 1px only if odd.
+        cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    cmd += [
         "-c:v",
         "libx264",
         "-pix_fmt",

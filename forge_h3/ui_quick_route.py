@@ -216,6 +216,8 @@ class QuickRouteFields:
             ) as self.clip_name_row:
                 self.clip_name_input = gr.Textbox(
                     value="",
+                    lines=1,
+                    max_lines=1,
                     placeholder="Optional clip name (or folder/name) — applies to new gens & Rename",
                     show_label=False,
                     container=False,

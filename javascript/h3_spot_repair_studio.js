@@ -271,6 +271,8 @@
             statusKind: "info", // "info" | "ok" | "warn" | "error"
             statusText: "",
             filmstripMode: "first",
+            loadGen: 0,
+            loadingClip: false,
         };
     }
 
@@ -547,10 +549,10 @@
         dom.applyBtn.disabled = state.busy || !hasClip;
         dom.applyBtn.textContent = state.busy ? (state.busyLabel || "Working...") : "Apply to H3";
         if (dom.loadFileBtn) {
-            setBtnDisabled(dom.loadFileBtn, state.busy);
+            setBtnDisabled(dom.loadFileBtn, state.busy && !state.loadingClip);
         }
         if (dom.emptyLoadBtn) {
-            setBtnDisabled(dom.emptyLoadBtn, state.busy);
+            setBtnDisabled(dom.emptyLoadBtn, state.busy && !state.loadingClip);
         }
         updateSamControlsState();
     }
@@ -1747,7 +1749,7 @@
         fileInput.hidden = true;
 
         loadFileBtn.addEventListener("click", () => {
-            if (!state.busy) fileInput.click();
+            if (!state.busy || state.loadingClip) fileInput.click();
         });
         fileInput.addEventListener("change", () => {
             const file = fileInput.files && fileInput.files[0];
@@ -2002,7 +2004,7 @@
         emptyLoadBtn.type = "button";
         emptyLoadBtn.id = "h3-sr-empty-load-file";
         emptyLoadBtn.addEventListener("click", () => {
-            if (!state.busy) fileInput.click();
+            if (!state.busy || state.loadingClip) fileInput.click();
         });
         emptyState.appendChild(emptyTitle);
         emptyState.appendChild(emptySub);
@@ -2766,7 +2768,7 @@
     }
 
     async function handleUploadFile(file) {
-        if (!file || state.busy) return;
+        if (!file || (state.busy && !state.loadingClip)) return;
         const displayName = safeBasename(file.name);
         if (!isValidLatentFilename(displayName)) {
             setStatus(
@@ -2784,6 +2786,8 @@
             return;
         }
 
+        const myGen = ++state.loadGen;
+        state.loadingClip = true;
         setBusy(true, "Loading\u2026");
         setStatus("info", `Loading ${displayName}...`);
         try {
@@ -2796,12 +2800,17 @@
                 },
                 body: file,
             });
+            if (myGen !== state.loadGen) return;
             applyInspectedClip(inspected);
             setStatus("ok", `Loaded ${safeBasename(inspected.basename || displayName)}.`);
         } catch (err) {
+            if (myGen !== state.loadGen) return;
             setStatus("error", err.message || `Could not load ${displayName}.`);
         } finally {
-            setBusy(false);
+            if (myGen === state.loadGen) {
+                state.loadingClip = false;
+                setBusy(false);
+            }
         }
     }
 
@@ -2810,6 +2819,7 @@
         clearDragHighlight();
         resetClipRuntimeState();
 
+        const myGen = ++state.loadGen;
         state.open = true;
         state.tab = tab === "img2img" ? "img2img" : "txt2img";
         state.lastTriggerEl = triggerEl || document.activeElement || null;
@@ -2822,6 +2832,7 @@
         window.addEventListener("keyup", onGlobalKeyUp, true);
         window.addEventListener("blur", onWindowBlur);
 
+        state.loadingClip = true;
         setStatus("info", "Inspecting saved latent\u2026");
         setBusy(true, "Loading\u2026");
         dom.clipName.textContent = "Loading\u2026";
@@ -2856,6 +2867,8 @@
                 default_fps: Number(caps.default_fps) || 24,
             };
 
+            if (myGen !== state.loadGen) return;
+
             if (inspectRes.ok) {
                 applyInspectedClip(inspectRes.data);
                 setStatus("", "");
@@ -2871,15 +2884,19 @@
                 }
             }
         } catch (err) {
+            if (myGen !== state.loadGen) return;
             enterEmptyClipState();
             setStatus("error", err.message || "Could not inspect latent clip.");
         } finally {
-            setBusy(false);
-            if (dom && state.open) {
-                if (state.clip.path) {
-                    dom.cancelBtn.focus();
-                } else if (dom.loadFileBtn) {
-                    dom.loadFileBtn.focus();
+            if (myGen === state.loadGen) {
+                state.loadingClip = false;
+                setBusy(false);
+                if (dom && state.open) {
+                    if (state.clip.path) {
+                        dom.cancelBtn.focus();
+                    } else if (dom.loadFileBtn) {
+                        dom.loadFileBtn.focus();
+                    }
                 }
             }
         }
@@ -2890,6 +2907,9 @@
         stopPlayback();
         clearDragHighlight();
         state.open = false;
+        state.loadGen += 1;
+        state.loadingClip = false;
+        setBusy(false);
         state.peekClean = false;
 
         window.removeEventListener("keydown", onGlobalKeyDown, true);

@@ -118,7 +118,10 @@ def parse_settings(values) -> DesmearSettings:
 
 def search_folders() -> list[str]:
     """Folders scanned for temporal upscaler safetensors (never downloads)."""
-    base = detail.upscaler_folder()
+    try:
+        base = detail.upscaler_folder()
+    except (ImportError, AttributeError):
+        return []
     extra = str(Path(base).parent / EXTRA_FOLDER)
     return [base] if os.path.normcase(base) == os.path.normcase(extra) else [base, extra]
 
