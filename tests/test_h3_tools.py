@@ -1064,3 +1064,403 @@ def test_media_lab_loop_seam_ended_resume_seam_slot_b_and_audiocontext_cleanup(
     finally:
         page.close()
 
+
+# ---------------------------------------------------------------------------
+# PART 4: Track A UX backlog regression tests (A1-A14)
+# ---------------------------------------------------------------------------
+
+def test_reaper_a1_a2_a3_missing_root_nested_quarantine_and_undo_errors(tmp_path: Path, capsys):
+    # A1: Nonexistent scan root exits 2 with stderr message (and file root also exits 2)
+    missing = tmp_path / "does_not_exist"
+    assert reaper.main([str(missing)]) == 2
+    err = capsys.readouterr().err
+    assert "does not exist" in err
+
+    not_a_dir = tmp_path / "single.txt"
+    not_a_dir.write_text("hi", encoding="utf-8")
+    assert reaper.main([str(not_a_dir)]) == 2
+    assert "not a directory" in capsys.readouterr().err
+
+    # A2: Nested --quarantine dir inside scan root is pruned on subsequent dry-run
+    scan_root = tmp_path / "outputs"
+    scan_root.mkdir()
+    (scan_root / "orphan.h3cont.safetensors").write_bytes(make_safetensors_bytes(_h3_meta(frames=56, seed=1)))
+    nested_q = scan_root / "_quarantine"
+    assert reaper.main([str(scan_root), "--quarantine", str(nested_q)]) == 0
+    capsys.readouterr()
+
+    assert (nested_q / "quarantine_manifest.json").is_file()
+    report_after = reaper.scan_outputs([scan_root])
+    assert report_after.orphans == []
+    assert report_after.scanned_latents == 0
+
+    # A3: --undo on empty/nonexistent/corrupt manifest exits 1 cleanly with no traceback
+    empty_dir = tmp_path / "empty_q"
+    empty_dir.mkdir()
+    assert reaper.main(["--undo", str(empty_dir)]) == 1
+    undo_err = capsys.readouterr().err
+    assert "quarantine_manifest.json" in undo_err
+    assert "undo_quarantine.py" in undo_err
+
+    assert reaper.main(["--undo", str(tmp_path / "missing_q")]) == 1
+    assert "quarantine_manifest.json" in capsys.readouterr().err
+
+    bad_q = tmp_path / "bad_q"
+    bad_q.mkdir()
+    (bad_q / "quarantine_manifest.json").write_text("{bad json", encoding="utf-8")
+    assert reaper.main(["--undo", str(bad_q)]) == 1
+    assert "Invalid quarantine manifest" in capsys.readouterr().err
+
+    # A3: --undo prints per-file skip reason when destination already exists
+    (scan_root / "orphan.h3cont.safetensors").write_bytes(b"existing-conflict")
+    assert reaper.main(["--undo", str(nested_q)]) == 0
+    undo_out = capsys.readouterr().out
+    assert "[SKIP] Destination exists (use --force to overwrite):" in undo_out
+    assert "0 restored, 1 skipped." in undo_out
+
+
+def test_reaper_a4_a5_a7_redact_loras_end_video_priority_mp4_dupes_and_bare_hint(tmp_path: Path, capsys):
+    # A5: Bridge end_video sidecar must NOT overwrite target clip's own primary sidecar (either order)
+    target_mp4 = tmp_path / "00021-bridge-end.mp4"
+    target_mp4.write_bytes(make_mp4_bytes("real target\nSteps: 8, Seed: 111, H3 Frames: 56"))
+    (tmp_path / "00021-bridge-end.json").write_text(
+        json.dumps({"prompt": "real target prompt", "frames": 56, "seed": 111, "include_audio": True}),
+        encoding="utf-8",
+    )
+    # Earlier filename referencing target_mp4 via end_video
+    (tmp_path / "00001-bridge-early.json").write_text(
+        json.dumps({"prompt": "bridge early", "frames": 56, "seed": 999, "end_video": str(target_mp4)}),
+        encoding="utf-8",
+    )
+    # Later filename referencing target_mp4 via end_video
+    (tmp_path / "00099-bridge-late.json").write_text(
+        json.dumps({"prompt": "bridge late", "frames": 56, "seed": 888, "end_video": str(target_mp4)}),
+        encoding="utf-8",
+    )
+
+    # A4: Redacted gallery must strip extracted <lora:...> tags from JSON, dropdown, and badges
+    lora_mp4 = tmp_path / "00030-lora-clip.mp4"
+    lora_mp4.write_bytes(make_mp4_bytes("neon alley <lora:secret_style:0.8>\nSteps: 10, Seed: 222, H3 Frames: 56"))
+
+    # A7: Duplicate MP4 detected + bare .h3cont/.h3full hint + orphan/dupe overlap note
+    dup_mp4 = tmp_path / "00040-lora-clip-copy.mp4"
+    dup_mp4.write_bytes(lora_mp4.read_bytes())
+
+    orphan_lat_bytes = make_safetensors_bytes(_h3_meta(frames=56, seed=333))
+    (tmp_path / "orphan_a.h3cont.safetensors").write_bytes(orphan_lat_bytes)
+    (tmp_path / "orphan_b.h3cont.safetensors").write_bytes(orphan_lat_bytes)
+
+    gallery_redacted = tmp_path / "gallery_redacted.html"
+    assert reaper.main([str(tmp_path), "--find-dupes", "--gallery", str(gallery_redacted), "--redact-prompts"]) == 0
+    out = capsys.readouterr().out
+    assert "00030-lora-clip.mp4" in out
+    assert "00040-lora-clip-copy.mp4" in out
+    assert "do not sum orphan and duplicate byte totals" in out
+
+    raw_redacted = gallery_redacted.read_text(encoding="utf-8")
+    assert "<lora:" not in raw_redacted.lower()
+    assert "\\u003clora:" not in raw_redacted.lower()
+    assert "secret_style" not in raw_redacted
+
+    report = reaper.scan_outputs([tmp_path])
+    target_item = next(it for it in report.gallery_items if it.name == "00021-bridge-end.mp4")
+    assert target_item.prompt == "real target prompt"
+    assert target_item.seed == 111
+    assert report.orphans and {r.path.name for r in report.orphans} == {
+        "orphan_a.h3cont.safetensors",
+        "orphan_b.h3cont.safetensors",
+    }
+
+    # Bare .h3cont/.h3full hint when 0 properly suffixed latents exist
+    bare_dir = tmp_path / "bare"
+    bare_dir.mkdir()
+    (bare_dir / "old_style.h3cont").write_bytes(b"dummy")
+    assert reaper.main([str(bare_dir)]) == 0
+    bare_out = capsys.readouterr().out
+    assert "bare .h3cont/.h3full file(s)" in bare_out
+    assert ".h3cont.safetensors" in bare_out
+
+
+def test_reaper_a6_gallery_wrapping_sort_clear_and_copy_prompt(playwright_browser, tmp_path: Path):
+    mp4_a = tmp_path / "alpha_very_long_filename_00001_neon_rain_extended_take.mp4"
+    mp4_a.write_bytes(
+        make_mp4_bytes(
+            "prompt alpha line 1\nline 2 with extra details\nline 3 more context\nline 4 footer <lora:style_a:0.6>\nSteps: 8, Seed: 101, Size: 1024x576, H3 Frames: 56",
+            mdat_size=4096,
+        )
+    )
+    mp4_b = tmp_path / "beta.mp4"
+    mp4_b.write_bytes(
+        make_mp4_bytes("prompt beta\nSteps: 8, Seed: 202, Size: 832x480, H3 Frames: 107", mdat_size=512)
+    )
+    gallery_path = tmp_path / "gallery.html"
+    gallery_redacted = tmp_path / "gallery_red.html"
+    assert reaper.main([str(tmp_path), "--gallery", str(gallery_path)]) == 0
+    assert reaper.main([str(tmp_path), "--gallery", str(gallery_redacted), "--redact-prompts"]) == 0
+
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.goto(gallery_path.resolve().as_uri(), wait_until="load")
+
+        # Overflow wrap & nowrap tokens + flex-column margin-top auto aligns bottoms
+        assert page.evaluate("getComputedStyle(document.querySelector('.card-path')).overflowWrap") == "anywhere"
+        assert page.evaluate("getComputedStyle(document.querySelector('.card-path .nowrap')).whiteSpace") == "nowrap"
+        assert page.evaluate("document.documentElement.scrollWidth <= 1280") is True
+        kv_bottoms = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.kv-row')).map(el => Math.round(el.getBoundingClientRect().bottom))"""
+        )
+        assert len(kv_bottoms) == 2 and kv_bottoms[0] == kv_bottoms[1]
+        margins = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.kv-row')).map(el => parseFloat(getComputedStyle(el).marginTop))"""
+        )
+        assert max(margins) > 0
+
+        # Sort by most frames puts beta.mp4 (107f) first
+        page.select_option("#sortBy", "frames_desc")
+        first_title = page.locator(".card-title").first.text_content()
+        assert first_title == "beta.mp4"
+
+        # Sort by largest puts alpha (4096 mdat) first
+        page.select_option("#sortBy", "size_desc")
+        assert page.locator(".card-title").first.text_content() == mp4_a.name
+
+        # Copy prompt button present when not redacted
+        assert page.locator(".copy-prompt-btn").count() == 2
+        page.locator(".copy-prompt-btn").first.click()
+        assert page.locator(".copy-prompt-btn").first.text_content() == "Copied!"
+
+        # Filter to empty state and reset via Clear filters button inside empty state
+        page.fill("#filterQuery", "nonexistent_token_xyz")
+        assert page.locator(".empty button").is_visible()
+        page.locator(".empty button").click()
+        assert page.locator(".card").count() == 2
+
+        # Redacted gallery omits Copy prompt button and LoRA badges
+        page.goto(gallery_redacted.resolve().as_uri(), wait_until="load")
+        assert page.locator(".copy-prompt-btn").count() == 0
+        assert page.locator("#filterLora option").count() == 1
+        assert console_errors == []
+        assert page_errors == []
+    finally:
+        page.close()
+
+
+def test_media_lab_a8_a9_a10_layout_prewrap_and_seam_labels(playwright_browser, tmp_path: Path):
+    page = playwright_browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.goto(MEDIA_LAB_PATH.resolve().as_uri(), wait_until="load")
+
+        # A8: Load long-named MP4 + .h3full + .json into both slots at 1280x800 -> zero horizontal overflow
+        long_a = tmp_path / "very_long_shot_alpha_2026_12_26_draft_960x576_24fps_take_00042.mp4"
+        long_b = tmp_path / "very_long_shot_beta_2026_12_26_hires_1920x1152_48fps_take_00099.mp4"
+        long_a.write_bytes(make_mp4_bytes("a\nSteps: 8, H3 Frames: 73, H3 FPS: 24, Size: 960x576"))
+        long_b.write_bytes(make_mp4_bytes("b\nSteps: 8, H3 Frames: 192, H3 FPS: 48, Size: 1920x1152"))
+        full_a = tmp_path / "alpha.h3full.safetensors"
+        full_b = tmp_path / "beta.h3full.safetensors"
+        full_a.write_bytes(make_safetensors_bytes(_h3_meta(frames=73, width=960, height=576, is_full=True)))
+        full_b.write_bytes(make_safetensors_bytes(_h3_meta(frames=192, width=1920, height=1152, is_full=True)))
+        js_b = tmp_path / "beta.json"
+        js_b.write_text(json.dumps({"prompt": "b", "frames": 192, "fps": 48, "seed": 2}), encoding="utf-8")
+
+        page.set_input_files("#fileInputA", [str(long_a), str(full_a)])
+        page.set_input_files("#fileInputB", [str(long_b), str(full_b), str(js_b)])
+        page.wait_for_function("() => Boolean(window.H3MediaLab.state.slots.A.meta && window.H3MediaLab.state.slots.B.meta)")
+
+        scroll_w = page.evaluate("document.documentElement.scrollWidth")
+        assert scroll_w <= 1280
+        box_load_b = page.locator("#btnLoadB").bounding_box()
+        box_clear_b = page.locator("#btnClearB").bounding_box()
+        assert box_load_b is not None and box_load_b["x"] + box_load_b["width"] <= 1280
+        assert box_clear_b is not None and box_clear_b["x"] + box_clear_b["width"] <= 1280
+
+        # A9: pre-wrap on .calc-summary and .export-meta
+        assert page.evaluate("getComputedStyle(document.getElementById('calcSummary')).whiteSpace") == "pre-wrap"
+        assert page.evaluate("getComputedStyle(document.getElementById('exportMeta')).whiteSpace") == "pre-wrap"
+
+        # A10: SEAM and HEAD labels on empty canvas do not overlap vertically
+        calls = page.evaluate(
+            """() => {
+                const orig = CanvasRenderingContext2D.prototype.fillText;
+                const log = [];
+                CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                    log.push({ text: String(text), x, y });
+                    return orig.call(this, text, x, y);
+                };
+                window.H3MediaLab.clearSlot('A');
+                window.H3MediaLab.clearSlot('B');
+                CanvasRenderingContext2D.prototype.fillText = orig;
+                return log;
+            }"""
+        )
+        seam_lbl = next(c for c in calls if c["text"] == "SEAM")
+        head_lbl = next(c for c in calls if c["text"].startswith("HEAD"))
+        assert head_lbl["y"] - seam_lbl["y"] >= 12
+        assert console_errors == []
+        assert page_errors == []
+    finally:
+        page.close()
+
+
+def test_media_lab_a11_a12_a13_a14_mismatch_fps_errors_diff_and_keys(playwright_browser, tmp_path: Path):
+    page, console_errors, page_errors, external_requests = _open_media_lab(playwright_browser)
+    try:
+        # A12: Dropping unsupported .txt onto populated slot preserves slot.meta and shows inline error
+        png_ok = tmp_path / "ref.png"
+        png_ok.write_bytes(make_png_bytes(16, 12, rgb=(20, 120, 220)))
+        bad_txt = tmp_path / "notes_not_media.txt"
+        bad_txt.write_text("hello world", encoding="utf-8")
+
+        page.set_input_files("#fileInputB", str(png_ok))
+        page.wait_for_function("() => window.H3MediaLab.state.slots.B.meta?.fileName === 'ref.png'")
+        page.set_input_files("#fileInputB", str(bad_txt))
+        page.wait_for_function("() => document.getElementById('slotBError').classList.contains('visible')")
+        assert page.evaluate("window.H3MediaLab.state.slots.B.meta.fileName") == "ref.png"
+        assert "has-error" in (page.locator("#dropZoneB").get_attribute("class") or "")
+        assert "Unsupported file type" in (page.locator("#slotBError").text_content() or "")
+
+        # Corrupt JSON into cleared slot shows inline error AND stores Parse Error
+        bad_json = tmp_path / "corrupt.json"
+        bad_json.write_text("{broken", encoding="utf-8")
+        page.click("#btnClearB")
+        assert "has-error" not in (page.locator("#dropZoneB").get_attribute("class") or "")
+        page.set_input_files("#fileInputB", str(bad_json))
+        page.wait_for_function("() => document.getElementById('slotBError').classList.contains('visible')")
+        assert page.evaluate("window.H3MediaLab.state.slots.B.meta.sourceType") == "Parse Error"
+
+        # A13: Key alias deduplication & punctuation-insensitive token diff
+        mp4_a = tmp_path / "cmp_a.mp4"
+        mp4_a.write_bytes(
+            make_mp4_bytes(
+                "fox running\nNegative prompt: blur, smear, watermark\n"
+                "Steps: 8, Seed: 10, Size: 960x576, H3 Frames: 73, H3 FPS: 24, "
+                "H3 Continuation: Forward, H3 Video Hires: 2x, H3 Temporal Desmear: Soft"
+            )
+        )
+        json_b = tmp_path / "cmp_b.json"
+        json_b.write_text(
+            json.dumps({
+                "prompt": "fox leaping",
+                "negative_prompt": "blur, smear watermark",
+                "steps": 8,
+                "seed": 20,
+                "width": 1920,
+                "height": 1152,
+                "frames": 192,
+                "fps": 48,
+                "direction": "Bridge",
+                "video_hires": "2x",
+                "temporal_desmear": "Strong",
+            }),
+            encoding="utf-8",
+        )
+        page.click("#btnClearA")
+        page.click("#btnClearB")
+        page.set_input_files("#fileInputA", str(mp4_a))
+        page.set_input_files("#fileInputB", str(json_b))
+        page.wait_for_function("() => Boolean(window.H3MediaLab.state.slots.A.meta && window.H3MediaLab.state.slots.B.meta)")
+
+        # A11: Loading Slot B (48fps) must NOT flip global state.fps when Slot A (24fps) is loaded
+        assert page.evaluate("window.H3MediaLab.state.fps") == 24
+
+        keys = page.evaluate("Array.from(document.querySelectorAll('#diffTableBody tr')).map(tr => tr.dataset.paramKey)")
+        assert "Direction" in keys and "H3 Continuation" not in keys
+        assert "Video Hires" in keys and "H3 Video Hires" not in keys
+        assert "Temporal Desmear" in keys and "H3 Temporal Desmear" not in keys
+
+        # Punctuation-insensitive token diff: "smear," vs "smear" must NOT be flagged changed
+        neg_changed_tokens = page.evaluate(
+            """() => {
+                const row = document.querySelector('#diffTableBody tr[data-param-key="Negative Prompt"]');
+                return Array.from(row.querySelectorAll('.diff-tok-changed, .diff-tok-added')).map(el => el.textContent);
+            }"""
+        )
+        assert all("smear" not in t for t in neg_changed_tokens)
+
+        # A11: Mismatched FPS/duration HUD frame math, sync master, and seam highlight placement
+        mismatch = page.evaluate(
+            """() => {
+                const lab = window.H3MediaLab;
+                const vA = document.getElementById("videoA");
+                const vB = document.getElementById("videoB");
+                lab.state.slots.A.mediaKind = "video";
+                lab.state.slots.B.mediaKind = "video";
+                lab.state.slots.A.duration = 3.05;
+                lab.state.slots.B.duration = 4.00;
+                lab.state.slots.A.meta.fps = 24;
+                lab.state.slots.B.meta.fps = 48;
+                lab.state.fps = 24;
+                lab.state.totalFrames = 96; // 4.00s @ 24fps
+                Object.defineProperty(vA, "duration", { configurable: true, get: () => 3.05 });
+                Object.defineProperty(vB, "duration", { configurable: true, get: () => 4.00 });
+                Object.defineProperty(vA, "currentTime", { configurable: true, get: () => 1.50, set: () => {} });
+                Object.defineProperty(vB, "currentTime", { configurable: true, get: () => 1.50, set: () => {} });
+                lab.setLoopSeam(false);
+                const masterNonLoop = lab.getSyncMasterVideo() === vB;
+                lab.setLoopSeam(true);
+                const sel = document.getElementById("selSeamSlot");
+                sel.value = "A";
+                sel.dispatchEvent(new Event("change"));
+                lab.seekToFrame(36); // 1.5s
+                const hudA = document.getElementById("hudA").textContent;
+                const hudB = document.getElementById("hudB").textContent;
+                const tailLeft = document.getElementById("seamZoneTail").style.left;
+                return { masterNonLoop, hudA, hudB, tailLeft };
+            }"""
+        )
+        assert mismatch["masterNonLoop"] is True
+        assert "F 0036" in mismatch["hudA"]
+        assert "F 0072" in mismatch["hudB"]
+        # Clip A tail starts at (3.05 - 1.50) / 4.00 = 38.75% (NOT 62.5%)
+        assert mismatch["tailLeft"].startswith("38.75")
+
+        # A14: ArrowLeft/ArrowRight, [ / ] 17k+5 jump, mute toggle, wipeDivider arrows, copy cut button, clear A pill reset
+        page.evaluate("window.H3MediaLab.seekToFrame(40)")
+        page.keyboard.press("ArrowRight")
+        assert page.locator("#curFrameLabel").text_content() == "41"
+        page.keyboard.press("ArrowLeft")
+        assert page.locator("#curFrameLabel").text_content() == "40"
+        page.keyboard.press("]")
+        assert page.locator("#curFrameLabel").text_content() == "56"
+        page.keyboard.press("[")
+        assert page.locator("#curFrameLabel").text_content() == "39"
+
+        # Mute toggle restores prior mode
+        page.keyboard.press("b")
+        assert page.locator("#audioStatusPill").text_content() == "Solo B"
+        page.keyboard.press("m")
+        assert page.locator("#audioStatusPill").text_content() == "Muted"
+        page.keyboard.press("m")
+        assert page.locator("#audioStatusPill").text_content() == "Solo B"
+
+        # Wipe divider arrow keys adjust wipePct without stepping frames
+        page.keyboard.press("w")
+        frame_before = page.locator("#curFrameLabel").text_content()
+        page.locator("#wipeDivider").focus()
+        page.keyboard.press("ArrowRight")
+        assert page.evaluate("window.H3MediaLab.state.wipePct") == 52
+        assert page.locator("#curFrameLabel").text_content() == frame_before
+
+        # Copy cut frame button
+        page.click("#btnCopyCutFrames")
+        assert page.evaluate("window.H3MediaLab.state.lastCopiedCutFrames") == "39"
+        assert "Copied 39f!" in (page.locator("#btnCopyCutFrames").text_content() or "")
+
+        # Clearing Slot A resets audioStatusPill when in Solo A
+        page.keyboard.press("a")
+        assert page.locator("#audioStatusPill").text_content() == "Solo A"
+        page.click("#btnClearA")
+        assert page.locator("#audioStatusPill").text_content() != "Solo A"
+
+        assert console_errors == []
+        assert page_errors == []
+        assert external_requests == []
+    finally:
+        page.close()

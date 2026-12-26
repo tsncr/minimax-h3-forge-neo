@@ -25,6 +25,7 @@ import re
 import shutil
 import stat
 import struct
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,7 @@ H3_FORMAT_TAG = "forge_h3_continuation_v1"
 CONT_SUFFIX = ".h3cont.safetensors"
 FULL_SUFFIX = ".h3full.safetensors"
 LATENT_SUFFIXES = (CONT_SUFFIX, FULL_SUFFIX)
-DUPE_EXTENSIONS = (".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".bin")
+DUPE_EXTENSIONS = (".safetensors", ".ckpt", ".pt", ".pth", ".gguf", ".bin", ".mp4")
 
 MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -147,6 +148,7 @@ class ScanReport:
     scanned_sidecars: int = 0
     scanned_videos: int = 0
     valid_latents: int = 0
+    bare_latent_count: int = 0
     orphans: list[OrphanRecord] = field(default_factory=list)
     duplicates: list[DuplicateGroup] = field(default_factory=list)
     gallery_items: list[GalleryItem] = field(default_factory=list)
@@ -681,21 +683,118 @@ def _iter_files(
                 seen.add(resolved_root)
                 files.append(resolved_root)
             continue
-        iterator = resolved_root.rglob("*") if recursive else resolved_root.iterdir()
-        for entry in iterator:
-            try:
-                if entry.is_symlink() or not entry.is_file():
+        if recursive:
+            for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+                cur_dir = Path(dirpath)
+                try:
+                    resolved_dir = cur_dir.resolve()
+                except OSError:
+                    dirnames[:] = []
                     continue
-                resolved = entry.resolve()
-            except OSError:
+                if excluded is not None and resolved_dir.is_relative_to(excluded):
+                    dirnames[:] = []
+                    continue
+                # Prune any nested quarantine directory containing quarantine_manifest.json
+                # (along with its files/ subtree) so quarantined artifacts are never re-flagged.
+                if "quarantine_manifest.json" in filenames:
+                    dirnames[:] = []
+                    continue
+                # Prune excluded subdirectories and symlinks before descending.
+                kept_dirs: list[str] = []
+                for dname in dirnames:
+                    sub = cur_dir / dname
+                    try:
+                        if sub.is_symlink():
+                            continue
+                        sub_resolved = sub.resolve()
+                    except OSError:
+                        continue
+                    if excluded is not None and sub_resolved.is_relative_to(excluded):
+                        continue
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in filenames:
+                    entry = cur_dir / fname
+                    try:
+                        if entry.is_symlink() or not entry.is_file():
+                            continue
+                        resolved = entry.resolve()
+                    except OSError:
+                        continue
+                    if excluded is not None and resolved.is_relative_to(excluded):
+                        continue
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        files.append(resolved)
+        else:
+            if (resolved_root / "quarantine_manifest.json").is_file():
                 continue
-            if excluded is not None and resolved.is_relative_to(excluded):
-                continue
-            if resolved not in seen:
-                seen.add(resolved)
-                files.append(resolved)
+            for entry in resolved_root.iterdir():
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    resolved = entry.resolve()
+                except OSError:
+                    continue
+                if excluded is not None and resolved.is_relative_to(excluded):
+                    continue
+                if resolved not in seen:
+                    seen.add(resolved)
+                    files.append(resolved)
     files.sort()
     return files
+
+
+def _resolve_sidecar_companion_with_priority(
+    fpath: Path,
+    prev_vid: str,
+    end_vid: str,
+    scan_roots: Sequence[Path],
+) -> tuple[Path | None, int]:
+    """Return `(companion_mp4, priority)` preferring exact/sibling sidecars over secondary refs.
+
+    Priorities:
+      3 = exact `<stem>.mp4` sibling
+      2 = base/modifier sibling (`-stitched`, `-upscaled`, etc.)
+      1 = `previous_video` reference
+      0 = `end_video` reference (Bridge target clip)
+    """
+    stem = _strip_latent_or_json_stem(fpath)
+    base_stem = _clip_base_stem(stem)
+    parent = fpath.parent
+
+    # Exact stem sibling
+    for ext in (".mp4", ".MP4"):
+        exact = parent / f"{stem}{ext}"
+        if exact.is_file():
+            return exact.resolve(), 3
+
+    # Base/modifier variant sibling
+    for variant in (
+        base_stem,
+        f"{base_stem}-stitched",
+        f"{base_stem}-upscaled",
+        f"{base_stem}-stitched-upscaled",
+        f"{base_stem}-upscaled-stitched",
+    ):
+        if not variant or variant == stem:
+            continue
+        for ext in (".mp4", ".MP4"):
+            sibling = parent / f"{variant}{ext}"
+            if sibling.is_file():
+                return sibling.resolve(), 2
+
+    if prev_vid:
+        found = _resolve_video_ref(prev_vid, parent, scan_roots)
+        if found is not None:
+            return found, 1
+
+    if end_vid:
+        found = _resolve_video_ref(end_vid, parent, scan_roots)
+        if found is not None:
+            return found, 0
+
+    return None, -1
 
 
 def scan_outputs(
@@ -711,6 +810,7 @@ def scan_outputs(
 
     latents_by_mp4: dict[Path, list[LatentMetadata]] = {}
     sidecars_by_mp4: dict[Path, tuple[Path, dict[str, Any]]] = {}
+    sidecar_priority_by_mp4: dict[Path, int] = {}
     mp4_files: list[Path] = []
 
     for fpath in files:
@@ -718,6 +818,8 @@ def scan_outputs(
         if lower.endswith(".mp4"):
             mp4_files.append(fpath)
             report.scanned_videos += 1
+        elif lower.endswith(".h3cont") or lower.endswith(".h3full"):
+            report.bare_latent_count += 1
         elif _latent_suffix(fpath):
             report.scanned_latents += 1
             meta = parse_h3_latent_metadata(fpath)
@@ -774,11 +876,11 @@ def scan_outputs(
                 continue
             prev_vid = str(obj.get("previous_video") or "")
             end_vid = str(obj.get("end_video") or "")
-            companion = resolve_companion_mp4(
+            companion, prio = _resolve_sidecar_companion_with_priority(
                 fpath,
                 prev_vid,
+                end_vid,
                 resolved_roots,
-                extra_refs=(end_vid,) if end_vid else (),
             )
             if companion is None:
                 report.orphans.append(
@@ -793,7 +895,10 @@ def scan_outputs(
                     )
                 )
             else:
-                sidecars_by_mp4[companion] = (fpath, obj)
+                existing_prio = sidecar_priority_by_mp4.get(companion, -1)
+                if prio > existing_prio:
+                    sidecars_by_mp4[companion] = (fpath, obj)
+                    sidecar_priority_by_mp4[companion] = prio
 
     # Build gallery items from discovered MP4 clips
     for mp4 in mp4_files:
@@ -1158,27 +1263,60 @@ def quarantine_orphans(
     return manifest_path, undo_path, len(moved_entries)
 
 
-def undo_quarantine(quarantine_dir: Path, *, dry_run: bool = False, force: bool = False) -> tuple[int, int]:
+def undo_quarantine(
+    quarantine_dir: Path,
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    print_progress: bool = False,
+) -> tuple[int, int]:
     """Restore quarantined files from `quarantine_dir` using `quarantine_manifest.json`."""
     qdir = quarantine_dir.resolve()
     manifest_path = qdir / "quarantine_manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Quarantine manifest not found: {manifest_path}")
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid quarantine manifest JSON ({manifest_path}): {exc}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError(f"Invalid quarantine manifest format ({manifest_path}): expected object with 'entries' list.")
     restored = 0
     skipped = 0
-    for entry in data.get("entries", []):
-        src = (qdir / entry["quarantined_rel"]).resolve()
-        dst = Path(entry["original_path"])
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            if print_progress:
+                print(f"[SKIP] Malformed manifest entry: {entry!r}")
+            skipped += 1
+            continue
+        q_rel = entry.get("quarantined_rel")
+        orig_raw = entry.get("original_path")
+        if not isinstance(q_rel, str) or not isinstance(orig_raw, str):
+            if print_progress:
+                print(f"[SKIP] Manifest entry missing path fields: {entry!r}")
+            skipped += 1
+            continue
+        src = (qdir / q_rel).resolve()
+        dst = Path(orig_raw)
         if not src.is_relative_to(qdir) or not src.is_file():
+            if print_progress:
+                print(f"[SKIP] Invalid or missing in quarantine: {src}")
             skipped += 1
             continue
         if dst.exists() and not force:
+            if print_progress:
+                print(f"[SKIP] Destination exists (use --force to overwrite): {dst}")
             skipped += 1
             continue
-        if not dry_run:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
+        if dry_run:
+            if print_progress:
+                print(f"[DRY-RUN] Would restore {src} -> {dst}")
+            restored += 1
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        if print_progress:
+            print(f"[RESTORED] {dst}")
         restored += 1
     return restored, skipped
 
@@ -1216,8 +1354,10 @@ def generate_gallery_html(
         res = f"{it.width}x{it.height}" if it.width and it.height else "unknown"
         if res != "unknown":
             all_resolutions.add(res)
-        for lora in it.loras:
-            all_loras.add(lora)
+        loras_out = [] if redact_prompts else list(it.loras)
+        if not redact_prompts:
+            for lora in loras_out:
+                all_loras.add(lora)
         prompt_out = "[REDACTED]" if redact_prompts else it.prompt
         neg_out = "[REDACTED]" if redact_prompts else it.negative_prompt
         payload_items.append({
@@ -1228,7 +1368,7 @@ def generate_gallery_html(
             "mtime": it.mtime_iso,
             "prompt": prompt_out,
             "negative_prompt": neg_out,
-            "loras": list(it.loras),
+            "loras": loras_out,
             "seed": it.seed,
             "resolution": res,
             "width": it.width,
@@ -1316,22 +1456,41 @@ header h1 {{
   background: var(--panel);
   border-bottom: 1px solid var(--border);
   display: grid;
-  grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(130px, 1fr));
+  grid-template-columns: minmax(200px, 2fr) repeat(5, minmax(120px, 1fr)) auto;
   gap: 10px;
+  align-items: center;
 }}
-@media (max-width: 900px) {{
+@media (max-width: 1080px) {{
+  .controls {{ grid-template-columns: 1fr 1fr 1fr; }}
+}}
+@media (max-width: 720px) {{
   .controls {{ grid-template-columns: 1fr 1fr; }}
 }}
-input, select {{
-  width: 100%;
+input, select, button {{
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px 10px;
   font-size: 13px;
+  font-family: inherit;
 }}
-input:focus, select:focus {{
+input, select {{ width: 100%; }}
+button {{
+  cursor: pointer;
+  white-space: nowrap;
+  background: #1a2438;
+}}
+button:hover {{
+  border-color: var(--accent);
+  background: #21304b;
+}}
+button.btn-sm {{
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+}}
+input:focus, select:focus, button:focus {{
   outline: 1px solid var(--accent);
   border-color: var(--accent);
 }}
@@ -1358,23 +1517,32 @@ input:focus, select:focus {{
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }}
 .card-head {{
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 8px;
+  min-width: 0;
+}}
+.card-title-box {{
+  min-width: 0;
+  flex: 1;
 }}
 .card-title {{
   font-weight: 600;
   font-size: 14px;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }}
 .card-path {{
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+}}
+.nowrap {{
+  white-space: nowrap;
 }}
 .badges {{
   display: flex;
@@ -1394,6 +1562,11 @@ input:focus, select:focus {{
 .badge-good {{ background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }}
 .badge-warn {{ background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }}
 .badge-accent {{ background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }}
+.prompt-wrap {{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}}
 .prompt-box {{
   background: var(--bg);
   border: 1px solid var(--border);
@@ -1405,10 +1578,16 @@ input:focus, select:focus {{
   max-height: 120px;
   overflow-y: auto;
 }}
+.card-actions {{
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}}
 .kv-row {{
+  margin-top: auto;
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 4px 10px;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
@@ -1420,6 +1599,10 @@ input:focus, select:focus {{
   color: var(--muted);
   border: 1px dashed var(--border);
   border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
 }}
 </style>
 </head>
@@ -1452,6 +1635,15 @@ input:focus, select:focus {{
     <option value="h3cont">Continuation (.h3cont)</option>
     <option value="none">No latent</option>
   </select>
+  <select id="sortBy" aria-label="Sort clips">
+    <option value="date_desc">Sort: Newest</option>
+    <option value="date_asc">Sort: Oldest</option>
+    <option value="size_desc">Sort: Largest</option>
+    <option value="size_asc">Sort: Smallest</option>
+    <option value="name_asc">Sort: Name A–Z</option>
+    <option value="frames_desc">Sort: Most frames</option>
+  </select>
+  <button id="clearFilters" type="button">Clear filters</button>
 </section>
 
 <div class="summary">
@@ -1468,12 +1660,15 @@ input:focus, select:focus {{
   const rawEl = document.getElementById("gallery-data");
   const data = JSON.parse(rawEl.textContent || "{{}}");
   const items = Array.isArray(data.items) ? data.items : [];
+  const isRedacted = Boolean(data.redacted);
 
   const qInput = document.getElementById("filterQuery");
   const loraSelect = document.getElementById("filterLora");
   const seedInput = document.getElementById("filterSeed");
   const resSelect = document.getElementById("filterRes");
   const latentSelect = document.getElementById("filterLatent");
+  const sortSelect = document.getElementById("sortBy");
+  const clearBtn = document.getElementById("clearFilters");
   const grid = document.getElementById("galleryGrid");
   const resultCount = document.getElementById("resultCount");
   const latentSummary = document.getElementById("latentSummary");
@@ -1512,12 +1707,31 @@ input:focus, select:focus {{
     return true;
   }}
 
+  function clearAllFilters() {{
+    qInput.value = "";
+    loraSelect.value = "";
+    seedInput.value = "";
+    resSelect.value = "";
+    latentSelect.value = "all";
+    render();
+  }}
+
+  function compareItems(a, b, mode) {{
+    if (mode === "date_asc") return String(a.mtime || "").localeCompare(String(b.mtime || ""));
+    if (mode === "date_desc") return String(b.mtime || "").localeCompare(String(a.mtime || ""));
+    if (mode === "size_desc") return (b.size_bytes || 0) - (a.size_bytes || 0);
+    if (mode === "size_asc") return (a.size_bytes || 0) - (b.size_bytes || 0);
+    if (mode === "frames_desc") return (b.frames || 0) - (a.frames || 0);
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  }}
+
   function render() {{
     const q = (qInput.value || "").trim().toLowerCase();
     const lora = loraSelect.value || "";
     const seed = (seedInput.value || "").trim();
     const res = resSelect.value || "";
     const lat = latentSelect.value || "all";
+    const sortMode = sortSelect.value || "date_desc";
 
     const filtered = items.filter((item) => {{
       if (lora && !(item.loras || []).includes(lora)) return false;
@@ -1537,6 +1751,7 @@ input:focus, select:focus {{
       }}
       return true;
     }});
+    filtered.sort((a, b) => compareItems(a, b, sortMode));
 
     const withLatent = filtered.filter((i) => i.latent_kind !== "none").length;
     resultCount.textContent = "Showing " + filtered.length + " of " + items.length + " clips";
@@ -1546,7 +1761,14 @@ input:focus, select:focus {{
     if (!filtered.length) {{
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "No clips match the current filters.";
+      const msg = document.createElement("div");
+      msg.textContent = "No clips match the current filters.";
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.textContent = "Clear filters";
+      resetBtn.addEventListener("click", clearAllFilters);
+      empty.appendChild(msg);
+      empty.appendChild(resetBtn);
       grid.appendChild(empty);
       return;
     }}
@@ -1558,12 +1780,22 @@ input:focus, select:focus {{
       const head = document.createElement("div");
       head.className = "card-head";
       const titleBox = document.createElement("div");
+      titleBox.className = "card-title-box";
       const titleEl = document.createElement("div");
       titleEl.className = "card-title";
       titleEl.textContent = item.name;
       const pathEl = document.createElement("div");
       pathEl.className = "card-path";
-      pathEl.textContent = item.rel_path + " · " + item.size_human;
+      const relSpan = document.createElement("span");
+      relSpan.textContent = item.rel_path;
+      const sepSpan = document.createElement("span");
+      sepSpan.textContent = " · ";
+      const sizeSpan = document.createElement("span");
+      sizeSpan.className = "nowrap";
+      sizeSpan.textContent = item.size_human;
+      pathEl.appendChild(relSpan);
+      pathEl.appendChild(sepSpan);
+      pathEl.appendChild(sizeSpan);
       titleBox.appendChild(titleEl);
       titleBox.appendChild(pathEl);
       head.appendChild(titleBox);
@@ -1598,10 +1830,31 @@ input:focus, select:focus {{
       card.appendChild(badges);
 
       if (item.prompt) {{
+        const pwrap = document.createElement("div");
+        pwrap.className = "prompt-wrap";
         const pbox = document.createElement("div");
         pbox.className = "prompt-box";
         pbox.textContent = item.prompt;
-        card.appendChild(pbox);
+        pwrap.appendChild(pbox);
+        if (!isRedacted) {{
+          const act = document.createElement("div");
+          act.className = "card-actions";
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn-sm copy-prompt-btn";
+          copyBtn.textContent = "Copy prompt";
+          copyBtn.addEventListener("click", () => {{
+            const text = item.prompt;
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+              navigator.clipboard.writeText(text).catch(() => {{}});
+            }}
+            copyBtn.textContent = "Copied!";
+            setTimeout(() => {{ copyBtn.textContent = "Copy prompt"; }}, 1200);
+          }});
+          act.appendChild(copyBtn);
+          pwrap.appendChild(act);
+        }}
+        card.appendChild(pwrap);
       }}
 
       if (item.loras && item.loras.length) {{
@@ -1621,7 +1874,12 @@ input:focus, select:focus {{
       if (item.cfg) parts.push("CFG " + item.cfg);
       if (item.window_count) parts.push(item.window_count + " win");
       if (item.mtime) parts.push(item.mtime);
-      kv.textContent = parts.join(" · ");
+      parts.forEach((txt, idx) => {{
+        const sp = document.createElement("span");
+        sp.className = "nowrap";
+        sp.textContent = idx < parts.length - 1 ? (txt + " ·") : txt;
+        kv.appendChild(sp);
+      }});
       card.appendChild(kv);
 
       grid.appendChild(card);
@@ -1633,6 +1891,8 @@ input:focus, select:focus {{
   seedInput.addEventListener("input", render);
   resSelect.addEventListener("change", render);
   latentSelect.addEventListener("change", render);
+  sortSelect.addEventListener("change", render);
+  clearBtn.addEventListener("click", clearAllFilters);
   render();
 }})();
 </script>
@@ -1647,8 +1907,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="h3_orphan_reaper",
         description=(
-            "Scan Forge Neo / MiniMax H3 output directories for orphaned .h3cont/.h3full "
-            "latents, broken .json sidecars, duplicate checkpoints, and build an offline gallery. "
+            "Scan Forge Neo / MiniMax H3 output directories for orphaned "
+            ".h3cont.safetensors/.h3full.safetensors latents, broken .json sidecars, "
+            "duplicate checkpoints/videos, and build an offline gallery. "
             "DRY-RUN by default — never deletes files."
         ),
     )
@@ -1668,12 +1929,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--undo",
         type=Path,
         default=None,
-        help="Restore files from an existing quarantine directory and exit.",
+        help="Restore files from an existing quarantine directory (expects quarantine_manifest.json) and exit.",
     )
     parser.add_argument(
         "--find-dupes",
         action="store_true",
-        help="Find exact duplicate checkpoints/LoRAs via fast partial + full SHA-256.",
+        help="Find exact duplicate checkpoints/LoRAs/.mp4 videos via fast size -> partial + full SHA-256.",
     )
     parser.add_argument(
         "--gallery",
@@ -1684,7 +1945,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--redact-prompts",
         action="store_true",
-        help="Redact prompt & negative prompt text in the generated HTML gallery.",
+        help="Redact prompt, negative prompt, and extracted LoRA tags in the generated HTML gallery.",
     )
     parser.add_argument(
         "--json-report",
@@ -1708,6 +1969,11 @@ def _print_summary(report: ScanReport, *, mode: str) -> None:
         f"{report.scanned_latents} latents ({report.valid_latents} paired) | "
         f"{report.scanned_sidecars} JSON sidecars"
     )
+    if report.scanned_latents == 0 and report.bare_latent_count > 0:
+        print(
+            f"Hint          : Found {report.bare_latent_count} bare .h3cont/.h3full file(s); "
+            f"expected suffixes are {CONT_SUFFIX} / {FULL_SUFFIX}."
+        )
     print(f"Flagged items : {len(report.orphans)} ({format_bytes(report.orphan_bytes)})")
     for rec in report.orphans:
         print(f"  [{rec.kind}] {rec.path} ({format_bytes(rec.size_bytes)}) — {rec.reason}")
@@ -1717,10 +1983,19 @@ def _print_summary(report: ScanReport, *, mode: str) -> None:
             f"Duplicate sets: {len(report.duplicates)} "
             f"(reclaimable {format_bytes(total_reclaim)})"
         )
+        orphan_paths = {rec.path.resolve() for rec in report.orphans}
+        overlap_paths: set[Path] = set()
         for grp in report.duplicates:
             print(f"  [dupe {grp.sha256[:12]}] {format_bytes(grp.size_bytes)} x {len(grp.paths)}:")
             for p in grp.paths:
                 print(f"    - {p}")
+                if p.resolve() in orphan_paths:
+                    overlap_paths.add(p.resolve())
+        if overlap_paths:
+            print(
+                f"Note          : {len(overlap_paths)} duplicate file(s) also appear in Flagged items "
+                "(do not sum orphan and duplicate byte totals)."
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1728,12 +2003,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.undo is not None:
-        restored, skipped = undo_quarantine(args.undo)
+        try:
+            restored, skipped = undo_quarantine(args.undo, print_progress=True)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(
+                f"Error: {exc}\n"
+                "Expected a quarantine directory containing quarantine_manifest.json "
+                "(or run its undo_quarantine.py script with --dry-run / --force).",
+                file=sys.stderr,
+            )
+            return 1
         print(f"Undo quarantine ({args.undo}): {restored} restored, {skipped} skipped.")
         return 0
 
     if not args.paths:
         parser.error("At least one directory path is required (or pass --undo <quarantine_dir>).")
+
+    for raw_root in args.paths:
+        if not raw_root.exists():
+            print(f"Error: scan path does not exist: {raw_root}", file=sys.stderr)
+            return 2
+        if not raw_root.is_dir():
+            print(f"Error: scan path is not a directory: {raw_root}", file=sys.stderr)
+            return 2
 
     recursive = not args.no_recursive
     qdir = args.quarantine.resolve() if args.quarantine is not None else None
