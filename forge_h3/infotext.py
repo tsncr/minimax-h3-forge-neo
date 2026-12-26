@@ -3,6 +3,7 @@
 import functools
 import json
 import math
+import re
 import struct
 
 from . import upscale
@@ -13,6 +14,24 @@ MAX_MP4_BOXES = 256
 # Matches the Audio shift Gradio slider bounds in forge_h3/ui_media.py
 SLIDER_AUDIO_SHIFT_MIN = 1.0
 SLIDER_AUDIO_SHIFT_MAX = 20.0
+# Matches the 2-Stage Refine steps and strength Gradio slider bounds in forge_h3/ui_accel.py
+SLIDER_HIRES_STEPS_MIN = 1
+SLIDER_HIRES_STEPS_MAX = 6
+SLIDER_HIRES_STRENGTH_MIN = 0.20
+SLIDER_HIRES_STRENGTH_MAX = 0.91
+
+_HIRES_STEPS_RE = re.compile(r"(?:^|[\s,])([+-]?\d+)\s+steps?(?=$|[\s,@(])", re.IGNORECASE)
+_HIRES_STRENGTH_RE = re.compile(
+    r"@\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?nan|[+-]?inf)(?=$|[\s,(])",
+    re.IGNORECASE,
+)
+_HIRES_REFINER_RE = re.compile(r"\(([^()]+)\)\s*$")
+_DESMEAR_STEPS_RE = re.compile(r"^([+-]?\d+)\s+steps?$", re.IGNORECASE)
+_DESMEAR_48FPS_RE = re.compile(r"^48\s*fps$", re.IGNORECASE)
+_CONT_WINDOWS_RE = re.compile(r"^([+-]?\d+)\s+windows?$", re.IGNORECASE)
+_CONT_OVERLAP_RE = re.compile(r"^overlap\s+(\d+)f?$", re.IGNORECASE)
+_CONT_FADE_RE = re.compile(r"^fade\s+([+-]?\d+)f?$", re.IGNORECASE)
+_CONT_FIXED_TOKENS = frozenset({"bridged", "resumed", "resumed backward", "save latent", "off"})
 
 _MP4_TOP_BOXES = (b"ftyp", b"moov", b"free", b"wide", b"mdat")
 _RECONSTRUCT_KEYS = ("frames", "seed", "steps", "width", "height", "sampler", "include_audio")
@@ -205,6 +224,19 @@ def reconstruct_infotext(obj: dict) -> str | None:
         parts.append("H3 Output: Video")
     elif _is_int(frames) and frames == 1:
         parts.append("H3 Output: Still image")
+    for json_key, info_key in (
+        ("video_hires", "H3 2-Stage"),
+        ("temporal_desmear", "H3 De-Smear"),
+        ("attention_mode", "H3 Attention"),
+        ("continuation", "H3 Continuation"),
+    ):
+        val = obj.get(json_key)
+        if isinstance(val, str):
+            cleaned = _single_line(val)
+            if cleaned:
+                if any(ch in cleaned for ch in (",", ":", '"')):
+                    cleaned = json.dumps(cleaned, ensure_ascii=False)
+                parts.append(f"{info_key}: {cleaned}")
 
     if not parts:
         return None
@@ -358,6 +390,235 @@ def pasted_hires_scale(params: dict) -> str | None:
         return None
     if "H3 Frames" in params and not _is_still_params(params):
         return video_hires.SCALE_OFF
+    return None
+
+
+def _hires_tail(params: dict) -> str | None:
+    """Return the validated tail after the scale prefix of 'H3 2-Stage', or None for still/invalid/absent."""
+    from . import video_hires
+
+    if _is_still_params(params):
+        return None
+    raw = params.get(video_hires.INFOTEXT)
+    if raw in (None, ""):
+        return None
+    text = str(raw).strip()
+    parts = text.split(",", 1)
+    if parts[0].strip() not in video_hires.SCALE_CHOICES:
+        return None
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def pasted_hires_refiner(params: dict) -> str | None:
+    """Restore 'Stage 2 refiner' from 'H3 2-Stage' infotext, returning None when absent/unknown/still."""
+    from . import video_hires
+
+    tail = _hires_tail(params)
+    if not tail:
+        return None
+    match = _HIRES_REFINER_RE.search(tail)
+    if not match:
+        return None
+    token = match.group(1).strip().lower()
+    if token == "regen2k":
+        return video_hires.REFINER_REGEN_2K
+    if token == "current":
+        return video_hires.REFINER_CURRENT
+    return None
+
+
+def pasted_hires_steps(params: dict) -> int | None:
+    """Restore 'Refine steps' clamped to UI slider bounds (1..6) from 'H3 2-Stage' infotext."""
+    tail = _hires_tail(params)
+    if not tail:
+        return None
+    match = _HIRES_STEPS_RE.search(tail)
+    if not match:
+        return None
+    try:
+        steps = int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    return min(SLIDER_HIRES_STEPS_MAX, max(SLIDER_HIRES_STEPS_MIN, steps))
+
+
+def pasted_hires_strength(params: dict) -> float | None:
+    """Restore 'Refine strength' clamped to UI slider bounds (0.20..0.91) from 'H3 2-Stage' infotext."""
+    tail = _hires_tail(params)
+    if not tail:
+        return None
+    match = _HIRES_STRENGTH_RE.search(tail)
+    if not match:
+        return None
+    return _parse_clamped_float(match.group(1), SLIDER_HIRES_STRENGTH_MIN, SLIDER_HIRES_STRENGTH_MAX)
+
+
+def _desmear_parts(params: dict) -> tuple[str, list[str]] | None:
+    """Parse validated `(mode, rest_tokens)` from 'H3 De-Smear' infotext, or None if invalid/absent/still."""
+    from . import temporal_desmear
+
+    if _is_still_params(params):
+        return None
+    raw = params.get(temporal_desmear.INFOTEXT)
+    if raw in (None, ""):
+        return None
+    parts = [part.strip() for part in str(raw).split(",")]
+    mode = parts[0]
+    if mode not in temporal_desmear.MODE_CHOICES:
+        return None
+    return mode, [part for part in parts[1:] if part]
+
+
+def pasted_desmear_mode(params: dict) -> str | None:
+    """Restore 'De-Smear' mode, resetting to Off on H3 Video infotext lacking 'H3 De-Smear'."""
+    from . import temporal_desmear
+
+    if _is_still_params(params):
+        return None
+    parsed = _desmear_parts(params)
+    if parsed is not None:
+        return parsed[0]
+    raw = params.get(temporal_desmear.INFOTEXT)
+    if raw not in (None, ""):
+        return None
+    if "H3 Frames" in params:
+        return temporal_desmear.MODE_OFF
+    return None
+
+
+def pasted_desmear_steps(params: dict) -> int | None:
+    """Restore 'De-Smear repair steps' clamped to MIN_STEPS..MAX_STEPS from 'H3 De-Smear' infotext."""
+    from . import temporal_desmear
+
+    parsed = _desmear_parts(params)
+    if parsed is None:
+        return None
+    for part in parsed[1]:
+        match = _DESMEAR_STEPS_RE.match(part)
+        if match:
+            try:
+                steps = int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+            return min(temporal_desmear.MAX_STEPS, max(temporal_desmear.MIN_STEPS, steps))
+    return None
+
+
+def pasted_desmear_48fps(params: dict) -> bool | None:
+    """Restore 'Output 48 fps' checkbox from 'H3 De-Smear' infotext, defaulting to False on H3 Video."""
+    from . import temporal_desmear
+
+    if _is_still_params(params):
+        return None
+    parsed = _desmear_parts(params)
+    if parsed is not None:
+        return any(_DESMEAR_48FPS_RE.match(part) for part in parsed[1])
+    raw = params.get(temporal_desmear.INFOTEXT)
+    if raw not in (None, ""):
+        return None
+    if "H3 Frames" in params:
+        return False
+    return None
+
+
+def _cont_tokens(params: dict) -> list[str] | None:
+    """Parse non-empty comma tokens from 'H3 Continuation' infotext, or None when absent/still."""
+    from . import extend
+
+    if _is_still_params(params):
+        return None
+    raw = params.get(extend.INFOTEXT)
+    if raw in (None, ""):
+        return None
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def _cont_token_recognized(token: str) -> bool:
+    if token.lower() in _CONT_FIXED_TOKENS:
+        return True
+    return bool(
+        _CONT_WINDOWS_RE.match(token)
+        or _CONT_OVERLAP_RE.match(token)
+        or _CONT_FADE_RE.match(token)
+    )
+
+
+def pasted_cont_windows(params: dict) -> int | None:
+    """Restore continuation 'Windows' clamped to 1..MAX_WINDOWS, defaulting to 1 on H3 Video."""
+    from . import extend
+
+    if _is_still_params(params):
+        return None
+    tokens = _cont_tokens(params)
+    if tokens is None:
+        return 1 if "H3 Frames" in params else None
+    if not tokens or not any(_cont_token_recognized(tok) for tok in tokens):
+        return None
+    for tok in tokens:
+        match = _CONT_WINDOWS_RE.match(tok)
+        if match:
+            try:
+                windows = int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+            return min(extend.MAX_WINDOWS, max(1, windows))
+    return 1
+
+
+def pasted_cont_overlap(params: dict) -> str | None:
+    """Restore continuation 'Overlap' dropdown label matching `extend.OVERLAP_CHOICES`."""
+    from . import extend
+
+    tokens = _cont_tokens(params)
+    if not tokens:
+        return None
+    for tok in tokens:
+        match = _CONT_OVERLAP_RE.match(tok)
+        if match:
+            try:
+                frames = int(match.group(1))
+            except (TypeError, ValueError):
+                return None
+            if frames in extend.OVERLAP_CHOICES:
+                return extend.overlap_label(frames)
+            return None
+    return None
+
+
+def pasted_cont_crossfade(params: dict) -> int | None:
+    """Restore continuation 'Crossfade' clamped to 0..parsed_overlap_or_default (0 when overlap lacks fade)."""
+    from . import extend
+
+    tokens = _cont_tokens(params)
+    if not tokens:
+        return None
+    saw_overlap = False
+    overlap_frames = extend.DEFAULT_OVERLAP_FRAMES
+    fade_frames: int | None = None
+    for tok in tokens:
+        ov_match = _CONT_OVERLAP_RE.match(tok)
+        if ov_match:
+            try:
+                parsed_ov = int(ov_match.group(1))
+            except (TypeError, ValueError):
+                parsed_ov = -1
+            if parsed_ov in extend.OVERLAP_CHOICES:
+                saw_overlap = True
+                overlap_frames = parsed_ov
+            continue
+        fade_match = _CONT_FADE_RE.match(tok)
+        if fade_match:
+            try:
+                fade_frames = int(fade_match.group(1))
+            except (TypeError, ValueError):
+                return None
+            continue
+        if tok.lower().startswith("fade "):
+            return None
+    if fade_frames is not None:
+        return min(overlap_frames, max(0, fade_frames))
+    if saw_overlap:
+        return 0
     return None
 
 

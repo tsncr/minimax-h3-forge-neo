@@ -17,6 +17,7 @@ from . import (
     frame_line,
     infotext,
     keyframes,
+    recent_latents,
     references,
     temporal_desmear,
     video_hires,
@@ -1731,6 +1732,11 @@ def _finalize_continuation_checkpoints(
                     window_index=saved_window_index, total_frames=total_frames,
                 )
                 processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
+
+    if saved_latent:
+        recent_latents.record_saved(saved_latent, is_full=False)
+    if saved_full_latent:
+        recent_latents.record_saved(saved_full_latent, is_full=True)
 
     return saved_latent, saved_full_latent
 

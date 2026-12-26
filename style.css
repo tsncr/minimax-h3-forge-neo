@@ -326,3 +326,42 @@
     white-space: nowrap;
     pointer-events: none;
 }
+
+.h3-prompt-bar .h3-quick-route:not(.hide):not(.hidden):not([hidden]) {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    padding-top: 5px;
+    border-top: 1px dashed var(--border-color-primary, rgba(128, 128, 128, 0.2));
+}
+
+.h3-prompt-bar .h3-quick-route-picker {
+    flex: 1 1 200px;
+    min-width: 180px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+}
+
+.h3-prompt-bar .h3-quick-route-picker .wrap {
+    min-height: 28px;
+}
+
+.h3-prompt-bar .h3-quick-route-btn {
+    flex: 0 0 auto;
+    min-width: 0;
+    padding: 3px 8px;
+    font-size: 11px;
+    line-height: 1.25;
+    white-space: nowrap;
+}
+
+.h3-prompt-bar .h3-quick-route-refresh {
+    padding: 3px 7px;
+}
+
+.h3-prompt-bar .h3-quick-route-status {
+    color: var(--body-text-color-subdued, #6b7280);
+}

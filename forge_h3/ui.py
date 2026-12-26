@@ -25,6 +25,7 @@ from .models import ROLE_LABELS, inspect_model
 from .ui_accel import AccelFields
 from .ui_continuation import ContinuationFields
 from .ui_media import MediaFields
+from .ui_quick_route import QuickRouteFields
 from .ui_state import frame_view, mode_text, preset_frame_view
 from .upscale import MAX_SCALE as MAX_UPSCALE
 from .upscale import OFF as UPSCALE_OFF
@@ -121,7 +122,7 @@ def _preset_allows_h3_video(preset_value) -> bool:
     return arch in ("", "all", H3_PRESET)
 
 
-class Panel(MediaFields, ContinuationFields, AccelFields):
+class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
     def __init__(self, is_img2img):
         self.tab = "img2img" if is_img2img else "txt2img"
         self.is_img2img = is_img2img
@@ -138,6 +139,7 @@ class Panel(MediaFields, ContinuationFields, AccelFields):
                                              label=None, elem_id=f"{self.tab}_h3_cont_direction")
             start_hidden(self.cont_direction)
         self.continuation_prompt_bar(is_img2img, start_hidden)
+        self.quick_route_bar_row(start_hidden)
         with gr.Accordion("MiniMax H3", open=False, visible=False, elem_id=f"{self.tab}_h3_panel") as self.accordion:
             start_hidden(self.accordion)
             # what the inputs make with the selected checkpoint, and how long it is (describe)
@@ -251,6 +253,15 @@ class Panel(MediaFields, ContinuationFields, AccelFields):
             (self.upscaler, lambda d: infotext.pasted_upscaler(d, upscaler_names())),
             (self.upscale_by, lambda d: infotext.pasted_upscale_by(d, MAX_UPSCALE)),
             (self.hires_scale, infotext.pasted_hires_scale),
+            (self.hires_refiner, infotext.pasted_hires_refiner),
+            (self.hires_steps, infotext.pasted_hires_steps),
+            (self.hires_strength, infotext.pasted_hires_strength),
+            (self.desmear_mode, infotext.pasted_desmear_mode),
+            (self.desmear_steps, infotext.pasted_desmear_steps),
+            (self.desmear_48fps, infotext.pasted_desmear_48fps),
+            (self.cont_windows, infotext.pasted_cont_windows),
+            (self.cont_overlap, infotext.pasted_cont_overlap),
+            (self.cont_crossfade, infotext.pasted_cont_crossfade),
             (self.attention_mode, infotext.pasted_attention_mode),
         ]
 
@@ -442,6 +453,7 @@ class Panel(MediaFields, ContinuationFields, AccelFields):
             native[0], COMPONENTS, _preset_allows_h3_video
         )
         accel_kw = self.bind_accel(native[0], COMPONENTS)
+        self.bind_quick_route()
         self._update_preset_bar = update_preset_bar
         self._preset_bound = False
 
