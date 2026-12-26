@@ -432,6 +432,9 @@ def _hook_taesd() -> None:
         generation = getattr(shared.sd_model, "generation", None)
         return generation.shapes if generation is not None else None
 
+    def preview_grid():
+        return getattr(shared.opts, taeh3.LIVE_PREVIEW_GRID_SETTING, taeh3.DEFAULT_PREVIEW_GRID)
+
     def decoder_model():
         if not getattr(shared.sd_model, "is_h3", False):
             return original()
@@ -440,7 +443,7 @@ def _hook_taesd() -> None:
             path = taeh3.path_in(os.path.join(paths_internal.models_path, "VAE-taesd"))
             try:
                 sd_vae_taesd.download_model(path, taeh3.URL)
-                cache["decoder"] = taeh3.load(path, shapes, devices.device)
+                cache["decoder"] = taeh3.load(path, shapes, devices.device, grid_of=preview_grid)
             except Exception as e:
                 logger.warning(f"[MiniMax H3] taeh3 preview unavailable, using the RGB preview: {e}")
         return cache["decoder"]

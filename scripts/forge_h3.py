@@ -139,6 +139,21 @@ def settings():
                                              section=section, infotext=lcm.S_NOISE_END_INFOTEXT)
                            .info("H3-Image LCM sampler: the same at the last step that adds noise; the steps between "
                                  "run linearly from first to last. Set both alike for a flat scale"))
+    from forge_h3.native import taeh3
+    shared.opts.add_option(
+        taeh3.LIVE_PREVIEW_GRID_SETTING,
+        shared.OptionInfo(
+            taeh3.DEFAULT_PREVIEW_GRID,
+            "[H3] Live preview layout",
+            gr.Radio,
+            {"choices": list(taeh3.PREVIEW_GRID_CHOICES)},
+            section=section,
+        ).info(
+            "video live preview contact sheet when Settings > Live previews > Live preview method is TAESD "
+            "(2x2 or 2x3 evenly spaced frames from start to end, decoded chunk-by-chunk at constant VRAM; "
+            "still images always show a single frame)"
+        ),
+    )
     if REFORGE:
         reforge.add_settings(section)
 
