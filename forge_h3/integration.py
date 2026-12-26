@@ -83,6 +83,8 @@ PANEL_ANCHORS = slice(40, 45)
 PANEL_ACCEL = slice(45, 57)
 # then Save full stitched latent (.h3full.safetensors) checkbox (ui_continuation.py), default True
 PANEL_CONT_SAVE_FULL = 57
+# then Override LoRAs from prompt checkbox (ui_accel.py), default False
+PANEL_HIRES_OVERRIDE_LORAS = 58
 # img2img Resize mode "Just resize (latent upscale)": it would interpolate the placeholder latent
 LATENT_UPSCALE = 3
 
@@ -295,8 +297,9 @@ def panel_accel(values) -> dict:
     attn = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     if attn not in veda_bridge.ATTN_CHOICES:
         attn = veda_bridge.ATTN_DEFAULT
+    override_loras = len(values) > PANEL_HIRES_OVERRIDE_LORAS and bool(values[PANEL_HIRES_OVERRIDE_LORAS])
     vh = video_hires.parse_settings(
-        (hires_scale, hires_refiner, hires_steps, hires_strength, hires_keep_audio, hires_source_latent)
+        (hires_scale, hires_refiner, hires_steps, hires_strength, hires_keep_audio, hires_source_latent, override_loras)
     )
     veda_opts = veda_bridge.VedaOptions(
         video_sparsity=str(veda_sparsity or "trained"),
@@ -624,7 +627,11 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
                 f"{len(vh_windows)} planned window(s)."
             )
             continuation = dc_replace(continuation, windows=1)
-        vh_prompts = video_hires.resolve_from_latent_prompts(raw_prompt, vh_windows)
+        if video_hires_settings.override_loras:
+            print("[MiniMax H3] From latent: overriding latent LoRAs with prompt box LoRAs")
+        vh_prompts = video_hires.resolve_from_latent_prompts(
+            raw_prompt, vh_windows, override_loras=video_hires_settings.override_loras
+        )
         p.prompt = vh_prompts[0]
         if getattr(p, "all_prompts", None):
             p.all_prompts = [vh_prompts[0] for _ in p.all_prompts]

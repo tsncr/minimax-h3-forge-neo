@@ -330,6 +330,54 @@ def split_inline_prompts(prompt: str | None) -> list[str]:
     return [part.strip() for part in PROMPT_SEPARATOR.split(prompt) if part.strip()]
 
 
+LORA_TAG_RE = re.compile(r"<(?:lora|lyco):[^>]+>", re.IGNORECASE)
+
+
+def _lora_tag_key(tag: str) -> str:
+    """Return the lowercased LoRA name (second ':'-delimited field) for deduplication."""
+    inner = tag[1:-1] if tag.startswith("<") and tag.endswith(">") else tag
+    parts = inner.split(":")
+    return parts[1].strip().lower() if len(parts) >= 2 else inner.strip().lower()
+
+
+def extract_lora_tags(prompt: str | None) -> list[str]:
+    """Extract deduplicated <lora:...>/<lyco:...> tags in first-seen key order (later tag wins)."""
+    if not prompt:
+        return []
+    ordered: dict[str, str] = {}
+    for match in LORA_TAG_RE.finditer(prompt):
+        tag = match.group(0).strip()
+        key = _lora_tag_key(tag)
+        if key:
+            ordered[key] = tag
+    return list(ordered.values())
+
+
+def strip_lora_tags(prompt: str | None) -> str:
+    """Remove <lora:...>/<lyco:...> tags while preserving newlines, blank lines, and H3 tags like <Picture 1>."""
+    if not prompt:
+        return ""
+    stripped = LORA_TAG_RE.sub("", prompt)
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in stripped.splitlines()]
+    return "\n".join(lines).strip()
+
+
+def merge_lora_tags(latent_tags: list[str], prompt_tags: list[str], *, override: bool = False) -> list[str]:
+    """Combine latent and prompt LoRA tags; override=True ignores latent_tags completely."""
+    if override:
+        return extract_lora_tags(" ".join(prompt_tags))
+    return extract_lora_tags(" ".join([*latent_tags, *prompt_tags]))
+
+
+def prepend_lora_tags(tags: list[str], text: str) -> str:
+    """Prepend LoRA tags cleanly before scene prompt text without stray whitespace."""
+    tag_str = " ".join(tag.strip() for tag in tags if tag and tag.strip())
+    body = (text or "").strip()
+    if tag_str and body:
+        return f"{tag_str} {body}"
+    return tag_str or body
+
+
 def resolve_inline_prompts(settings: "ContinuationSettings", main_prompt: str | None) -> tuple["ContinuationSettings", str, bool]:
     """If the user put '---' window separators directly in the main prompt (and left Next window prompts empty),
     split Window 1 out as the main prompt and promote Windows 2+ into ContinuationSettings.

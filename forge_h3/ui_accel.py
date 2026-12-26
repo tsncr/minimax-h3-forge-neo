@@ -58,6 +58,17 @@ class AccelFields:
             elem_id=f"{self.tab}_h3_hires_source_latent",
         )
         start_hidden(self.hires_source_latent)
+        self.hires_override_loras = gr.Checkbox(
+            value=False,
+            label="Override LoRAs from prompt",
+            info=(
+                "Ignore LoRA tags saved in the latent and use only <lora:...> tags in the prompt box "
+                "(leave box empty for base model; stored per-window prompts are still restored)."
+            ),
+            visible=False,
+            elem_id=f"{self.tab}_h3_hires_override_loras",
+        )
+        start_hidden(self.hires_override_loras)
         self.accel_status = gr.Markdown(
             "",
             visible=False,
@@ -192,6 +203,7 @@ class AccelFields:
             hires_steps,
             hires_strength,
             hires_source_latent,
+            hires_override_loras,
             frames,
             width,
             height,
@@ -207,7 +219,15 @@ class AccelFields:
             saved = saved or {}
             mode = saved.get("mode", "fl2va")
             settings = video_hires.parse_settings(
-                (hires_scale, hires_refiner, hires_steps, hires_strength, True, hires_source_latent)
+                (
+                    hires_scale,
+                    hires_refiner,
+                    hires_steps,
+                    hires_strength,
+                    True,
+                    hires_source_latent,
+                    hires_override_loras,
+                )
             )
             lora_found, lora_note = regen_lora_status()
             has_start_latent = str(start_mode or "") == extend.ANCHOR_LATENT
@@ -249,6 +269,7 @@ class AccelFields:
                 gr.update(value=text, visible=bool(text)),
                 gr.update(value=lora_note, visible=bool(lora_note)),
                 gr.update(visible=settings.is_from_latent),
+                gr.update(visible=settings.is_from_latent),
             )
 
         def on_refiner_change(refiner):
@@ -262,6 +283,7 @@ class AccelFields:
             self.hires_steps,
             self.hires_strength,
             self.hires_source_latent,
+            self.hires_override_loras,
             native_frames,
             width_comp if width_comp is not None else gr.State(0),
             height_comp if height_comp is not None else gr.State(0),
@@ -274,7 +296,12 @@ class AccelFields:
             self.cont_to,
             self.cont_overlap,
         ]
-        accel_outputs = [self.accel_status, self.hires_lora_note, self.hires_source_latent]
+        accel_outputs = [
+            self.accel_status,
+            self.hires_lora_note,
+            self.hires_source_latent,
+            self.hires_override_loras,
+        ]
         accel_kw = dict(
             fn=update_accel_status,
             inputs=accel_inputs,
@@ -295,6 +322,7 @@ class AccelFields:
             self.hires_steps,
             self.hires_strength,
             self.hires_source_latent,
+            self.hires_override_loras,
             native_frames,
             self.control_video,
             self.guide_video,

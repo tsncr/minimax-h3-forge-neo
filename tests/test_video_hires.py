@@ -480,7 +480,29 @@ class FromLatentTests(unittest.TestCase):
         self.assertTrue(s.is_from_latent)
         self.assertTrue(s.active)
         self.assertEqual(s.source_latent, "/tmp/a.h3full.safetensors")
+        self.assertFalse(s.override_loras)
         self.assertTrue(s.label().startswith("From latent,"))
+
+        s_ovr = video_hires.parse_settings(
+            (
+                video_hires.SCALE_FROM_LATENT,
+                video_hires.REFINER_CURRENT,
+                2,
+                0.55,
+                True,
+                {"path": "/tmp/a.h3full.safetensors"},
+                True,
+            )
+        )
+        self.assertTrue(s_ovr.override_loras)
+
+        from forge_h3 import integration
+
+        values = [None] * (integration.PANEL_HIRES_OVERRIDE_LORAS + 1)
+        values[integration.PANEL_ACCEL.start] = video_hires.SCALE_FROM_LATENT
+        values[integration.PANEL_HIRES_OVERRIDE_LORAS] = True
+        self.assertTrue(integration.panel_accel(values)["video_hires"].override_loras)
+        self.assertFalse(integration.panel_accel(values[:-1])["video_hires"].override_loras)
 
     def test_plan_windows_single_multi_and_auto_chunking(self):
         # Single window fitting within token budget (90f @ 1664x1152 and 124f @ 1280x768)
@@ -770,6 +792,239 @@ class FromLatentTests(unittest.TestCase):
                 self.assertTrue(full_ckpt.exists())
                 self.assertTrue(extend.inspect_checkpoint(full_ckpt).is_full)
                 self.assertEqual(extend.inspect_checkpoint(ckpt).window_specs[0]["prompt"], "p2")
+
+    def test_lora_tag_helpers_preserve_h3_tags_and_multiline_structure(self):
+        raw = (
+            "<lora:8step:1> <Picture 1> enters the room.\n\n"
+            "<d>Hello there!</d> <lyco:styleA:0.6> <lora:8step:0.5>"
+        )
+        self.assertEqual(
+            extend.extract_lora_tags(raw),
+            ["<lora:8step:0.5>", "<lyco:styleA:0.6>"],
+        )
+        self.assertEqual(
+            extend.strip_lora_tags(raw),
+            "<Picture 1> enters the room.\n\n<d>Hello there!</d>",
+        )
+        self.assertEqual(
+            extend.prepend_lora_tags(["<lora:charA:0.8>"], "<Picture 1> runs."),
+            "<lora:charA:0.8> <Picture 1> runs.",
+        )
+
+    def test_resolve_from_latent_prompts_lora_aware(self):
+        wins = [
+            video_hires.LatentUpscaleWindow(
+                0, 37, 124, 0, "<lora:8step:1> <lora:charA:0.8> first shot", 1
+            ),
+            video_hires.LatentUpscaleWindow(30, 67, 124, 22, "second shot", 2),
+        ]
+        # override_loras=False + empty box preserves latent LoRAs on Window 1, strips from Window 2+
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts("", wins, override_loras=False),
+            ["<lora:8step:1> <lora:charA:0.8> first shot", "second shot"],
+        )
+        # override_loras=True + empty box strips all latent LoRAs while restoring all window prompts
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts("", wins, override_loras=True),
+            ["first shot", "second shot"],
+        )
+        # override_loras=True + LoRA-only prompt box keeps only prompt LoRAs and restores all prompts
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts(
+                "<lora:charA:0.8> <lora:styleB:0.6>", wins, override_loras=True
+            ),
+            ["<lora:charA:0.8> <lora:styleB:0.6> first shot", "second shot"],
+        )
+        # override_loras=False + LoRA-only prompt box merges new tags and updates weights in place
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts(
+                "<lora:extra:0.5> <lora:charA:0.4>", wins, override_loras=False
+            ),
+            ["<lora:8step:1> <lora:charA:0.4> <lora:extra:0.5> first shot", "second shot"],
+        )
+        # Pasted Window 1 (via ↙️) with <lora:8step:1> deleted still restores Window 2+ cleanly
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts(
+                "<lora:charA:0.8> first shot", wins, override_loras=False
+            ),
+            ["<lora:charA:0.8> first shot", "second shot"],
+        )
+        # Inline --- puts prompt LoRAs on Window 1 only and strips them from Window 2+
+        self.assertEqual(
+            video_hires.resolve_from_latent_prompts(
+                "<lora:s:0.7> A\n---\n<lora:extra:1> B", wins, override_loras=False
+            ),
+            ["<lora:s:0.7> <lora:extra:1> A", "B"],
+        )
+        # Status line reports LoRAs: prompt only when override_loras=True
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT, override_loras=True
+        )
+        summary, _warnings = video_hires.format_status_line(settings, 124, 1024, 640)
+        self.assertIn("LoRAs: prompt only", summary)
+
+    def test_encode_window_conditioning_strips_lora_tags(self):
+        from forge_h3 import continuation_runner
+
+        seen = []
+
+        class FakeEngine:
+            def get_learned_conditioning(self, prompts):
+                seen.extend(prompts)
+                return prompts
+
+        p = types.SimpleNamespace(steps=8)
+        with patch.dict(sys.modules, {"modules": types.ModuleType("modules")}):
+            continuation_runner.encode_window_conditioning(
+                p, FakeEngine(), "<lora:8step:1> <Picture 1> waves <d>hi</d>"
+            )
+        self.assertEqual(seen, ["<Picture 1> waves <d>hi</d>"])
+
+    def test_run_from_latent_windows_skips_reencode_on_auto_chunked_subwindows(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        chunk_wins = [
+            video_hires.LatentUpscaleWindow(0, 12, 39, 0, "<lora:8step:1> shot 1", 1),
+            video_hires.LatentUpscaleWindow(5, 17, 39, 22, "<lora:8step:1> shot 1", 1),
+            video_hires.LatentUpscaleWindow(10, 22, 39, 22, "<lora:8step:1> shot 1", 1),
+        ]
+        resolved = video_hires.resolve_from_latent_prompts("", chunk_wins, override_loras=False)
+        self.assertEqual(resolved, ["<lora:8step:1> shot 1", "shot 1", "shot 1"])
+
+        class ChunkEngine:
+            def __init__(self):
+                self.unet = object()
+                self.forge_objects = types.SimpleNamespace(unet=self.unet)
+                self.video_shift = 12.0
+                self.audio_shift = 12.0
+                self.first_frame = None
+                self.last_frame = None
+                self.guide = None
+                self.guide_latents = None
+                self.capture_latents = False
+                self.generation = types.SimpleNamespace(
+                    seed=1,
+                    shapes=types.SimpleNamespace(
+                        video=(1, 24, 12, 16, 16),
+                        video_size=24 * 12 * 16 * 16,
+                        audio=(1, 32, 2, 65),
+                        pack=lambda v, a: torch.zeros(1, 1, 1, 1),
+                    ),
+                    video_latent=torch.zeros(1, 24, 12, 16, 16),
+                    audio_latent=torch.zeros(1, 32, 2, 65),
+                    frames=torch.zeros(39, 3, 256, 256),
+                    waveform=torch.zeros(2, round(39 / 24 * 32000)),
+                    pinned_audio=None,
+                    audio_scale=1.0,
+                    veda=None,
+                )
+
+            def set_guide(self, g):
+                self.guide = g
+
+            def set_guide_latents(self, gl):
+                self.guide_latents = gl
+
+            def set_capture_latents(self, flag):
+                self.capture_latents = flag
+
+            def set_flow_shifts(self, v, a):
+                self.video_shift, self.audio_shift = v, a
+
+            def prepare(self, _f, _w, _h, seed):
+                self.generation.seed = seed
+                return (1, 1, 1, 1)
+
+            def decode_first_stage(self, _x):
+                self.generation.video_latent = torch.zeros(1, 24, 12, 16, 16)
+                self.generation.audio_latent = torch.zeros(1, 32, 2, 65)
+
+        class DummySampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        class DummyRNG:
+            def __init__(self, shape, *_a, **_k):
+                self.shape = shape
+
+            def next(self):
+                return torch.zeros(self.shape)
+
+        fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
+        fake_rng = types.SimpleNamespace(ImageRNG=DummyRNG)
+        fake_sd_samplers = types.SimpleNamespace(create_sampler=lambda _n, _e: DummySampler())
+        fake_modules = types.SimpleNamespace(shared=fake_shared, rng=fake_rng, sd_samplers=fake_sd_samplers)
+        fake_patches = types.SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+
+        src_state = extend.ContinuationState(
+            path=Path("full.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 22, 8, 8),
+            audio_latent=torch.zeros(1, 32, 2, 120),
+            frames=extend.pixel_frames(22),
+            width=128,
+            height=128,
+            seed=1,
+            is_full=True,
+        )
+        req = types.SimpleNamespace(width=256, height=256, frames=39, include_audio=True)
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
+        )
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt=resolved[0],
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 1), "cond", "uc"),
+                "kwargs": {},
+            },
+        )
+        encode_calls = []
+        with patch.dict(
+            sys.modules,
+            {
+                "modules": fake_modules,
+                "modules.shared": fake_shared,
+                "modules.rng": fake_rng,
+                "modules.sd_samplers": fake_sd_samplers,
+                "forge_h3.native.patches": fake_patches,
+            },
+        ), patch.object(
+            video_hires.detail,
+            "upscale_latent",
+            side_effect=lambda lat, h, w, _p: torch.full((lat.shape[0], lat.shape[1], lat.shape[2], h, w), 1.0),
+        ), patch(
+            "forge_h3.continuation_runner.encode_window_conditioning",
+            side_effect=lambda _p, _e, prompt, **_k: encode_calls.append(prompt) or "cond2",
+        ), tempfile.TemporaryDirectory() as tmp:
+            res = video_hires.run_from_latent_windows(
+                p,
+                req,
+                settings,
+                ChunkEngine(),
+                source_state=src_state,
+                windows=chunk_wins,
+                prompts=resolved,
+                first_frames=np.zeros((39, 256, 256, 3), dtype=np.uint8),
+                first_audio=np.zeros((2, round(39 / 24 * 32000)), dtype=np.float32),
+                first_video_latent=torch.zeros(1, 24, 12, 16, 16),
+                first_audio_latent=torch.zeros(1, 32, 2, 65),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / f"out{extend.SUFFIX}",
+                full_checkpoint_path=Path(tmp) / f"out{extend.FULL_SUFFIX}",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+            )
+            self.assertEqual(res[7], 3)
+            self.assertEqual(encode_calls, [])
 
 
 if __name__ == "__main__":

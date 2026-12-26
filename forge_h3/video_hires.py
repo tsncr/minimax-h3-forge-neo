@@ -61,6 +61,7 @@ class VideoHiresSettings:
     strength: float = DEFAULT_STRENGTH_CURRENT
     keep_audio: bool = True
     source_latent: str = ""
+    override_loras: bool = False
 
     @property
     def is_from_latent(self) -> bool:
@@ -80,9 +81,17 @@ def default_strength_for(refiner: str) -> float:
 
 
 def parse_settings(values) -> VideoHiresSettings:
-    """Parse UI/API 2-stage settings `(scale, refiner, steps, strength, keep_audio[, source_latent])`."""
-    padded = (list(values) + [None] * 6)[:6]
-    scale_raw, refiner_raw, steps_raw, strength_raw, keep_audio_raw, source_latent_raw = padded
+    """Parse UI/API 2-stage settings `(scale, refiner, steps, strength, keep_audio[, source_latent[, override_loras]])`."""
+    padded = (list(values) + [None] * 7)[:7]
+    (
+        scale_raw,
+        refiner_raw,
+        steps_raw,
+        strength_raw,
+        keep_audio_raw,
+        source_latent_raw,
+        override_loras_raw,
+    ) = padded
     scale = str(scale_raw or SCALE_OFF)
     if scale not in SCALE_CHOICES:
         scale = SCALE_OFF
@@ -101,6 +110,7 @@ def parse_settings(values) -> VideoHiresSettings:
     strength = max(MIN_STRENGTH, min(MAX_STRENGTH, strength))
     keep_audio = True if keep_audio_raw is None else bool(keep_audio_raw)
     source_latent = extend.extract_file_path(source_latent_raw)
+    override_loras = bool(override_loras_raw)
     return VideoHiresSettings(
         scale=scale,
         refiner=refiner,
@@ -108,6 +118,7 @@ def parse_settings(values) -> VideoHiresSettings:
         strength=strength,
         keep_audio=keep_audio,
         source_latent=source_latent,
+        override_loras=override_loras,
     )
 
 
@@ -396,30 +407,47 @@ def plan_latent_upscale_windows(
     return planned
 
 
-def resolve_from_latent_prompts(main_prompt: str, windows: list[LatentUpscaleWindow]) -> list[str]:
-    """Resolve per-window prompts for From latent mode (supports ---, empty restore, and pasted Window 1)."""
+def resolve_from_latent_prompts(
+    main_prompt: str,
+    windows: list[LatentUpscaleWindow],
+    *,
+    override_loras: bool = False,
+) -> list[str]:
+    """Resolve per-window prompts for From latent mode (LoRA-aware, supports ---, empty restore, and Window 1)."""
     if not windows:
         return [main_prompt or ""]
+    prompt_tags = extend.extract_lora_tags(main_prompt)
+    prompt_text = extend.strip_lora_tags(main_prompt)
+
     inline = extend.split_inline_prompts(main_prompt)
     if len(inline) > 1:
-        out: list[str] = []
-        for idx in range(len(windows)):
-            out.append(inline[idx] if idx < len(inline) else out[-1])
-        return out
-    stripped = (main_prompt or "").strip()
-    has_stored = any(w.prompt.strip() for w in windows)
-    if not stripped and has_stored:
-        out = []
-        last = ""
-        for w in windows:
-            chosen = w.prompt.strip() or last
-            out.append(chosen)
-            if chosen:
-                last = chosen
-        return out
-    if len(windows) > 1 and windows[0].prompt.strip() and stripped == windows[0].prompt.strip():
-        return [w.prompt.strip() or main_prompt for w in windows]
-    return [main_prompt or ""] * len(windows)
+        texts = [
+            extend.strip_lora_tags(inline[idx] if idx < len(inline) else inline[-1])
+            for idx in range(len(windows))
+        ]
+        return [extend.prepend_lora_tags(prompt_tags, texts[0]), *texts[1:]]
+
+    latent_tags = extend.extract_lora_tags(" ".join(w.prompt for w in windows if w.prompt))
+    raw_stored_texts = [extend.strip_lora_tags(w.prompt) for w in windows]
+    has_stored_text = any(raw_stored_texts)
+    stored_texts: list[str] = []
+    last = ""
+    for text in raw_stored_texts:
+        chosen = text or last
+        stored_texts.append(chosen)
+        if chosen:
+            last = chosen
+
+    if not prompt_text:
+        active_tags = extend.merge_lora_tags(latent_tags, prompt_tags, override=override_loras)
+        if has_stored_text:
+            return [extend.prepend_lora_tags(active_tags, stored_texts[0]), *stored_texts[1:]]
+        return [extend.prepend_lora_tags(active_tags, ""), *([""] * (len(windows) - 1))]
+
+    if has_stored_text and raw_stored_texts[0] and prompt_text == raw_stored_texts[0]:
+        return [extend.prepend_lora_tags(prompt_tags, stored_texts[0]), *stored_texts[1:]]
+
+    return [extend.prepend_lora_tags(prompt_tags, prompt_text), *([prompt_text] * (len(windows) - 1))]
 
 
 def slice_source_audio_latent(audio_latent: torch.Tensor | None, start_lat: int,
@@ -503,6 +531,8 @@ def format_status_line(
                     parts.append("same size — will refine without spatial upscale")
             except H3Error as exc:
                 warnings.append(str(exc))
+        if settings.override_loras:
+            parts.append("LoRAs: prompt only")
         if has_control:
             warnings.append("2-Stage is not compatible with Fun ControlNet")
         if has_guide:
@@ -1018,7 +1048,7 @@ def run_from_latent_windows(
     cont_source = getattr(p, "h3_continuation_source", None)
     continuation = getattr(p, "h3_continuation", None)
     base_window_index = cont_source.window_index if cont_source is not None else 0
-    prev_prompt = prompts[0]
+    prev_prompt_text = extend.strip_lora_tags(prompts[0])
     prev_has_first = engine.first_frame is not None
     prev_has_last = engine.last_frame is not None
     orig_guide = getattr(engine, "guide", None)
@@ -1053,6 +1083,7 @@ def run_from_latent_windows(
             win = windows[idx]
             is_last = idx == len(windows) - 1
             win_prompt = prompts[idx]
+            win_prompt_text = extend.strip_lora_tags(win_prompt)
             win_seed = int(win.seed) if win.seed else (base_seed + idx)
             if base_unet is not None:
                 engine.forge_objects.unet = base_unet
@@ -1072,13 +1103,13 @@ def run_from_latent_windows(
             has_first = engine.first_frame is not None
             has_last = engine.last_frame is not None
             images_changed = has_first != prev_has_first or has_last != prev_has_last
-            if win_prompt != prev_prompt or images_changed:
-                cur_c = continuation_runner.encode_window_conditioning(p, engine, win_prompt, negative=False)
+            if win_prompt_text != prev_prompt_text or images_changed:
+                cur_c = continuation_runner.encode_window_conditioning(p, engine, win_prompt_text, negative=False)
                 if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
                     cur_uc = continuation_runner.encode_window_conditioning(
                         p, engine, getattr(p, "negative_prompt", ""), negative=True
                     )
-                prev_prompt, prev_has_first, prev_has_last = win_prompt, has_first, has_last
+                prev_prompt_text, prev_has_first, prev_has_last = win_prompt_text, has_first, has_last
 
             win_video = source_state.video_latent[:, :, win.start_lat:win.end_lat]
             win_audio = slice_source_audio_latent(source_state.audio_latent, win.start_lat, win.frames)

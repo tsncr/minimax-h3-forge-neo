@@ -160,14 +160,15 @@ def waveform_to_numpy(waveform):
 
 def encode_window_conditioning(p, engine, prompt: str, *, negative: bool = False):
     """Encode a continuation window prompt with Forge's SdConditioning negative flag preserved."""
+    clean_prompt = extend.strip_lora_tags(prompt)
     try:
         from modules import prompt_parser
     except ImportError:
-        return engine.get_learned_conditioning([prompt])
+        return engine.get_learned_conditioning([clean_prompt])
     prompts = (
-        prompt_parser.SdConditioning([prompt], is_negative_prompt=negative)
+        prompt_parser.SdConditioning([clean_prompt], is_negative_prompt=negative)
         if hasattr(prompt_parser, "SdConditioning")
-        else [prompt]
+        else [clean_prompt]
     )
     if negative:
         return prompt_parser.get_learned_conditioning(engine, prompts, p.steps)
