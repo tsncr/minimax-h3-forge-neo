@@ -19,6 +19,7 @@ from . import (
     keyframes,
     recent_latents,
     references,
+    spot_repair,
     temporal_desmear,
     video_hires,
     video_save,
@@ -537,6 +538,9 @@ def _reset_h3_processing_state(p, attention_mode, veda_options) -> None:
     p.h3_video_hires_prompts = None
     p.h3_desmear = None
     p.h3_desmear_model = None
+    p.h3_spot_repair_job = None
+    p.h3_spot_repair_saved = None
+    p.h3_sr_bridge_pinned = False
     p.h3_continuation_full_result = None
     p.h3_attention_mode = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     p.h3_veda_options = veda_options
@@ -1036,6 +1040,42 @@ def _use_h3_image_sampling(p, engine):
             print(f"[MiniMax H3] {size}")
 
 
+def _clear_bridge_bg_lock(p) -> None:
+    if not getattr(p, "h3_sr_bridge_pinned", False):
+        return
+    engine = getattr(p, "sd_model", None)
+    generation = getattr(engine, "generation", None)
+    if generation is not None:
+        generation.pinned_video = None
+        generation.video_denoise_mask = None
+    p.h3_sr_bridge_pinned = False
+
+
+def _apply_bridge_bg_lock(p, engine, job, continuation) -> None:
+    cont_source = getattr(p, "h3_continuation_source", None)
+    end_source = getattr(p, "h3_continuation_end_source", None)
+    generation = getattr(engine, "generation", None)
+    if cont_source is None or end_source is None or generation is None:
+        return
+    spec = job.spec
+    if not spec.keyframes_b64:
+        return
+    first_key = sorted(spec.keyframes_b64.keys(), key=lambda k: int(k) if str(k).isdigit() else 0)[0]
+    raw_mask = spot_repair.decode_mask_b64(spec.keyframes_b64[first_key], job.width, job.height)
+    refined = spot_repair.apply_spatial_refinement(
+        raw_mask, grow_px=spec.grow_px, feather_px=spec.feather_px, invert=spec.invert
+    )
+    target_lat_t = int(generation.shapes.video[2])
+    ov_lat_t = extend.overlap_latent_t(continuation.overlap_frames)
+    pinned_v, denoise_m = spot_repair.build_bridge_bg_lock_tensors(
+        cont_source.video_latent, end_source.video_latent, target_lat_t, ov_lat_t, refined
+    )
+    generation.pinned_video = pinned_v
+    generation.video_denoise_mask = denoise_m
+    p.h3_sr_bridge_pinned = True
+    p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(job)
+
+
 def before_sampling(p, noise):
     import torch
 
@@ -1044,6 +1084,7 @@ def before_sampling(p, noise):
     if request is None:
         return
     from modules import rng
+    spot_repair.courtesy_offload_sam3()
     if request.first_frame and p.sd_model.first_frame is None:
         error = H3Error("The img2img input image did not reach H3. Set Settings > VAE > VAE for Encoding to Full, "
                         "and check the console for an earlier error.")
@@ -1067,9 +1108,30 @@ def before_sampling(p, noise):
     desmear = getattr(p, "h3_desmear", None)
     desmear_model = getattr(p, "h3_desmear_model", None)
     desmear_active = bool(desmear is not None and desmear.active and desmear_model and request.output == "Video")
+    sr_tab = "img2img" if _is_img2img(p) else "txt2img"
+    sr_job = spot_repair.get_armed_job(sr_tab) if request.output == "Video" else None
+    p.h3_spot_repair_job = sr_job
+    sr_repair_active = bool(sr_job is not None and sr_job.spec.mode == "repair")
     base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
     p.h3_reserve_low_rank_fn = _reserve_low_rank
-    if vh is not None and vh.is_from_latent and request.output == "Video":
+    if sr_repair_active:
+        from modules import shared
+
+        shape = engine.prepare(sr_job.frames, sr_job.width, sr_job.height, int(p.seeds[0]))
+        spot_repair.install_repair_sampler(
+            p,
+            request,
+            sr_job,
+            engine,
+            setup_attention_fn=_set_sparse_attention,
+            reserve_video_fn=_reserve_video,
+            reserve_low_rank_fn=_reserve_low_rank,
+            allowed_roots=allowed_video_roots(shared.opts),
+            ffmpeg=getattr(shared.opts, "h3_ffmpeg_path", ""),
+            relative_paths=use_relative_paths(shared.opts),
+        )
+        p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(sr_job)
+    elif vh is not None and vh.is_from_latent and request.output == "Video":
         vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
         shape = engine.prepare(vh_windows[0].frames, request.width, request.height, int(p.seeds[0]))
         upscaler_path, regen_lora = p.h3_video_hires_files
@@ -1116,11 +1178,20 @@ def before_sampling(p, noise):
                 reserve_video_fn=_reserve_video,
                 reserve_low_rank_fn=_reserve_low_rank,
             )
+    if (
+        not sr_repair_active
+        and sr_job is not None
+        and sr_job.spec.mode == "bridge_bg_lock"
+        and sr_job.spec.lock_background
+        and continuation is not None
+        and continuation.is_bridge
+    ):
+        _apply_bridge_bg_lock(p, engine, sr_job, continuation)
     if detail_pass:
         _start_detail_pass(p, plan, draft)
     elif plan is not None:
         _keep_draft(p)
-    from_latent_active = bool(vh is not None and vh.is_from_latent and request.output == "Video")
+    from_latent_active = sr_repair_active or bool(vh is not None and vh.is_from_latent and request.output == "Video")
     if not from_latent_active:
         _set_sparse_attention(p)
     _add_control(p)
@@ -1476,6 +1547,7 @@ def _finish_veda(p):
 def after_sampling(p):
     from .native import patches
     if getattr(p, "h3_request", None) is not None:
+        _clear_bridge_bg_lock(p)
         _finish_veda(p)
         patches.end_sampling()
 
@@ -1565,6 +1637,7 @@ def postprocess(p, processed):
             return
         _write_video(p, processed, request, generation)
     finally:
+        _clear_bridge_bg_lock(p)
         _finish_veda(p)
         _restore_continuation_sampler(p)
         saved_vh = getattr(p, "h3_video_hires_saved", None)
@@ -1584,6 +1657,8 @@ def postprocess(p, processed):
         p.h3_video_hires_prompts = None
         p.h3_desmear = None
         p.h3_desmear_model = None
+        p.h3_spot_repair_job = None
+        p.h3_spot_repair_saved = None
         engine.release_generation()
 
 
@@ -1801,6 +1876,9 @@ def _write_video_sidecar(
     desmear_cfg = getattr(p, "h3_desmear", None)
     if desmear_cfg is not None and desmear_cfg.active:
         sidecar["temporal_desmear"] = desmear_cfg.label()
+    sr_job = getattr(p, "h3_spot_repair_job", None)
+    if sr_job is not None and sr_job.spec.mode in ("repair", "bridge_bg_lock"):
+        sidecar["spot_repair"] = spot_repair.job_summary(sr_job)
     attn_mode = getattr(p, "h3_attention_mode", veda_bridge.ATTN_DEFAULT)
     if attn_mode != veda_bridge.ATTN_DEFAULT:
         sidecar["attention_mode"] = attn_mode
@@ -1993,6 +2071,10 @@ def _write_video(p, processed, request, generation):
         h3_files.append(saved_latent)
     if saved_full_latent:
         h3_files.append(saved_full_latent)
+    sr_saved = getattr(p, "h3_spot_repair_saved", None)
+    if sr_saved and sr_saved not in h3_files:
+        h3_files.append(sr_saved)
+        processed.comments += f"H3 spot-repair latent saved to {sr_saved}\n"
     processed.h3_video_path = final_video_path
     processed.h3_saved_files = h3_files
     processed.comments += f"H3 video saved to {output}\n"
