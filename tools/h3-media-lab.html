@@ -1,0 +1,3076 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src 'none';">
+<title>MiniMax H3 Media Lab — Offline A/B Studio &amp; Binary Inspector</title>
+<style>
+:root {
+  --bg: #0a0d13;
+  --panel: #111622;
+  --panel-2: #161d2d;
+  --card: #1b2437;
+  --border: #28354f;
+  --border-hi: #3a4d73;
+  --text: #e7eef9;
+  --muted: #8fa3c4;
+  --a-color: #38bdf8;
+  --a-soft: rgba(56, 189, 248, 0.14);
+  --b-color: #fb923c;
+  --b-soft: rgba(251, 146, 60, 0.14);
+  --good: #22c55e;
+  --good-soft: rgba(34, 197, 94, 0.15);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --diff: #f43f5e;
+  --diff-soft: rgba(244, 63, 94, 0.14);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; }
+body { display: flex; flex-direction: column; overflow-x: hidden; }
+
+button, select, input {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+}
+button {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 0.12s, background 0.12s;
+}
+button:hover { border-color: var(--border-hi); background: var(--card); }
+button:active { transform: translateY(0.5px); }
+button.active {
+  background: var(--a-soft);
+  border-color: var(--a-color);
+  color: #bae6fd;
+}
+button.active-b {
+  background: var(--b-soft);
+  border-color: var(--b-color);
+  color: #fed7aa;
+}
+button.active-good {
+  background: var(--good-soft);
+  border-color: var(--good);
+  color: #bbf7d0;
+}
+button.active-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: #fde68a;
+}
+input[type="number"], input[type="text"], input[type="search"] {
+  background: var(--bg);
+}
+input[type="range"] {
+  padding: 0;
+  background: transparent;
+  border: none;
+  accent-color: var(--a-color);
+}
+kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+/* Header */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 13px;
+  letter-spacing: -0.5px;
+  color: #fff;
+}
+.brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--mono);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.pill-good { border-color: rgba(34, 197, 94, 0.45); background: var(--good-soft); color: #86efac; }
+.pill-a { border-color: rgba(56, 189, 248, 0.45); background: var(--a-soft); color: #7dd3fc; }
+.pill-b { border-color: rgba(251, 146, 60, 0.45); background: var(--b-soft); color: #fdba74; }
+.pill-warn { border-color: rgba(245, 158, 11, 0.45); background: var(--warn-soft); color: #fde68a; }
+.pill-diff { border-color: rgba(244, 63, 94, 0.5); background: var(--diff-soft); color: #fda4af; }
+
+.toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.segmented {
+  display: inline-flex;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.segmented button {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 4px 9px;
+  border-radius: 5px;
+}
+.segmented button.active {
+  background: var(--a-soft);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+/* Main workspace */
+.workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 24px;
+  max-width: 1720px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+/* Slot drop bar */
+.slot-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 900px) { .slot-bar { grid-template-columns: 1fr; } }
+
+.drop-card {
+  background: var(--panel);
+  border: 1px dashed var(--border-hi);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.drop-card.slot-a { border-left: 3px solid var(--a-color); }
+.drop-card.slot-b { border-left: 3px solid var(--b-color); }
+.drop-card.drag-over {
+  background: var(--card);
+  border-color: var(--a-color);
+  border-style: solid;
+}
+.drop-info { min-width: 0; flex: 1; }
+.drop-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.drop-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.drop-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.file-input-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Viewport stage */
+.stage-shell {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.viewport-area {
+  position: relative;
+  height: 440px;
+  min-height: 280px;
+  background:
+    radial-gradient(circle at 50% 50%, #141c2c 0%, #090c12 100%);
+  overflow: hidden;
+  user-select: none;
+  cursor: grab;
+}
+.viewport-area.panning { cursor: grabbing; }
+
+.viewport-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+  height: 100%;
+  gap: 2px;
+  background: var(--border);
+}
+.viewport-wipe {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.pane {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #070a0f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.viewport-wipe .pane-a,
+.viewport-wipe .pane-b {
+  position: absolute;
+  inset: 0;
+}
+.viewport-wipe .pane-b {
+  z-index: 2;
+}
+.media-transform {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+  will-change: transform;
+}
+.media-el {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: none;
+  pointer-events: none;
+}
+.media-el.visible { display: block; }
+.pane-empty {
+  text-align: center;
+  color: var(--muted);
+  padding: 18px;
+  max-width: 300px;
+  line-height: 1.5;
+}
+.pane-empty strong { color: var(--text); display: block; margin-bottom: 4px; font-size: 13px; }
+
+.hud-tag {
+  position: absolute;
+  top: 10px;
+  z-index: 4;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(10, 13, 19, 0.82);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.hud-a { left: 10px; border-left: 3px solid var(--a-color); }
+.hud-b { right: 10px; border-left: 3px solid var(--b-color); }
+
+/* Wipe handle */
+.wipe-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #e2e8f0;
+  z-index: 5;
+  display: none;
+  cursor: ew-resize;
+  box-shadow: 0 0 12px rgba(0, 0, 0, 0.8);
+}
+.wipe-divider.visible { display: block; }
+.wipe-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 2px solid #e2e8f0;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--mono);
+  touch-action: none;
+}
+
+/* Transport & 17k+5 scrubber */
+.transport-bar {
+  padding: 10px 14px 12px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.scrubber-wrap {
+  position: relative;
+  padding: 8px 0 18px;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+.scrubber-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.scrubber-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  pointer-events: none;
+}
+.seam-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(245, 158, 11, 0.36);
+  display: none;
+  pointer-events: none;
+}
+.seam-zone.visible { display: block; }
+.scrubber-thumb {
+  position: absolute;
+  top: 5px;
+  left: 0%;
+  transform: translateX(-50%);
+  width: 14px;
+  height: 16px;
+  border-radius: 4px;
+  background: #f8fafc;
+  border: 2px solid var(--a-color);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+.scrubber-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 18px;
+  height: 18px;
+  pointer-events: none;
+}
+.h3-tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.h3-tick-bar {
+  width: 2px;
+  height: 6px;
+  background: var(--warn);
+  border-radius: 1px;
+}
+.h3-tick-lbl {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: #fcd34d;
+  margin-top: 1px;
+  white-space: nowrap;
+}
+.h3-tick:hover .h3-tick-bar { background: #fff; height: 8px; }
+
+.transport-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.frame-readout {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.frame-num { color: var(--a-color); font-weight: 700; }
+
+/* Audio & Loop Seam panel */
+.audio-panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(320px, 1.6fr);
+  gap: 14px;
+  align-items: center;
+}
+@media (max-width: 960px) { .audio-panel { grid-template-columns: 1fr; } }
+
+.seam-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.seam-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.waveform-canvas {
+  width: 100%;
+  height: 68px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  display: block;
+}
+
+/* Lower studio panels */
+.lower-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.95fr);
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 1120px) { .lower-grid { grid-template-columns: 1fr; } }
+
+.card-panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.panel-head {
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-head h2 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+.panel-body { padding: 12px 14px; }
+
+/* Parameter Diff Table */
+.diff-table-wrap { overflow-x: auto; }
+table.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+table.diff-table th, table.diff-table td {
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  text-align: left;
+}
+table.diff-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+  background: rgba(10, 13, 19, 0.45);
+}
+table.diff-table td.key-col {
+  width: 155px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+table.diff-table td.val-col {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+table.diff-table tr.is-diff { background: var(--diff-soft); }
+table.diff-table tr.is-diff td.key-col { color: #fda4af; font-weight: 600; }
+.diff-tok-changed {
+  background: rgba(244, 63, 94, 0.28);
+  color: #ffe4e6;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.diff-tok-added {
+  background: rgba(34, 197, 94, 0.24);
+  color: #dcfce7;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.specs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.spec-item {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+/* Trim calculator & frame export */
+.side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.calc-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.calc-summary {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 9px 11px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  margin-bottom: 10px;
+}
+.chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trim-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+.trim-chip:hover { border-color: var(--warn); color: #fde68a; }
+.trim-chip.recommended { border-color: var(--good); background: var(--good-soft); color: #bbf7d0; }
+
+.export-preview-box {
+  margin-top: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.export-thumb {
+  width: 96px;
+  height: 54px;
+  object-fit: contain;
+  background: #000;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  display: none;
+}
+.export-thumb.visible { display: block; }
+.export-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.shortcuts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 6px 2px 0;
+}
+.shortcuts-bar span { display: inline-flex; align-items: center; gap: 4px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">H3</div>
+    <div>
+      <h1>MiniMax H3 Media Lab</h1>
+      <div style="display:flex;gap:6px;margin-top:2px;flex-wrap:wrap;">
+        <span class="pill pill-good" id="cspBadge">100% Offline · CSP Locked</span>
+        <span class="pill" id="parsePerfBadge">Header Slice Parser Ready</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="toolbar-group">
+    <div class="segmented" role="group" aria-label="Comparison view mode">
+      <button type="button" id="btnModeSplit" class="active" title="Side-by-Side view (W)">Side-by-Side</button>
+      <button type="button" id="btnModeWipe" title="Draggable Wipe Slider (W)">Wipe Slider</button>
+    </div>
+
+    <select id="selSpeed" aria-label="Playback speed" title="Playback speed">
+      <option value="0.25">0.25x</option>
+      <option value="0.5">0.5x</option>
+      <option value="0.75">0.75x</option>
+      <option value="1" selected>1.0x</option>
+      <option value="1.25">1.25x</option>
+      <option value="1.5">1.5x</option>
+      <option value="2">2.0x</option>
+    </select>
+
+    <select id="selFps" aria-label="Frame rate grid" title="Frame counter FPS">
+      <option value="24" selected>24 fps (H3 native)</option>
+      <option value="48">48 fps (2x interp)</option>
+    </select>
+
+    <div class="toolbar-group">
+      <button type="button" id="btnZoomOut" title="Zoom out">−</button>
+      <span class="pill" id="zoomReadout">100%</span>
+      <button type="button" id="btnZoomIn" title="Zoom in">+</button>
+      <button type="button" id="btnZoomReset" title="Reset zoom & pan (0)">Reset</button>
+    </div>
+  </div>
+</header>
+
+<main class="workspace">
+
+  <!-- Slot A / Slot B Drop & File Pickers -->
+  <section class="slot-bar" aria-label="Clip loaders">
+    <div class="drop-card slot-a" id="dropZoneA" data-slot="A">
+      <div class="drop-info">
+        <div class="drop-title">
+          <span class="pill pill-a">CLIP A</span>
+          <span id="slotAName">Drop MP4, PNG, .json, .h3cont / .h3full</span>
+        </div>
+        <div class="drop-sub" id="slotASub">Zero-copy header slice (&lt;1 ms) · Drop companion latent + MP4 together</div>
+      </div>
+      <div class="drop-actions">
+        <input class="file-input-hidden" id="fileInputA" type="file" multiple accept=".mp4,.webm,.mov,.png,.json,.safetensors">
+        <button type="button" id="btnLoadA">Load A…</button>
+        <button type="button" id="btnClearA" title="Clear Slot A">Clear</button>
+      </div>
+    </div>
+
+    <div class="drop-card slot-b" id="dropZoneB" data-slot="B">
+      <div class="drop-info">
+        <div class="drop-title">
+          <span class="pill pill-b">CLIP B</span>
+          <span id="slotBName">Drop MP4, PNG, .json, .h3cont / .h3full</span>
+        </div>
+        <div class="drop-sub" id="slotBSub">Compare parameters, seeds, LoRAs, and frames side-by-side</div>
+      </div>
+      <div class="drop-actions">
+        <input class="file-input-hidden" id="fileInputB" type="file" multiple accept=".mp4,.webm,.mov,.png,.json,.safetensors">
+        <button type="button" id="btnLoadB">Load B…</button>
+        <button type="button" id="btnClearB" title="Clear Slot B">Clear</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Synchronized Viewport & Scrubber -->
+  <section class="stage-shell" aria-label="Video comparison stage">
+    <div class="viewport-area" id="viewportArea">
+      <div class="viewport-split" id="viewportContainer">
+        <div class="pane pane-a" id="paneA">
+          <div class="hud-tag hud-a" id="hudA">A · Empty</div>
+          <div class="media-transform" id="transformA">
+            <video class="media-el" id="videoA" playsinline preload="auto"></video>
+            <img class="media-el" id="imgA" alt="Clip A frame">
+            <div class="pane-empty" id="emptyA">
+              <strong>Clip A Stage</strong>
+              Drop an H3 MP4, PNG still, JSON sidecar, or .h3cont/.h3full safetensors here.
+            </div>
+          </div>
+        </div>
+
+        <div class="pane pane-b" id="paneB">
+          <div class="hud-tag hud-b" id="hudB">B · Empty</div>
+          <div class="media-transform" id="transformB">
+            <video class="media-el" id="videoB" playsinline preload="auto"></video>
+            <img class="media-el" id="imgB" alt="Clip B frame">
+            <div class="pane-empty" id="emptyB">
+              <strong>Clip B Stage</strong>
+              Drop a second clip or checkpoint to compare visuals &amp; diff parameters.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="wipe-divider" id="wipeDivider" role="slider" aria-label="A/B Wipe Position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+        <div class="wipe-knob" id="wipeKnob">A|B</div>
+      </div>
+    </div>
+
+    <div class="transport-bar">
+      <div class="scrubber-wrap" id="scrubberWrap" role="slider" aria-label="Timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+        <div class="scrubber-track" id="scrubberTrack">
+          <div class="seam-zone" id="seamZoneHead"></div>
+          <div class="seam-zone" id="seamZoneTail"></div>
+          <div class="scrubber-fill" id="scrubberFill"></div>
+        </div>
+        <div class="scrubber-thumb" id="scrubberThumb"></div>
+        <div class="scrubber-ticks" id="scrubberTicks"></div>
+      </div>
+
+      <div class="transport-controls">
+        <div class="toolbar-group">
+          <button type="button" id="btnPlayPause" title="Play / Pause (Space)">Play</button>
+          <button type="button" id="btnPrevFrame" title="Previous frame (,)">&lt; Frame</button>
+          <button type="button" id="btnNextFrame" title="Next frame (.)">Frame &gt;</button>
+          <button type="button" id="btnPrevTick" title="Jump to previous 17k+5 trim point">Prev 17k+5</button>
+          <button type="button" id="btnNextTick" title="Jump to next 17k+5 trim point">Next 17k+5</button>
+        </div>
+
+        <div class="frame-readout" id="frameReadout">
+          <span>Frame <span class="frame-num" id="curFrameLabel">0</span> / <span id="totalFramesLabel">124</span></span>
+          <span id="timecodeLabel">0.000s / 5.167s</span>
+          <span class="pill" id="gridAlignBadge">17k+5 grid</span>
+        </div>
+
+        <div class="toolbar-group">
+          <select id="selExportSlot" aria-label="Export frame slot">
+            <option value="A">Slot A</option>
+            <option value="B">Slot B</option>
+            <option value="WIPE">Wipe A|B</option>
+          </select>
+          <button type="button" id="btnExportFrame" class="active-good" title="Export exact native-res PNG (E)">Export Frame PNG</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- WebAudio A/B Console + Loop Seam Tester -->
+  <section class="audio-panel" aria-label="Audio console and loop seam tester">
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <strong>WebAudio A/B Console</strong>
+        <span class="pill" id="audioStatusPill">Solo A</span>
+      </div>
+      <div class="toolbar-group">
+        <button type="button" id="btnAudioSoloA" class="active" title="Solo Clip A audio (A)">Solo A</button>
+        <button type="button" id="btnAudioSoloB" title="Solo Clip B audio (B)">Solo B</button>
+        <button type="button" id="btnAudioMix" title="Mix A + B audio">Mix A+B</button>
+        <button type="button" id="btnAudioMute" title="Mute all audio (M)">Mute</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="color:var(--muted);font-size:11px;">Gain</span>
+        <input type="range" id="rngVolume" min="0" max="1" step="0.02" value="1" style="flex:1;" aria-label="Master audio volume">
+        <span class="pill" id="volLabel">100%</span>
+      </div>
+    </div>
+
+    <div class="seam-box">
+      <div class="seam-header">
+        <div class="toolbar-group">
+          <strong>Bridge Loop Seam Tester</strong>
+          <button type="button" id="btnLoopSeam" title="Toggle Loop Seam Tester (L)">Loop Seam: OFF</button>
+          <select id="selSeamSlot" aria-label="Loop seam clip">
+            <option value="A">Clip A</option>
+            <option value="B">Clip B</option>
+          </select>
+          <select id="selSeamSec" aria-label="Seam window duration">
+            <option value="1.0">±1.0s</option>
+            <option value="1.5" selected>±1.5s</option>
+            <option value="2.0">±2.0s</option>
+            <option value="3.0">±3.0s</option>
+          </select>
+        </div>
+        <span class="pill" id="seamStatePill">Idle (Last 1.5s → First 1.5s)</span>
+      </div>
+      <canvas class="waveform-canvas" id="waveformCanvas" width="720" height="68" aria-label="Loop seam audio waveform peek"></canvas>
+    </div>
+  </section>
+
+  <!-- Lower Studio Panels: Parameter Diff + 17k+5 Calculator + Frame Export -->
+  <section class="lower-grid">
+    <div class="card-panel">
+      <div class="panel-head">
+        <div class="toolbar-group">
+          <h2>Side-by-Side Parameter Diff &amp; Binary Header Inspector</h2>
+          <span class="pill pill-diff" id="diffCountBadge">0 diffs</span>
+        </div>
+        <div class="toolbar-group">
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--muted);">
+            <input type="checkbox" id="chkDiffOnly"> Diffs only
+          </label>
+          <button type="button" id="btnCopyDiffJson">Copy JSON</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="diff-table-wrap">
+          <table class="diff-table" id="diffTable">
+            <thead>
+              <tr>
+                <th>Parameter</th>
+                <th>Clip A</th>
+                <th>Clip B</th>
+              </tr>
+            </thead>
+            <tbody id="diffTableBody">
+              <tr>
+                <td class="key-col">Status</td>
+                <td class="val-col" colspan="2" style="color:var(--muted);">Load any MP4, PNG, .json sidecar, or .h3cont / .h3full safetensors into Slot A or B to inspect headers and diff parameters.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="windowSpecsContainer" class="specs-list"></div>
+      </div>
+    </div>
+
+    <div class="side-stack">
+      <!-- 17k+5 Trim/Salvage Calculator -->
+      <div class="card-panel">
+        <div class="panel-head">
+          <h2>H3 17k+5 Trim &amp; Salvage Calculator</h2>
+          <span class="pill pill-warn">L = 5k + 2</span>
+        </div>
+        <div class="panel-body">
+          <div class="calc-inputs">
+            <label class="field-label">
+              Total Clip Frames (24fps eq.)
+              <input type="number" id="calcTotalFrames" min="5" max="4096" value="124">
+            </label>
+            <label class="field-label">
+              Artifact / Current Frame
+              <input type="number" id="calcTargetFrame" min="0" max="4096" value="64">
+            </label>
+          </div>
+          <div class="calc-summary" id="calcSummary"></div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">
+            Valid Causal Salvage Trim Points (click to seek):
+          </div>
+          <div class="chip-grid" id="calcTrimChips"></div>
+        </div>
+      </div>
+
+      <!-- Exact Frame Export Readout -->
+      <div class="card-panel">
+        <div class="panel-head">
+          <h2>Exact Frame Export (FL2VA / SAM3)</h2>
+          <span class="pill" id="exportStatusPill">Ready</span>
+        </div>
+        <div class="panel-body">
+          <div style="font-size:12px;color:var(--muted);line-height:1.5;">
+            Captures the exact current frame at native source resolution onto an offscreen canvas and saves an uncompressed PNG for FL2VA keyframing or SAM3 Photobash.
+          </div>
+          <div class="export-preview-box">
+            <img id="exportThumb" class="export-thumb" alt="Exported frame preview">
+            <div class="export-meta" id="exportMeta">No frame exported yet. Load a video or PNG and click <strong>Export Frame PNG</strong> (or press <kbd>E</kbd>).</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="shortcuts-bar" aria-label="Keyboard shortcuts">
+    <span><kbd>Space</kbd> Play/Pause</span>
+    <span><kbd>,</kbd> / <kbd>.</kbd> Step Frame</span>
+    <span><kbd>A</kbd> Solo A</span>
+    <span><kbd>B</kbd> Solo B</span>
+    <span><kbd>M</kbd> Mute</span>
+    <span><kbd>L</kbd> Loop Seam</span>
+    <span><kbd>W</kbd> Split/Wipe</span>
+    <span><kbd>E</kbd> Export Frame PNG</span>
+    <span><kbd>0</kbd> Reset Zoom</span>
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  // =========================================================================
+  // 1. ZERO-DEPENDENCY <1ms BINARY HEADER PARSERS (file.slice ONLY)
+  // =========================================================================
+
+  const MAX_SAFETENSORS_HEADER = 64 * 1024 * 1024;
+  const MAX_JSON_BYTES = 2 * 1024 * 1024;
+  const MAX_MOOV_BYTES = 16 * 1024 * 1024;
+  const MAX_MP4_BOXES = 256;
+  const MAX_PNG_CHUNKS = 512;
+  const LORA_RE = /<(?:lora|lyco):[^>]+>/gi;
+  const INFOTEXT_MARKERS = ["Steps: ", "H3 Frames: ", "Negative prompt: ", "Seed: "];
+  const RECONSTRUCT_KEYS = ["frames", "seed", "steps", "width", "height", "sampler", "include_audio"];
+
+  const utf8Dec = new TextDecoder("utf-8", { fatal: false });
+  const utf16beDec = new TextDecoder("utf-16be", { fatal: false });
+  const latin1Dec = new TextDecoder("iso-8859-1", { fatal: false });
+
+  function extractLoras(text) {
+    if (!text || typeof text !== "string") return [];
+    const seen = new Map();
+    let m;
+    LORA_RE.lastIndex = 0;
+    while ((m = LORA_RE.exec(text)) !== null) {
+      const tag = m[0].trim();
+      const inner = tag.slice(1, -1);
+      const parts = inner.split(":");
+      const key = (parts.length >= 2 ? parts[1] : inner).trim().toLowerCase();
+      if (key) seen.set(key, tag);
+    }
+    return Array.from(seen.values());
+  }
+
+  function parseInfotext(text) {
+    const out = { prompt: "", negative_prompt: "", params: {}, loras: [], raw: text || "" };
+    if (!text || typeof text !== "string") return out;
+    const lines = text.trim().split(/\r?\n/);
+    if (!lines.length) return out;
+    let paramLine = "";
+    let bodyLines = lines;
+    const last = lines[lines.length - 1];
+    if (INFOTEXT_MARKERS.some((mk) => last.includes(mk)) || last.includes("Size: ")) {
+      paramLine = last;
+      bodyLines = lines.slice(0, -1);
+    }
+    const promptLines = [];
+    const negLines = [];
+    let inNeg = false;
+    for (const line of bodyLines) {
+      if (!inNeg && line.startsWith("Negative prompt:")) {
+        inNeg = true;
+        negLines.push(line.slice("Negative prompt:".length).trim());
+      } else if (inNeg) {
+        negLines.push(line);
+      } else {
+        promptLines.push(line);
+      }
+    }
+    out.prompt = promptLines.join("\n").trim();
+    out.negative_prompt = negLines.join("\n").trim();
+
+    if (paramLine) {
+      const re = /(?:^|,\s*)([A-Za-z0-9 _./-]+?):\s*(.*?)(?=,\s*[A-Za-z0-9 _./-]+?:\s*|$)/g;
+      let match;
+      while ((match = re.exec(paramLine)) !== null) {
+        const k = match[1].trim();
+        const v = match[2].trim();
+        if (k) out.params[k] = v;
+      }
+    }
+    out.loras = extractLoras(out.prompt + "\n" + text);
+    return out;
+  }
+
+  // --- 1A. Safetensors (.h3cont.safetensors / .h3full.safetensors) ---
+  async function parseSafetensorsHeader(file) {
+    const t0 = performance.now();
+    if (file.size < 10) {
+      throw new Error("File too small to be a safetensors checkpoint.");
+    }
+    const lenBuf = await file.slice(0, 8).arrayBuffer();
+    const lenView = new DataView(lenBuf);
+    const lo = lenView.getUint32(0, true);
+    const hi = lenView.getUint32(4, true);
+    const headerLen = hi * 4294967296 + lo;
+    if (!Number.isSafeInteger(headerLen) || headerLen <= 0 || headerLen > MAX_SAFETENSORS_HEADER) {
+      throw new Error("Safetensors header length out of bounds: " + headerLen);
+    }
+    if (8 + headerLen > file.size) {
+      throw new Error("Safetensors header length exceeds file size.");
+    }
+    const headerBuf = await file.slice(8, 8 + headerLen).arrayBuffer();
+    const headerJson = JSON.parse(utf8Dec.decode(new Uint8Array(headerBuf)));
+    if (!headerJson || typeof headerJson !== "object" || Array.isArray(headerJson)) {
+      throw new Error("Safetensors header JSON is not an object.");
+    }
+    const rawMeta = headerJson.__metadata__;
+    const meta = (rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)) ? rawMeta : {};
+
+    let windowSpecs = [];
+    if (typeof meta.window_specs === "string" && meta.window_specs.trim()) {
+      try {
+        const parsed = JSON.parse(meta.window_specs);
+        if (Array.isArray(parsed)) windowSpecs = parsed.filter((x) => x && typeof x === "object");
+      } catch {
+        // Ignore malformed window_specs JSON
+      }
+    }
+
+    const vTensor = headerJson.video_latent;
+    const aTensor = headerJson.audio_latent;
+    const vShape = vTensor && Array.isArray(vTensor.shape) ? vTensor.shape : null;
+    const aShape = aTensor && Array.isArray(aTensor.shape) ? aTensor.shape : null;
+
+    const derivedFrames = vShape && vShape.length === 5 && vShape[2] >= 2
+      ? Math.max(1, Math.floor((vShape[2] - 2) / 5) * 17 + 5)
+      : 0;
+    const frames = parseInt(meta.frames, 10) || derivedFrames || 0;
+    const totalFrames = Math.max(frames, parseInt(meta.total_frames, 10) || frames);
+    const width = parseInt(meta.width, 10) || (vShape && vShape.length === 5 ? vShape[4] * 16 : 0);
+    const height = parseInt(meta.height, 10) || (vShape && vShape.length === 5 ? vShape[3] * 16 : 0);
+    const fps = parseInt(meta.fps, 10) || 24;
+    const seed = meta.seed !== undefined && meta.seed !== "" ? parseInt(meta.seed, 10) : null;
+    const hasAudio = aShape !== null || meta.has_audio === "1";
+    const isFull = meta.full_clip === "1" || file.name.toLowerCase().endsWith(".h3full.safetensors");
+    const direction = meta.direction || "Forward";
+    const prompts = windowSpecs.map((w) => String(w.prompt || "").trim()).filter(Boolean);
+    const loras = extractLoras(prompts.join("\n"));
+    const seeds = windowSpecs.map((w) => w.seed).filter((s) => s !== undefined && s !== null);
+    if (seed !== null && !seeds.includes(seed)) seeds.unshift(seed);
+
+    return {
+      sourceType: isFull ? "h3full.safetensors" : (file.name.toLowerCase().endsWith(".h3cont.safetensors") ? "h3cont.safetensors" : "safetensors"),
+      fileName: file.name,
+      fileSize: file.size,
+      bytesRead: 8 + headerLen,
+      parseMs: performance.now() - t0,
+      format: meta.format || "safetensors",
+      frames,
+      totalFrames,
+      width,
+      height,
+      fps,
+      seed,
+      seeds,
+      direction,
+      hasAudio,
+      isFull,
+      windowIndex: parseInt(meta.window_index, 10) || 0,
+      previousVideo: meta.previous_video || "",
+      videoShape: vShape,
+      audioShape: aShape,
+      videoDtype: vTensor ? vTensor.dtype : "",
+      audioDtype: aTensor ? aTensor.dtype : "",
+      windowSpecs,
+      prompt: prompts.join("\n---\n"),
+      negativePrompt: "",
+      loras,
+      extra: {
+        "Video Latent": vShape ? ("[" + vShape.join(", ") + "] " + (vTensor.dtype || "")) : "",
+        "Audio Latent": aShape ? ("[" + aShape.join(", ") + "] " + (aTensor.dtype || "")) : "None",
+        "Full Clip": isFull ? "Yes (.h3full)" : "No (.h3cont)",
+        "Window Index": meta.window_index !== undefined ? String(meta.window_index) : "",
+      },
+      rawMetadata: meta,
+    };
+  }
+
+  // --- 1B. MP4 moov/udta/meta/ilst/©cmt parser (seeks over mdat) ---
+  function readBoxType(view, off) {
+    return String.fromCharCode(
+      view.getUint8(off),
+      view.getUint8(off + 1),
+      view.getUint8(off + 2),
+      view.getUint8(off + 3)
+    );
+  }
+
+  function parseBoxHeader(view, relOff, absPos, limit) {
+    if (relOff + 8 > view.byteLength || absPos + 8 > limit) return null;
+    const size = view.getUint32(relOff, false);
+    const type = readBoxType(view, relOff + 4);
+    let headerLen = 8;
+    let boxEnd;
+    if (size === 0) {
+      boxEnd = limit;
+    } else if (size === 1) {
+      if (relOff + 16 > view.byteLength || absPos + 16 > limit) return null;
+      const large = view.getUint32(relOff + 8, false) * 4294967296 + view.getUint32(relOff + 12, false);
+      if (!Number.isSafeInteger(large) || large < 16) return null;
+      headerLen = 16;
+      boxEnd = absPos + large;
+    } else {
+      if (size < 8) return null;
+      boxEnd = absPos + size;
+    }
+    if (boxEnd > limit || boxEnd <= absPos) return null;
+    return { type, dataStart: absPos + headerLen, boxEnd };
+  }
+
+  function iterMp4Boxes(view, start, end, budget) {
+    const list = [];
+    let pos = Math.max(0, start);
+    const limit = Math.min(view.byteLength, end);
+    let count = 0;
+    while (pos + 8 <= limit && count < MAX_MP4_BOXES) {
+      if (budget.remaining <= 0) break;
+      budget.remaining -= 1;
+      const box = parseBoxHeader(view, pos, pos, limit);
+      if (!box) break;
+      list.push(box);
+      pos = box.boxEnd;
+      count += 1;
+    }
+    return list;
+  }
+
+  function decodeIlstData(view, bytes, start, end, budget) {
+    for (const box of iterMp4Boxes(view, start, end, budget)) {
+      if (box.type !== "data" || box.boxEnd - box.dataStart < 8) continue;
+      const payloadLen = box.boxEnd - (box.dataStart + 8);
+      if (payloadLen <= 0 || payloadLen > MAX_JSON_BYTES) continue;
+      const typeInd = view.getUint32(box.dataStart, false);
+      const payload = bytes.subarray(box.dataStart + 8, box.boxEnd);
+      let text = "";
+      if (typeInd === 1) text = utf8Dec.decode(payload).trim();
+      else if (typeInd === 2) text = utf16beDec.decode(payload).trim();
+      if (text) return text;
+    }
+    return null;
+  }
+
+  function decodeQtString(view, bytes, start, end) {
+    if (end - start < 4) return null;
+    const len = view.getUint16(start, false);
+    const tEnd = start + 4 + len;
+    if (len === 0 || len > MAX_JSON_BYTES || tEnd > end) return null;
+    return utf8Dec.decode(bytes.subarray(start + 4, tEnd)).trim() || null;
+  }
+
+  function parseMoovBytes(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const budget = { remaining: MAX_MP4_BOXES * 4 };
+    let descFallback = null;
+    let qtFallback = null;
+    for (const child of iterMp4Boxes(view, 0, bytes.byteLength, budget)) {
+      if (child.type !== "udta") continue;
+      for (const item of iterMp4Boxes(view, child.dataStart, child.boxEnd, budget)) {
+        if (item.type === "meta") {
+          const offsets = item.boxEnd - item.dataStart >= 4 ? [item.dataStart + 4, item.dataStart] : [item.dataStart];
+          for (const off of offsets) {
+            let sawIlst = false;
+            for (const sub of iterMp4Boxes(view, off, item.boxEnd, budget)) {
+              if (sub.type !== "ilst") continue;
+              sawIlst = true;
+              for (const entry of iterMp4Boxes(view, sub.dataStart, sub.boxEnd, budget)) {
+                if (entry.type === "\u00a9cmt") {
+                  const cmt = decodeIlstData(view, bytes, entry.dataStart, entry.boxEnd, budget);
+                  if (cmt) return cmt;
+                } else if (entry.type === "\u00a9des" && !descFallback) {
+                  descFallback = decodeIlstData(view, bytes, entry.dataStart, entry.boxEnd, budget);
+                }
+              }
+            }
+            if (sawIlst) break;
+          }
+        } else if (item.type === "\u00a9cmt" && !qtFallback) {
+          qtFallback = decodeQtString(view, bytes, item.dataStart, item.boxEnd);
+        }
+      }
+    }
+    return descFallback || qtFallback;
+  }
+
+  async function parseMp4Comment(file) {
+    const t0 = performance.now();
+    let pos = 0;
+    let count = 0;
+    let bytesRead = 0;
+    let comment = null;
+    while (pos + 8 <= file.size && count < MAX_MP4_BOXES) {
+      const headEnd = Math.min(file.size, pos + 16);
+      const headBuf = await file.slice(pos, headEnd).arrayBuffer();
+      bytesRead += headBuf.byteLength;
+      const box = parseBoxHeader(new DataView(headBuf), 0, pos, file.size);
+      if (!box) break;
+      if (box.type === "moov") {
+        const moovSize = box.boxEnd - box.dataStart;
+        if (moovSize > 0 && moovSize <= MAX_MOOV_BYTES) {
+          const moovBuf = await file.slice(box.dataStart, box.boxEnd).arrayBuffer();
+          bytesRead += moovBuf.byteLength;
+          comment = parseMoovBytes(new Uint8Array(moovBuf));
+          if (comment) break;
+        }
+      }
+      pos = box.boxEnd;
+      count += 1;
+    }
+
+    const parsed = parseInfotext(comment || "");
+    const p = parsed.params;
+    let width = 0;
+    let height = 0;
+    if (p.Size) {
+      const ms = p.Size.match(/(\d+)\s*x\s*(\d+)/);
+      if (ms) { width = parseInt(ms[1], 10); height = parseInt(ms[2], 10); }
+    }
+    const frames = parseInt(p["H3 Frames"], 10) || 0;
+    const fps = parseInt(p["H3 FPS"], 10) || 24;
+    const seed = p.Seed !== undefined ? parseInt(p.Seed, 10) : null;
+    const hasAudio = p["H3 Audio"] !== undefined ? /^(true|1|yes|on)$/i.test(p["H3 Audio"]) : null;
+
+    return {
+      sourceType: "MP4 (moov/©cmt)",
+      fileName: file.name,
+      fileSize: file.size,
+      bytesRead,
+      parseMs: performance.now() - t0,
+      format: comment ? "Forge MP4 Infotext" : "MP4 (no ©cmt metadata)",
+      frames,
+      totalFrames: frames,
+      width,
+      height,
+      fps,
+      seed: Number.isNaN(seed) ? null : seed,
+      seeds: seed !== null && !Number.isNaN(seed) ? [seed] : [],
+      direction: p["H3 Continuation"] || "",
+      hasAudio,
+      isFull: false,
+      windowSpecs: [],
+      prompt: parsed.prompt,
+      negativePrompt: parsed.negative_prompt,
+      loras: parsed.loras,
+      steps: p.Steps || "",
+      sampler: p.Sampler || "",
+      scheduler: p["Schedule type"] || "",
+      cfg: p["CFG scale"] || "",
+      extra: p,
+      rawInfotext: comment || "",
+    };
+  }
+
+  // --- 1C. PNG tEXt / iTXt (parameters) parser (skips IDAT via file.slice) ---
+  async function inflateDeflate(bytes) {
+    if (typeof DecompressionStream !== "function") return null;
+    try {
+      const ds = new DecompressionStream("deflate");
+      const writer = ds.writable.getWriter();
+      const writeP = writer.write(bytes).catch(() => {});
+      const closeP = writer.close().catch(() => {});
+      const outBuf = await new Response(ds.readable).arrayBuffer();
+      await Promise.allSettled([writeP, closeP]);
+      return new Uint8Array(outBuf);
+    } catch {
+      return null;
+    }
+  }
+
+  async function parsePngMetadata(file) {
+    const t0 = performance.now();
+    if (file.size < 24) throw new Error("File too small to be a valid PNG.");
+    const sigBuf = await file.slice(0, 8).arrayBuffer();
+    const sig = new Uint8Array(sigBuf);
+    const expected = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    for (let i = 0; i < 8; i += 1) {
+      if (sig[i] !== expected[i]) throw new Error("Invalid PNG signature.");
+    }
+
+    let pos = 8;
+    let bytesRead = 8;
+    let chunks = 0;
+    let width = 0;
+    let height = 0;
+    const textEntries = {};
+
+    while (pos + 12 <= file.size && chunks < MAX_PNG_CHUNKS) {
+      const hdrBuf = await file.slice(pos, pos + 8).arrayBuffer();
+      bytesRead += hdrBuf.byteLength;
+      const hdrView = new DataView(hdrBuf);
+      const len = hdrView.getUint32(0, false);
+      const type = readBoxType(hdrView, 4);
+      const dataStart = pos + 8;
+      const dataEnd = dataStart + len;
+      if (dataEnd + 4 > file.size) break;
+
+      if (type === "IHDR" && len >= 8) {
+        const ihdrBuf = await file.slice(dataStart, dataStart + 8).arrayBuffer();
+        bytesRead += ihdrBuf.byteLength;
+        const iv = new DataView(ihdrBuf);
+        width = iv.getUint32(0, false);
+        height = iv.getUint32(4, false);
+      } else if (type === "tEXt" && len > 0 && len <= MAX_JSON_BYTES) {
+        const chunkBuf = await file.slice(dataStart, dataEnd).arrayBuffer();
+        bytesRead += chunkBuf.byteLength;
+        const arr = new Uint8Array(chunkBuf);
+        const nul = arr.indexOf(0);
+        if (nul > 0) {
+          const key = latin1Dec.decode(arr.subarray(0, nul));
+          const val = latin1Dec.decode(arr.subarray(nul + 1));
+          textEntries[key] = val;
+        }
+      } else if (type === "iTXt" && len > 0 && len <= MAX_JSON_BYTES) {
+        const chunkBuf = await file.slice(dataStart, dataEnd).arrayBuffer();
+        bytesRead += chunkBuf.byteLength;
+        const arr = new Uint8Array(chunkBuf);
+        const nul1 = arr.indexOf(0);
+        if (nul1 > 0 && nul1 + 3 <= arr.length) {
+          const key = latin1Dec.decode(arr.subarray(0, nul1));
+          const compFlag = arr[nul1 + 1];
+          const nul2 = arr.indexOf(0, nul1 + 3); // end of language tag
+          const nul3 = nul2 >= 0 ? arr.indexOf(0, nul2 + 1) : -1; // end of translated keyword
+          if (nul3 >= 0) {
+            const payload = arr.subarray(nul3 + 1);
+            if (compFlag === 0) {
+              textEntries[key] = utf8Dec.decode(payload);
+            } else if (compFlag === 1) {
+              const inflated = await inflateDeflate(payload);
+              if (inflated) textEntries[key] = utf8Dec.decode(inflated);
+            }
+          }
+        }
+      } else if (type === "IEND") {
+        break;
+      }
+
+      pos = dataEnd + 4; // skip payload (including IDAT!) + 4-byte CRC
+      chunks += 1;
+    }
+
+    const rawParams = textEntries.parameters || textEntries.Parameters || textEntries.Comment || "";
+    const parsed = parseInfotext(rawParams);
+    const p = parsed.params;
+    const seed = p.Seed !== undefined ? parseInt(p.Seed, 10) : null;
+
+    return {
+      sourceType: "PNG (tEXt/iTXt)",
+      fileName: file.name,
+      fileSize: file.size,
+      bytesRead,
+      parseMs: performance.now() - t0,
+      format: rawParams ? "Forge PNG parameters" : "PNG (no parameters chunk)",
+      frames: parseInt(p["H3 Frames"], 10) || 1,
+      totalFrames: parseInt(p["H3 Frames"], 10) || 1,
+      width,
+      height,
+      fps: parseInt(p["H3 FPS"], 10) || 24,
+      seed: Number.isNaN(seed) ? null : seed,
+      seeds: seed !== null && !Number.isNaN(seed) ? [seed] : [],
+      direction: "",
+      hasAudio: p["H3 Audio"] !== undefined ? /^(true|1|yes|on)$/i.test(p["H3 Audio"]) : false,
+      isFull: false,
+      windowSpecs: [],
+      prompt: parsed.prompt,
+      negativePrompt: parsed.negative_prompt,
+      loras: parsed.loras,
+      steps: p.Steps || "",
+      sampler: p.Sampler || "",
+      scheduler: p["Schedule type"] || "",
+      cfg: p["CFG scale"] || "",
+      extra: { ...textEntries, ...p },
+      rawInfotext: rawParams,
+    };
+  }
+
+  // --- 1D. JSON sidecar parser ---
+  function reconstructJsonInfotext(obj) {
+    if (!obj || typeof obj !== "object" || typeof obj.prompt !== "string") return "";
+    if (!RECONSTRUCT_KEYS.some((k) => Object.prototype.hasOwnProperty.call(obj, k))) return "";
+    const parts = [];
+    if (typeof obj.steps === "number") parts.push("Steps: " + obj.steps);
+    if (typeof obj.sampler === "string" && obj.sampler.trim()) parts.push("Sampler: " + obj.sampler.trim());
+    if (typeof obj.scheduler === "string" && obj.scheduler.trim()) parts.push("Schedule type: " + obj.scheduler.trim());
+    if (typeof obj.cfg === "number") parts.push("CFG scale: " + obj.cfg);
+    if (Number.isInteger(obj.seed)) parts.push("Seed: " + obj.seed);
+    if (Number.isInteger(obj.width) && Number.isInteger(obj.height)) parts.push("Size: " + obj.width + "x" + obj.height);
+    if (Number.isInteger(obj.frames)) parts.push("H3 Frames: " + obj.frames);
+    if (Number.isInteger(obj.fps)) parts.push("H3 FPS: " + obj.fps);
+    if (typeof obj.include_audio === "boolean") parts.push("H3 Audio: " + (obj.include_audio ? "True" : "False"));
+    const lines = [obj.prompt];
+    if (typeof obj.negative_prompt === "string" && obj.negative_prompt.trim()) {
+      lines.push("Negative prompt: " + obj.negative_prompt.trim());
+    }
+    if (parts.length) lines.push(parts.join(", "));
+    return lines.join("\n");
+  }
+
+  async function parseJsonSidecar(file) {
+    const t0 = performance.now();
+    const sliceEnd = Math.min(file.size, MAX_JSON_BYTES);
+    const buf = await file.slice(0, sliceEnd).arrayBuffer();
+    const text = utf8Dec.decode(new Uint8Array(buf)).replace(/^\uFEFF/, "");
+    const obj = JSON.parse(text);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      throw new Error("JSON sidecar root must be an object.");
+    }
+    const rawInfo = (typeof obj.infotext === "string" && obj.infotext.trim())
+      ? obj.infotext
+      : reconstructJsonInfotext(obj);
+    const parsedInfo = parseInfotext(rawInfo);
+    const prompt = typeof obj.prompt === "string" ? obj.prompt : parsedInfo.prompt;
+    const negativePrompt = typeof obj.negative_prompt === "string" ? obj.negative_prompt : parsedInfo.negative_prompt;
+    const loras = extractLoras(prompt + "\n" + rawInfo);
+    const seeds = [];
+    if (Number.isInteger(obj.seed)) seeds.push(obj.seed);
+    if (Number.isInteger(obj.last_seed) && obj.last_seed !== obj.seed) seeds.push(obj.last_seed);
+
+    const extra = { ...parsedInfo.params };
+    if (obj.mode) extra["Mode"] = String(obj.mode);
+    if (obj.video_hires) extra["Video Hires"] = String(obj.video_hires);
+    if (obj.temporal_desmear) extra["Temporal Desmear"] = String(obj.temporal_desmear);
+    if (obj.attention_mode) extra["Attention Mode"] = String(obj.attention_mode);
+
+    return {
+      sourceType: "JSON Sidecar",
+      fileName: file.name,
+      fileSize: file.size,
+      bytesRead: buf.byteLength,
+      parseMs: performance.now() - t0,
+      format: "Forge H3 JSON Sidecar",
+      frames: Number.isInteger(obj.frames) ? obj.frames : (parseInt(parsedInfo.params["H3 Frames"], 10) || 0),
+      totalFrames: Number.isInteger(obj.total_frames) ? obj.total_frames : (Number.isInteger(obj.frames) ? obj.frames : 0),
+      width: Number.isInteger(obj.width) ? obj.width : 0,
+      height: Number.isInteger(obj.height) ? obj.height : 0,
+      fps: Number.isInteger(obj.fps) ? obj.fps : 24,
+      seed: Number.isInteger(obj.seed) ? obj.seed : null,
+      seeds,
+      direction: typeof obj.direction === "string" ? obj.direction : "",
+      hasAudio: typeof obj.include_audio === "boolean" ? obj.include_audio : null,
+      isFull: false,
+      previousVideo: typeof obj.previous_video === "string" ? obj.previous_video : "",
+      windowSpecs: [],
+      prompt,
+      negativePrompt,
+      loras,
+      steps: obj.steps !== undefined ? String(obj.steps) : (parsedInfo.params.Steps || ""),
+      sampler: typeof obj.sampler === "string" ? obj.sampler : (parsedInfo.params.Sampler || ""),
+      scheduler: typeof obj.scheduler === "string" ? obj.scheduler : (parsedInfo.params["Schedule type"] || ""),
+      cfg: obj.cfg !== undefined ? String(obj.cfg) : (parsedInfo.params["CFG scale"] || ""),
+      extra,
+      rawInfotext: rawInfo,
+      rawJson: obj,
+    };
+  }
+
+  async function parseFile(file) {
+    const lower = (file.name || "").toLowerCase();
+    if (lower.endsWith(".safetensors")) {
+      return parseSafetensorsHeader(file);
+    }
+    if (lower.endsWith(".json")) {
+      return parseJsonSidecar(file);
+    }
+    if (lower.endsWith(".png")) {
+      return parsePngMetadata(file);
+    }
+    if (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".m4v")) {
+      return parseMp4Comment(file);
+    }
+    // Sniff magic bytes if extension is non-standard
+    const sniffBuf = await file.slice(0, 12).arrayBuffer();
+    const u8 = new Uint8Array(sniffBuf);
+    if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+      return parsePngMetadata(file);
+    }
+    if (u8.length >= 8) {
+      const boxType = String.fromCharCode(u8[4], u8[5], u8[6], u8[7]);
+      if (["ftyp", "moov", "mdat", "free", "wide"].includes(boxType)) {
+        return parseMp4Comment(file);
+      }
+    }
+    return {
+      sourceType: "Media File",
+      fileName: file.name,
+      fileSize: file.size,
+      bytesRead: u8.length,
+      parseMs: 0,
+      format: file.type || "Unknown",
+      frames: 0,
+      totalFrames: 0,
+      width: 0,
+      height: 0,
+      fps: 24,
+      seed: null,
+      seeds: [],
+      direction: "",
+      hasAudio: null,
+      isFull: false,
+      windowSpecs: [],
+      prompt: "",
+      negativePrompt: "",
+      loras: [],
+      extra: {},
+    };
+  }
+
+  // Merge companion metadata (e.g. MP4 + .h3cont.safetensors + .json dropped onto same slot)
+  function mergeMetadata(base, incoming) {
+    if (!base) return incoming;
+    const sources = Array.from(new Set([...(base.sources || [base.sourceType]), incoming.sourceType]));
+    const loras = extractLoras([...(base.loras || []), ...(incoming.loras || [])].join(" "));
+    const seeds = Array.from(new Set([...(base.seeds || []), ...(incoming.seeds || [])]));
+    return {
+      ...base,
+      ...incoming,
+      sourceType: sources.join(" + "),
+      sources,
+      fileName: base.mediaFileName || incoming.fileName,
+      fileSize: incoming.fileSize || base.fileSize,
+      bytesRead: (base.bytesRead || 0) + (incoming.bytesRead || 0),
+      parseMs: (base.parseMs || 0) + (incoming.parseMs || 0),
+      frames: incoming.frames || base.frames || 0,
+      totalFrames: Math.max(incoming.totalFrames || 0, base.totalFrames || 0),
+      width: incoming.width || base.width || 0,
+      height: incoming.height || base.height || 0,
+      fps: incoming.fps || base.fps || 24,
+      seed: incoming.seed !== null && incoming.seed !== undefined ? incoming.seed : base.seed,
+      seeds,
+      direction: incoming.direction || base.direction || "",
+      hasAudio: incoming.hasAudio !== null && incoming.hasAudio !== undefined ? incoming.hasAudio : base.hasAudio,
+      isFull: Boolean(base.isFull || incoming.isFull),
+      previousVideo: incoming.previousVideo || base.previousVideo || "",
+      windowSpecs: (incoming.windowSpecs && incoming.windowSpecs.length) ? incoming.windowSpecs : (base.windowSpecs || []),
+      prompt: incoming.prompt || base.prompt || "",
+      negativePrompt: incoming.negativePrompt || base.negativePrompt || "",
+      loras,
+      steps: incoming.steps || base.steps || "",
+      sampler: incoming.sampler || base.sampler || "",
+      scheduler: incoming.scheduler || base.scheduler || "",
+      cfg: incoming.cfg || base.cfg || "",
+      extra: { ...(base.extra || {}), ...(incoming.extra || {}) },
+    };
+  }
+
+  // =========================================================================
+  // 2. H3 17k+5 CAUSAL GRID & TRIM/SALVAGE CALCULATOR
+  // =========================================================================
+
+  function framesToLatents(frames) {
+    return frames > 1 ? Math.max(1, Math.floor((frames - 5) / 17) * 5 + 2) : 1;
+  }
+
+  function audioLatentSteps(frames) {
+    return Math.round((frames / 24.0) * 40);
+  }
+
+  function isLegalH3Frames(frames) {
+    return Number.isInteger(frames) && frames >= 5 && (frames - 5) % 17 === 0;
+  }
+
+  function calcTrimPoints(totalFrames) {
+    const total = Math.max(0, Math.floor(Number(totalFrames) || 0));
+    const points = [];
+    for (let f = 22; f < total; f += 17) {
+      points.push(f);
+    }
+    return points;
+  }
+
+  function calcAllGridTicks(totalFrames) {
+    const total = Math.max(0, Math.floor(Number(totalFrames) || 0));
+    const ticks = [];
+    for (let f = 5; f <= total; f += 17) {
+      ticks.push(f);
+    }
+    return ticks;
+  }
+
+  function snapToH3Grid(frame) {
+    const f = Math.max(0, Math.floor(Number(frame) || 0));
+    if (f <= 5) {
+      return {
+        input: f,
+        exact: f === 5,
+        floor: 5,
+        floorLatents: 2,
+        ceil: 5,
+        ceilLatents: 2,
+      };
+    }
+    const kFloor = Math.floor((f - 5) / 17);
+    const floorVal = kFloor * 17 + 5;
+    const exact = floorVal === f;
+    const ceilVal = exact ? floorVal : (kFloor + 1) * 17 + 5;
+    return {
+      input: f,
+      exact,
+      floor: floorVal,
+      floorLatents: framesToLatents(floorVal),
+      ceil: ceilVal,
+      ceilLatents: framesToLatents(ceilVal),
+    };
+  }
+
+  // =========================================================================
+  // 3. PARAMETER DIFF ENGINE
+  // =========================================================================
+
+  function buildCanonicalMap(meta) {
+    if (!meta) return null;
+    const res = meta.width && meta.height ? (meta.width + "x" + meta.height) : "";
+    const framesStr = meta.totalFrames
+      ? (meta.frames && meta.frames !== meta.totalFrames
+          ? (meta.frames + " (total " + meta.totalFrames + ")")
+          : String(meta.totalFrames))
+      : (meta.frames ? String(meta.frames) : "");
+    const map = {
+      "Source Type": meta.sourceType || "",
+      "Format": meta.format || "",
+      "Resolution": res,
+      "Frames": framesStr,
+      "FPS": meta.fps ? String(meta.fps) : "",
+      "Seed": meta.seeds && meta.seeds.length > 1
+        ? meta.seeds.join(", ")
+        : (meta.seed !== null && meta.seed !== undefined ? String(meta.seed) : ""),
+      "Direction": meta.direction || "",
+      "Audio": meta.hasAudio === true ? "Yes" : (meta.hasAudio === false ? "No" : ""),
+      "Steps": meta.steps || "",
+      "Sampler": meta.sampler || "",
+      "Schedule": meta.scheduler || "",
+      "CFG Scale": meta.cfg || "",
+      "LoRAs": (meta.loras || []).join(" "),
+      "Window Specs": meta.windowSpecs && meta.windowSpecs.length
+        ? (meta.windowSpecs.length + " window(s)")
+        : "",
+      "Previous Video": meta.previousVideo || "",
+      "Prompt": meta.prompt || "",
+      "Negative Prompt": meta.negativePrompt || "",
+    };
+    const skipExtra = new Set([
+      "Steps", "Sampler", "Schedule type", "CFG scale", "Seed", "Size",
+      "H3 Frames", "H3 FPS", "H3 Audio", "parameters", "Parameters", "Comment",
+    ]);
+    for (const [k, v] of Object.entries(meta.extra || {})) {
+      if (skipExtra.has(k)) continue;
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        map[k] = String(v);
+      }
+    }
+    return map;
+  }
+
+  function diffMetadata(metaA, metaB) {
+    const mapA = buildCanonicalMap(metaA);
+    const mapB = buildCanonicalMap(metaB);
+    const keys = [];
+    const seen = new Set();
+    for (const m of [mapA, mapB]) {
+      if (!m) continue;
+      for (const k of Object.keys(m)) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          keys.push(k);
+        }
+      }
+    }
+    const rows = [];
+    for (const key of keys) {
+      const valA = mapA ? (mapA[key] || "") : "";
+      const valB = mapB ? (mapB[key] || "") : "";
+      if (!valA && !valB) continue;
+      const isDiff = Boolean(mapA && mapB && valA !== valB);
+      rows.push({ key, valA, valB, isDiff });
+    }
+    return rows;
+  }
+
+  // =========================================================================
+  // 4. APPLICATION STATE & DOM REFERENCES
+  // =========================================================================
+
+  const state = {
+    viewMode: "split", // split | wipe
+    wipePct: 50,
+    fps: 24,
+    speed: 1.0,
+    zoom: 1.0,
+    panX: 0,
+    panY: 0,
+    playing: false,
+    currentFrame: 0,
+    totalFrames: 124,
+    audioMode: "A", // A | B | MIX | MUTE
+    volume: 1.0,
+    loopSeam: false,
+    seamSlot: "A",
+    seamSec: 1.5,
+    seamPhase: "idle", // idle | tail | head
+    diffOnly: false,
+    slots: {
+      A: { mediaKind: null, objectUrl: null, mediaFile: null, meta: null, duration: 0, peaks: null },
+      B: { mediaKind: null, objectUrl: null, mediaFile: null, meta: null, duration: 0, peaks: null },
+    },
+    lastExport: null,
+  };
+
+  const dom = {
+    btnModeSplit: document.getElementById("btnModeSplit"),
+    btnModeWipe: document.getElementById("btnModeWipe"),
+    selSpeed: document.getElementById("selSpeed"),
+    selFps: document.getElementById("selFps"),
+    btnZoomOut: document.getElementById("btnZoomOut"),
+    btnZoomIn: document.getElementById("btnZoomIn"),
+    btnZoomReset: document.getElementById("btnZoomReset"),
+    zoomReadout: document.getElementById("zoomReadout"),
+    parsePerfBadge: document.getElementById("parsePerfBadge"),
+
+    dropZoneA: document.getElementById("dropZoneA"),
+    dropZoneB: document.getElementById("dropZoneB"),
+    fileInputA: document.getElementById("fileInputA"),
+    fileInputB: document.getElementById("fileInputB"),
+    btnLoadA: document.getElementById("btnLoadA"),
+    btnLoadB: document.getElementById("btnLoadB"),
+    btnClearA: document.getElementById("btnClearA"),
+    btnClearB: document.getElementById("btnClearB"),
+    slotAName: document.getElementById("slotAName"),
+    slotASub: document.getElementById("slotASub"),
+    slotBName: document.getElementById("slotBName"),
+    slotBSub: document.getElementById("slotBSub"),
+
+    viewportArea: document.getElementById("viewportArea"),
+    viewportContainer: document.getElementById("viewportContainer"),
+    paneA: document.getElementById("paneA"),
+    paneB: document.getElementById("paneB"),
+    transformA: document.getElementById("transformA"),
+    transformB: document.getElementById("transformB"),
+    videoA: document.getElementById("videoA"),
+    videoB: document.getElementById("videoB"),
+    imgA: document.getElementById("imgA"),
+    imgB: document.getElementById("imgB"),
+    emptyA: document.getElementById("emptyA"),
+    emptyB: document.getElementById("emptyB"),
+    hudA: document.getElementById("hudA"),
+    hudB: document.getElementById("hudB"),
+    wipeDivider: document.getElementById("wipeDivider"),
+
+    scrubberWrap: document.getElementById("scrubberWrap"),
+    scrubberFill: document.getElementById("scrubberFill"),
+    scrubberThumb: document.getElementById("scrubberThumb"),
+    scrubberTicks: document.getElementById("scrubberTicks"),
+    seamZoneHead: document.getElementById("seamZoneHead"),
+    seamZoneTail: document.getElementById("seamZoneTail"),
+
+    btnPlayPause: document.getElementById("btnPlayPause"),
+    btnPrevFrame: document.getElementById("btnPrevFrame"),
+    btnNextFrame: document.getElementById("btnNextFrame"),
+    btnPrevTick: document.getElementById("btnPrevTick"),
+    btnNextTick: document.getElementById("btnNextTick"),
+    curFrameLabel: document.getElementById("curFrameLabel"),
+    totalFramesLabel: document.getElementById("totalFramesLabel"),
+    timecodeLabel: document.getElementById("timecodeLabel"),
+    gridAlignBadge: document.getElementById("gridAlignBadge"),
+    selExportSlot: document.getElementById("selExportSlot"),
+    btnExportFrame: document.getElementById("btnExportFrame"),
+
+    btnAudioSoloA: document.getElementById("btnAudioSoloA"),
+    btnAudioSoloB: document.getElementById("btnAudioSoloB"),
+    btnAudioMix: document.getElementById("btnAudioMix"),
+    btnAudioMute: document.getElementById("btnAudioMute"),
+    audioStatusPill: document.getElementById("audioStatusPill"),
+    rngVolume: document.getElementById("rngVolume"),
+    volLabel: document.getElementById("volLabel"),
+
+    btnLoopSeam: document.getElementById("btnLoopSeam"),
+    selSeamSlot: document.getElementById("selSeamSlot"),
+    selSeamSec: document.getElementById("selSeamSec"),
+    seamStatePill: document.getElementById("seamStatePill"),
+    waveformCanvas: document.getElementById("waveformCanvas"),
+
+    diffCountBadge: document.getElementById("diffCountBadge"),
+    chkDiffOnly: document.getElementById("chkDiffOnly"),
+    btnCopyDiffJson: document.getElementById("btnCopyDiffJson"),
+    diffTableBody: document.getElementById("diffTableBody"),
+    windowSpecsContainer: document.getElementById("windowSpecsContainer"),
+
+    calcTotalFrames: document.getElementById("calcTotalFrames"),
+    calcTargetFrame: document.getElementById("calcTargetFrame"),
+    calcSummary: document.getElementById("calcSummary"),
+    calcTrimChips: document.getElementById("calcTrimChips"),
+
+    exportStatusPill: document.getElementById("exportStatusPill"),
+    exportThumb: document.getElementById("exportThumb"),
+    exportMeta: document.getElementById("exportMeta"),
+  };
+
+  // =========================================================================
+  // 5. WEBAUDIO ROUTING & WAVEFORM PEEK ENGINE
+  // =========================================================================
+
+  const audioGraph = {
+    ctx: null,
+    nodes: { A: null, B: null },
+    analyser: null,
+    failed: false,
+  };
+
+  function ensureAudioGraph() {
+    if (audioGraph.failed) return false;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) { audioGraph.failed = true; return false; }
+    try {
+      if (!audioGraph.ctx) {
+        audioGraph.ctx = new AudioCtx();
+        audioGraph.analyser = audioGraph.ctx.createAnalyser();
+        audioGraph.analyser.fftSize = 1024;
+        audioGraph.analyser.connect(audioGraph.ctx.destination);
+      }
+      for (const id of ["A", "B"]) {
+        if (!audioGraph.nodes[id]) {
+          const vid = id === "A" ? dom.videoA : dom.videoB;
+          const src = audioGraph.ctx.createMediaElementSource(vid);
+          const gain = audioGraph.ctx.createGain();
+          src.connect(gain);
+          gain.connect(audioGraph.analyser);
+          audioGraph.nodes[id] = { src, gain };
+        }
+      }
+      if (audioGraph.ctx.state === "suspended") {
+        audioGraph.ctx.resume().catch(() => {});
+      }
+      return true;
+    } catch {
+      audioGraph.failed = true;
+      return false;
+    }
+  }
+
+  function applyAudioRouting() {
+    const v = state.volume;
+    const gainA = (state.audioMode === "A" || state.audioMode === "MIX") ? v : 0;
+    const gainB = (state.audioMode === "B" || state.audioMode === "MIX") ? v : 0;
+
+    if (audioGraph.ctx && audioGraph.nodes.A && audioGraph.nodes.B) {
+      dom.videoA.muted = false;
+      dom.videoB.muted = false;
+      audioGraph.nodes.A.gain.gain.setTargetAtTime(gainA, audioGraph.ctx.currentTime, 0.015);
+      audioGraph.nodes.B.gain.gain.setTargetAtTime(gainB, audioGraph.ctx.currentTime, 0.015);
+    } else {
+      dom.videoA.muted = gainA === 0;
+      dom.videoB.muted = gainB === 0;
+      dom.videoA.volume = gainA;
+      dom.videoB.volume = gainB;
+    }
+
+    dom.btnAudioSoloA.classList.toggle("active", state.audioMode === "A");
+    dom.btnAudioSoloB.classList.toggle("active-b", state.audioMode === "B");
+    dom.btnAudioMix.classList.toggle("active-good", state.audioMode === "MIX");
+    dom.btnAudioMute.classList.toggle("active-warn", state.audioMode === "MUTE");
+
+    const labels = { A: "Solo A", B: "Solo B", MIX: "Mix A+B", MUTE: "Muted" };
+    dom.audioStatusPill.textContent = labels[state.audioMode] || "Solo A";
+    dom.volLabel.textContent = Math.round(v * 100) + "%";
+    updateHuds();
+  }
+
+  async function decodeWaveformPeaks(slotId, file) {
+    // Only decode audio waveform peek for reasonably sized media files (<= 64 MiB)
+    if (!file || file.size > 64 * 1024 * 1024) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    let tmpCtx = null;
+    try {
+      const arr = await file.arrayBuffer();
+      if (state.slots[slotId].mediaFile !== file) return;
+      tmpCtx = new AudioCtx();
+      const audioBuf = await tmpCtx.decodeAudioData(arr);
+      if (state.slots[slotId].mediaFile !== file) return;
+      const ch = audioBuf.getChannelData(0);
+      const bins = 400;
+      const step = Math.max(1, Math.floor(ch.length / bins));
+      const peaks = new Float32Array(bins);
+      for (let i = 0; i < bins; i += 1) {
+        let maxAbs = 0;
+        const start = i * step;
+        const end = Math.min(ch.length, start + step);
+        for (let j = start; j < end; j += 1) {
+          const a = Math.abs(ch[j]);
+          if (a > maxAbs) maxAbs = a;
+        }
+        peaks[i] = maxAbs;
+      }
+      state.slots[slotId].peaks = { data: peaks, duration: audioBuf.duration };
+      drawWaveformPeek();
+    } catch {
+      if (state.slots[slotId].mediaFile !== file) return;
+      // Silent video or unsupported codec in headless browser: waveform renders cleanly without peaks
+      state.slots[slotId].peaks = null;
+      drawWaveformPeek();
+    } finally {
+      if (tmpCtx) tmpCtx.close().catch(() => {});
+    }
+  }
+
+  function drawWaveformPeek() {
+    const canvas = dom.waveformCanvas;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Background halves: Left = TAIL (last seamSec), Right = HEAD (first seamSec)
+    ctx.fillStyle = "#0b101b";
+    ctx.fillRect(0, 0, w / 2, h);
+    ctx.fillStyle = "#0d1320";
+    ctx.fillRect(w / 2, 0, w / 2, h);
+
+    // Center baseline
+    ctx.strokeStyle = "#1f2b42";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+
+    const slot = state.slots[state.seamSlot];
+    const vid = state.seamSlot === "A" ? dom.videoA : dom.videoB;
+    const dur = slot.duration || (vid.duration && Number.isFinite(vid.duration) ? vid.duration : state.totalFrames / state.fps);
+    const seamSec = Math.min(state.seamSec, dur / 2 || state.seamSec);
+
+    if (slot.peaks && slot.peaks.data && slot.peaks.duration > 0) {
+      const peaks = slot.peaks.data;
+      const pDur = slot.peaks.duration;
+      const halfW = w / 2;
+
+      // Draw tail peaks on left half [dur - seamSec .. dur]
+      ctx.fillStyle = "#fb923c";
+      for (let x = 0; x < halfW; x += 2) {
+        const t = Math.max(0, pDur - seamSec + (x / halfW) * seamSec);
+        const idx = Math.min(peaks.length - 1, Math.floor((t / pDur) * peaks.length));
+        const amp = Math.max(2, peaks[idx] * (h * 0.42));
+        ctx.fillRect(x, h / 2 - amp, 1.5, amp * 2);
+      }
+      // Draw head peaks on right half [0 .. seamSec]
+      ctx.fillStyle = "#38bdf8";
+      for (let x = 0; x < halfW; x += 2) {
+        const t = Math.min(pDur, (x / halfW) * seamSec);
+        const idx = Math.min(peaks.length - 1, Math.floor((t / pDur) * peaks.length));
+        const amp = Math.max(2, peaks[idx] * (h * 0.42));
+        ctx.fillRect(halfW + x, h / 2 - amp, 1.5, amp * 2);
+      }
+    } else if (audioGraph.analyser && state.playing) {
+      // Live time-domain oscilloscope fallback
+      const buf = new Uint8Array(audioGraph.analyser.frequencyBinCount);
+      audioGraph.analyser.getByteTimeDomainData(buf);
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (let i = 0; i < buf.length; i += 1) {
+        const x = (i / (buf.length - 1)) * w;
+        const y = (buf[i] / 255) * h;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    } else {
+      // Subtle grid hint
+      ctx.fillStyle = "#4b5f83";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.fillText("TAIL (last " + state.seamSec.toFixed(1) + "s)", 10, 16);
+      ctx.fillText("HEAD (first " + state.seamSec.toFixed(1) + "s)", w / 2 + 10, 16);
+      ctx.fillStyle = "#64748b";
+      ctx.fillText("Load clip with audio to inspect seam waveform", 10, h - 10);
+    }
+
+    // Center seam boundary line
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(w / 2, 0);
+    ctx.lineTo(w / 2, h);
+    ctx.stroke();
+
+    // Labels
+    ctx.fillStyle = "#fde68a";
+    ctx.font = "bold 10px ui-monospace, monospace";
+    ctx.fillText("SEAM", w / 2 + 5, 13);
+
+    // Playhead cursor inside seam view
+    if (dur > 0 && seamSec > 0) {
+      const ct = vid.readyState >= 1 ? vid.currentTime : (state.currentFrame / state.fps);
+      let cursorX = null;
+      if (ct >= dur - seamSec) {
+        cursorX = ((ct - (dur - seamSec)) / seamSec) * (w / 2);
+      } else if (ct <= seamSec) {
+        cursorX = (w / 2) + (ct / seamSec) * (w / 2);
+      }
+      if (cursorX !== null) {
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cursorX, 0);
+        ctx.lineTo(cursorX, h);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // =========================================================================
+  // 6. VIEWPORT, WIPE SLIDER, ZOOM/PAN, PLAYBACK & FRAME STEPPING
+  // =========================================================================
+
+  function setViewMode(mode) {
+    state.viewMode = mode === "wipe" ? "wipe" : "split";
+    const isWipe = state.viewMode === "wipe";
+    dom.viewportContainer.className = isWipe ? "viewport-wipe" : "viewport-split";
+    dom.wipeDivider.classList.toggle("visible", isWipe);
+    dom.btnModeSplit.classList.toggle("active", !isWipe);
+    dom.btnModeWipe.classList.toggle("active", isWipe);
+    applyWipePosition();
+  }
+
+  function applyWipePosition() {
+    const pct = Math.max(0, Math.min(100, state.wipePct));
+    state.wipePct = pct;
+    dom.wipeDivider.style.left = pct + "%";
+    dom.wipeDivider.setAttribute("aria-valuenow", String(Math.round(pct)));
+    if (state.viewMode === "wipe") {
+      dom.paneB.style.clipPath = "inset(0 0 0 " + pct + "%)";
+    } else {
+      dom.paneB.style.clipPath = "";
+    }
+  }
+
+  function applyTransform() {
+    const t = "translate(" + state.panX.toFixed(1) + "px, " + state.panY.toFixed(1) + "px) scale(" + state.zoom.toFixed(3) + ")";
+    dom.transformA.style.transform = t;
+    dom.transformB.style.transform = t;
+    dom.zoomReadout.textContent = Math.round(state.zoom * 100) + "%";
+  }
+
+  function getActiveVideos() {
+    const vids = [];
+    if (state.slots.A.mediaKind === "video") vids.push(dom.videoA);
+    if (state.slots.B.mediaKind === "video") vids.push(dom.videoB);
+    return vids;
+  }
+
+  function getPrimaryVideo() {
+    if (state.slots.A.mediaKind === "video") return dom.videoA;
+    if (state.slots.B.mediaKind === "video") return dom.videoB;
+    return null;
+  }
+
+  function recomputeTimelineLength() {
+    const candidates = [];
+    for (const id of ["A", "B"]) {
+      const s = state.slots[id];
+      if (s.duration > 0) candidates.push(Math.max(1, Math.round(s.duration * state.fps)));
+      if (s.meta && s.meta.totalFrames > 1) {
+        const metaFps = s.meta.fps || 24;
+        const scaled = Math.round(s.meta.totalFrames * (state.fps / metaFps));
+        candidates.push(scaled);
+      }
+    }
+    state.totalFrames = candidates.length ? Math.max(...candidates) : 124;
+    if (state.currentFrame >= state.totalFrames) {
+      state.currentFrame = Math.max(0, state.totalFrames - 1);
+    }
+    const eq24 = Math.max(5, Math.round(state.totalFrames / (state.fps / 24)));
+    dom.calcTotalFrames.value = String(eq24);
+    renderScrubberTicks();
+    updateTransportUI();
+    updateCalculatorUI();
+  }
+
+  function renderScrubberTicks() {
+    dom.scrubberTicks.textContent = "";
+    const fpsScale = state.fps / 24;
+    const eq24Total = Math.round(state.totalFrames / fpsScale);
+    const ticks = calcAllGridTicks(eq24Total);
+    const maxIdx = Math.max(1, state.totalFrames - 1);
+    // Avoid label crowding on very long clips
+    const labelEvery = ticks.length > 14 ? 2 : 1;
+
+    ticks.forEach((f24, idx) => {
+      const scaledFrame = Math.round(f24 * fpsScale);
+      const pct = Math.min(100, Math.max(0, (scaledFrame / maxIdx) * 100));
+      const el = document.createElement("div");
+      el.className = "h3-tick";
+      el.style.left = pct + "%";
+      el.dataset.frame24 = String(f24);
+      el.dataset.frameScaled = String(scaledFrame);
+      el.title = "Causal 17k+5 trim point: " + f24 + "f (" + framesToLatents(f24) + " latents)";
+
+      const bar = document.createElement("div");
+      bar.className = "h3-tick-bar";
+      el.appendChild(bar);
+
+      if (idx % labelEvery === 0 || idx === ticks.length - 1) {
+        const lbl = document.createElement("span");
+        lbl.className = "h3-tick-lbl";
+        lbl.textContent = String(f24);
+        el.appendChild(lbl);
+      }
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        seekToFrame(scaledFrame);
+      });
+      dom.scrubberTicks.appendChild(el);
+    });
+  }
+
+  function updateSeamHighlights() {
+    const dur = state.totalFrames / state.fps;
+    const show = state.loopSeam && dur > 0;
+    dom.seamZoneHead.classList.toggle("visible", show);
+    dom.seamZoneTail.classList.toggle("visible", show);
+    if (show) {
+      const pct = Math.min(50, (state.seamSec / dur) * 100);
+      dom.seamZoneHead.style.left = "0%";
+      dom.seamZoneHead.style.width = pct + "%";
+      dom.seamZoneTail.style.left = (100 - pct) + "%";
+      dom.seamZoneTail.style.width = pct + "%";
+    }
+  }
+
+  function updateTransportUI() {
+    const maxIdx = Math.max(1, state.totalFrames - 1);
+    const pct = Math.min(100, Math.max(0, (state.currentFrame / maxIdx) * 100));
+    dom.scrubberFill.style.width = pct + "%";
+    dom.scrubberThumb.style.left = pct + "%";
+    dom.scrubberWrap.setAttribute("aria-valuenow", String(Math.round(pct)));
+
+    dom.curFrameLabel.textContent = String(state.currentFrame);
+    dom.totalFramesLabel.textContent = String(state.totalFrames);
+    const curSec = state.currentFrame / state.fps;
+    const totSec = state.totalFrames / state.fps;
+    dom.timecodeLabel.textContent = curSec.toFixed(3) + "s / " + totSec.toFixed(3) + "s";
+
+    const eq24 = Math.round(state.currentFrame / (state.fps / 24));
+    const aligned = isLegalH3Frames(eq24);
+    dom.gridAlignBadge.textContent = aligned
+      ? ("17k+5 EXACT (" + framesToLatents(eq24) + "L)")
+      : ("24f eq: " + eq24 + "f");
+    dom.gridAlignBadge.className = aligned ? "pill pill-good" : "pill";
+
+    dom.btnPlayPause.textContent = state.playing ? "Pause" : "Play";
+    dom.btnPlayPause.classList.toggle("active", state.playing);
+
+    dom.calcTargetFrame.value = String(eq24);
+    updateCalculatorUI();
+    updateHuds();
+    updateSeamHighlights();
+    drawWaveformPeek();
+  }
+
+  function updateHuds() {
+    for (const id of ["A", "B"]) {
+      const hud = id === "A" ? dom.hudA : dom.hudB;
+      const slot = state.slots[id];
+      const parts = [id];
+      if (slot.meta) {
+        parts.push(slot.meta.fileName);
+        if (slot.meta.width && slot.meta.height) parts.push(slot.meta.width + "x" + slot.meta.height);
+      } else {
+        parts.push("Empty");
+      }
+      if (slot.mediaKind === "video") {
+        parts.push("F " + String(state.currentFrame).padStart(4, "0"));
+        const audOn = state.audioMode === id || state.audioMode === "MIX";
+        parts.push(audOn ? "AUD" : "MUTE");
+      }
+      hud.textContent = parts.join(" · ");
+    }
+  }
+
+  function seekToFrame(frameIdx) {
+    const clamped = Math.max(0, Math.min(Math.max(0, state.totalFrames - 1), Math.round(frameIdx)));
+    state.currentFrame = clamped;
+    // Small epsilon inside frame interval avoids landing just before previous keyframe boundary
+    const targetSec = (clamped + 0.001) / state.fps;
+    for (const vid of getActiveVideos()) {
+      const maxT = Number.isFinite(vid.duration) ? Math.max(0, vid.duration - 0.001) : targetSec;
+      try {
+        vid.currentTime = Math.min(maxT, Math.max(0, targetSec));
+      } catch {
+        // Ignore seek errors on unready media
+      }
+    }
+    updateTransportUI();
+  }
+
+  function stepFrame(delta) {
+    if (state.playing) setPlaying(false);
+    seekToFrame(state.currentFrame + delta);
+  }
+
+  function jumpGridTick(dir) {
+    const fpsScale = state.fps / 24;
+    const eq24Total = Math.round(state.totalFrames / fpsScale);
+    const ticks = calcAllGridTicks(eq24Total).map((f) => Math.round(f * fpsScale));
+    if (!ticks.length) return;
+    if (dir > 0) {
+      const next = ticks.find((t) => t > state.currentFrame);
+      seekToFrame(next !== undefined ? next : ticks[ticks.length - 1]);
+    } else {
+      const prev = [...ticks].reverse().find((t) => t < state.currentFrame);
+      seekToFrame(prev !== undefined ? prev : 0);
+    }
+  }
+
+  function getSyncMasterVideo() {
+    if (state.loopSeam) {
+      if (state.seamSlot === "A" && state.slots.A.mediaKind === "video") return dom.videoA;
+      if (state.seamSlot === "B" && state.slots.B.mediaKind === "video") return dom.videoB;
+    }
+    return getPrimaryVideo();
+  }
+
+  function setPlaying(shouldPlay) {
+    const vids = getActiveVideos();
+    state.playing = Boolean(shouldPlay);
+    if (state.playing && vids.length) {
+      ensureAudioGraph();
+      applyAudioRouting();
+      if (state.loopSeam) {
+        const seamVid = getSyncMasterVideo();
+        const dur = seamVid ? (seamVid.duration || (state.totalFrames / state.fps)) : 0;
+        if (seamVid && Number.isFinite(dur) && dur > 0) {
+          const seamWin = Math.min(state.seamSec, dur / 2);
+          const startTail = Math.max(0, dur - seamWin);
+          if (seamVid.currentTime < startTail && seamVid.currentTime > seamWin) {
+            for (const v of vids) v.currentTime = startTail;
+          }
+        }
+      }
+      for (const v of vids) {
+        v.playbackRate = state.speed;
+        v.play().catch(() => {});
+      }
+      schedulePlaybackSync();
+    } else {
+      for (const v of vids) v.pause();
+    }
+    updateTransportUI();
+  }
+
+  let rAFId = 0;
+  function onVideoTick(mediaTime) {
+    const primary = getSyncMasterVideo();
+    if (!primary) return;
+
+    const nowSec = typeof mediaTime === "number" ? mediaTime : primary.currentTime;
+    const dur = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : (state.totalFrames / state.fps);
+
+    // Loop Seam Tester state machine: [dur - seamSec .. dur] -> [0 .. seamSec] -> [dur - seamSec]
+    let wrapped = false;
+    if (state.loopSeam && dur > 0.2) {
+      const seamWin = Math.min(state.seamSec, dur / 2);
+      const tailStart = Math.max(0, dur - seamWin);
+      if (nowSec >= dur - (0.5 / state.fps)) {
+        state.seamPhase = "head";
+        wrapped = true;
+        for (const v of getActiveVideos()) v.currentTime = 0;
+        dom.seamStatePill.textContent = "HEAD (0.00s → " + seamWin.toFixed(1) + "s)";
+      } else if (nowSec > seamWin && nowSec < tailStart) {
+        state.seamPhase = "tail";
+        wrapped = true;
+        for (const v of getActiveVideos()) v.currentTime = tailStart;
+        dom.seamStatePill.textContent = "TAIL (" + tailStart.toFixed(2) + "s → end)";
+      } else if (nowSec >= tailStart) {
+        state.seamPhase = "tail";
+        dom.seamStatePill.textContent = "TAIL (" + nowSec.toFixed(2) + "s)";
+      } else {
+        state.seamPhase = "head";
+        dom.seamStatePill.textContent = "HEAD (" + nowSec.toFixed(2) + "s)";
+      }
+    }
+
+    // Resume active videos if an EOF/seam wrap paused playback while state.playing is true
+    if (wrapped && state.playing) {
+      for (const v of getActiveVideos()) {
+        if (v.paused) {
+          v.playbackRate = state.speed;
+          v.play().catch(() => {});
+        }
+      }
+    }
+
+    // Drift correction for secondary video
+    const vids = getActiveVideos();
+    if (vids.length === 2) {
+      const other = vids[0] === primary ? vids[1] : vids[0];
+      if (Number.isFinite(other.duration) && Math.abs(other.currentTime - primary.currentTime) > 0.06) {
+        other.currentTime = Math.min(other.duration, primary.currentTime);
+      }
+    }
+
+    state.currentFrame = Math.min(Math.max(0, state.totalFrames - 1), Math.floor(primary.currentTime * state.fps + 0.0001));
+    updateTransportUI();
+
+    if (state.playing) {
+      schedulePlaybackSync();
+    }
+  }
+
+  function schedulePlaybackSync() {
+    const primary = getSyncMasterVideo();
+    if (!primary || !state.playing) return;
+    if (typeof primary.requestVideoFrameCallback === "function") {
+      primary.requestVideoFrameCallback((_now, meta) => {
+        if (state.playing) onVideoTick(meta && typeof meta.mediaTime === "number" ? meta.mediaTime : primary.currentTime);
+      });
+    } else {
+      cancelAnimationFrame(rAFId);
+      rAFId = requestAnimationFrame(() => {
+        if (state.playing) onVideoTick(primary.currentTime);
+      });
+    }
+  }
+
+  // =========================================================================
+  // 7. LOADING FILES INTO SLOT A / SLOT B & RENDERING DIFF / CALCULATOR
+  // =========================================================================
+
+  function detachSlotMediaElements(slotId) {
+    const vid = slotId === "A" ? dom.videoA : dom.videoB;
+    const img = slotId === "A" ? dom.imgA : dom.imgB;
+    vid.pause();
+    vid.removeAttribute("src");
+    vid.load();
+    vid.classList.remove("visible");
+    img.removeAttribute("src");
+    img.classList.remove("visible");
+  }
+
+  function clearSlot(slotId) {
+    const slot = state.slots[slotId];
+    detachSlotMediaElements(slotId);
+    if (slot.objectUrl) {
+      URL.revokeObjectURL(slot.objectUrl);
+      slot.objectUrl = null;
+    }
+    slot.mediaKind = null;
+    slot.mediaFile = null;
+    slot.meta = null;
+    slot.duration = 0;
+    slot.peaks = null;
+
+    const empty = slotId === "A" ? dom.emptyA : dom.emptyB;
+    empty.style.display = "";
+
+    const nameEl = slotId === "A" ? dom.slotAName : dom.slotBName;
+    const subEl = slotId === "A" ? dom.slotASub : dom.slotBSub;
+    nameEl.textContent = "Drop MP4, PNG, .json, .h3cont / .h3full";
+    subEl.textContent = slotId === "A"
+      ? "Zero-copy header slice (<1 ms) · Drop companion latent + MP4 together"
+      : "Compare parameters, seeds, LoRAs, and frames side-by-side";
+
+    recomputeTimelineLength();
+    renderDiffTable();
+    drawWaveformPeek();
+  }
+
+  async function loadFilesIntoSlot(slotId, fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const slot = state.slots[slotId];
+
+    // If a new visual media file (video or png) is dropped, detach elements BEFORE revoking blob URL
+    const hasNewMedia = files.some((f) => /\.(mp4|webm|mov|m4v|png|jpg|jpeg|webp)$/i.test(f.name));
+    if (hasNewMedia) {
+      detachSlotMediaElements(slotId);
+      if (slot.objectUrl) {
+        URL.revokeObjectURL(slot.objectUrl);
+        slot.objectUrl = null;
+      }
+      slot.mediaKind = null;
+      slot.mediaFile = null;
+      slot.duration = 0;
+      slot.peaks = null;
+      slot.meta = null;
+    }
+
+    let totalMs = 0;
+    let totalBytesRead = 0;
+    let totalFileBytes = 0;
+
+    for (const file of files) {
+      let parsed;
+      try {
+        parsed = await parseFile(file);
+      } catch (err) {
+        parsed = {
+          sourceType: "Parse Error",
+          fileName: file.name,
+          fileSize: file.size,
+          bytesRead: 0,
+          parseMs: 0,
+          format: String(err && err.message ? err.message : err),
+          frames: 0,
+          totalFrames: 0,
+          width: 0,
+          height: 0,
+          fps: 24,
+          seed: null,
+          seeds: [],
+          direction: "",
+          hasAudio: null,
+          isFull: false,
+          windowSpecs: [],
+          prompt: "",
+          negativePrompt: "",
+          loras: [],
+          extra: {},
+        };
+      }
+      totalMs += parsed.parseMs || 0;
+      totalBytesRead += parsed.bytesRead || 0;
+      totalFileBytes += file.size || 0;
+
+      const lower = file.name.toLowerCase();
+      const vid = slotId === "A" ? dom.videoA : dom.videoB;
+      const img = slotId === "A" ? dom.imgA : dom.imgB;
+      const empty = slotId === "A" ? dom.emptyA : dom.emptyB;
+
+      if (lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".m4v")) {
+        const url = URL.createObjectURL(file);
+        slot.objectUrl = url;
+        slot.mediaKind = "video";
+        slot.mediaFile = file;
+        parsed.mediaFileName = file.name;
+        img.classList.remove("visible");
+        empty.style.display = "none";
+        vid.src = url;
+        vid.playbackRate = state.speed;
+        vid.classList.add("visible");
+        decodeWaveformPeaks(slotId, file);
+      } else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")) {
+        const url = URL.createObjectURL(file);
+        slot.objectUrl = url;
+        slot.mediaKind = "image";
+        slot.mediaFile = file;
+        parsed.mediaFileName = file.name;
+        vid.pause();
+        vid.classList.remove("visible");
+        empty.style.display = "none";
+        img.src = url;
+        img.classList.add("visible");
+      }
+
+      slot.meta = mergeMetadata(slot.meta, parsed);
+    }
+
+    // Update FPS automatically if metadata explicitly declares 48 fps
+    if (slot.meta && (slot.meta.fps === 48 || slot.meta.fps === 24)) {
+      state.fps = slot.meta.fps;
+      dom.selFps.value = String(state.fps);
+    }
+
+    const nameEl = slotId === "A" ? dom.slotAName : dom.slotBName;
+    const subEl = slotId === "A" ? dom.slotASub : dom.slotBSub;
+    nameEl.textContent = slot.meta ? slot.meta.fileName : files[0].name;
+    const resTxt = slot.meta && slot.meta.width && slot.meta.height ? (slot.meta.width + "x" + slot.meta.height) : "—";
+    const fTxt = slot.meta && (slot.meta.totalFrames || slot.meta.frames) ? ((slot.meta.totalFrames || slot.meta.frames) + "f") : "—";
+    subEl.textContent =
+      (slot.meta ? slot.meta.sourceType : "") +
+      " · " + resTxt + " · " + fTxt +
+      " · read " + totalBytesRead + "B / " + totalFileBytes + "B in " + totalMs.toFixed(2) + " ms";
+
+    dom.parsePerfBadge.textContent =
+      "Last parse: " + totalMs.toFixed(2) + " ms (" + totalBytesRead + " B sliced)";
+
+    recomputeTimelineLength();
+    renderDiffTable();
+    applyAudioRouting();
+    return slot.meta;
+  }
+
+  function renderTokenDiffCell(td, text, otherText, isSecond) {
+    td.textContent = "";
+    if (!text) {
+      const em = document.createElement("span");
+      em.style.color = "var(--muted)";
+      em.textContent = "—";
+      td.appendChild(em);
+      return;
+    }
+    if (!otherText || text === otherText) {
+      td.textContent = text;
+      return;
+    }
+    const otherTokens = new Set(otherText.split(/(\s+)/).filter((t) => t.trim()));
+    const parts = text.split(/(\s+)/);
+    for (const part of parts) {
+      if (part.trim() && !otherTokens.has(part)) {
+        const span = document.createElement("span");
+        span.className = isSecond ? "diff-tok-added" : "diff-tok-changed";
+        span.textContent = part;
+        td.appendChild(span);
+      } else {
+        td.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function renderDiffTable() {
+    const metaA = state.slots.A.meta;
+    const metaB = state.slots.B.meta;
+    const rows = diffMetadata(metaA, metaB);
+    const diffCount = rows.filter((r) => r.isDiff).length;
+
+    dom.diffCountBadge.textContent = diffCount + (diffCount === 1 ? " diff" : " diffs");
+    dom.diffCountBadge.className = diffCount > 0 ? "pill pill-diff" : "pill pill-good";
+
+    const visibleRows = state.diffOnly ? rows.filter((r) => r.isDiff) : rows;
+    dom.diffTableBody.textContent = "";
+
+    if (!visibleRows.length) {
+      const tr = document.createElement("tr");
+      const tdKey = document.createElement("td");
+      tdKey.className = "key-col";
+      tdKey.textContent = "Status";
+      const tdVal = document.createElement("td");
+      tdVal.className = "val-col";
+      tdVal.colSpan = 2;
+      tdVal.style.color = "var(--muted)";
+      tdVal.textContent = (metaA || metaB)
+        ? (state.diffOnly ? "All parsed parameters match between Clip A and Clip B." : "No metadata extracted.")
+        : "Load any MP4, PNG, .json sidecar, or .h3cont / .h3full safetensors into Slot A or B to inspect headers and diff parameters.";
+      tr.appendChild(tdKey);
+      tr.appendChild(tdVal);
+      dom.diffTableBody.appendChild(tr);
+    } else {
+      for (const row of visibleRows) {
+        const tr = document.createElement("tr");
+        if (row.isDiff) tr.className = "is-diff";
+        tr.dataset.paramKey = row.key;
+
+        const tdKey = document.createElement("td");
+        tdKey.className = "key-col";
+        tdKey.textContent = row.key;
+
+        const tdA = document.createElement("td");
+        tdA.className = "val-col";
+        const tdB = document.createElement("td");
+        tdB.className = "val-col";
+
+        if (row.isDiff && (row.key === "Prompt" || row.key === "Negative Prompt" || row.key === "LoRAs")) {
+          renderTokenDiffCell(tdA, row.valA, row.valB, false);
+          renderTokenDiffCell(tdB, row.valB, row.valA, true);
+        } else {
+          tdA.textContent = row.valA || "—";
+          tdB.textContent = row.valB || "—";
+        }
+
+        tr.appendChild(tdKey);
+        tr.appendChild(tdA);
+        tr.appendChild(tdB);
+        dom.diffTableBody.appendChild(tr);
+      }
+    }
+
+    // Render window_specs breakdown for A and B if present
+    dom.windowSpecsContainer.textContent = "";
+    for (const [id, meta] of [["A", metaA], ["B", metaB]]) {
+      if (!meta || !meta.windowSpecs || !meta.windowSpecs.length) continue;
+      const box = document.createElement("div");
+      box.className = "spec-item";
+      const head = document.createElement("div");
+      head.style.fontWeight = "700";
+      head.style.marginBottom = "4px";
+      head.style.color = id === "A" ? "var(--a-color)" : "var(--b-color)";
+      head.textContent = "Clip " + id + " window_specs (" + meta.windowSpecs.length + " window" + (meta.windowSpecs.length === 1 ? "" : "s") + "):";
+      box.appendChild(head);
+
+      meta.windowSpecs.forEach((ws, idx) => {
+        const line = document.createElement("div");
+        line.style.marginTop = "3px";
+        line.textContent =
+          "W" + idx +
+          " [lat " + ws.start_lat + ".." + ws.end_lat + ", " + ws.frames + "f, overlap " + (ws.overlap_frames || 0) + "f, seed " + (ws.seed ?? "?") + "] " +
+          (ws.prompt || "");
+        box.appendChild(line);
+      });
+      dom.windowSpecsContainer.appendChild(box);
+    }
+  }
+
+  function updateCalculatorUI() {
+    const total = Math.max(5, parseInt(dom.calcTotalFrames.value, 10) || 124);
+    const target = Math.max(0, parseInt(dom.calcTargetFrame.value, 10) || 0);
+    const snap = snapToH3Grid(target);
+    const validTrims = calcTrimPoints(total);
+    const totalLat = framesToLatents(total);
+    const floorSec = (snap.floor / 24).toFixed(2);
+    const floorAud = audioLatentSteps(snap.floor);
+
+    dom.calcSummary.textContent =
+      "Clip length  : " + total + "f → " + totalLat + " video latents (" + (total / 24).toFixed(2) + "s @ 24fps)\n" +
+      "Target frame : " + target + "f " + (snap.exact ? "[ON 17k+5 GRID]" : "[off-grid]") + "\n" +
+      "Safe trim <= : " + snap.floor + "f (" + snap.floorLatents + "L, " + floorAud + " audio steps, " + floorSec + "s)\n" +
+      "Next grid >= : " + snap.ceil + "f (" + snap.ceilLatents + "L, " + (snap.ceil / 24).toFixed(2) + "s)\n" +
+      "Overlap grid : 5f (2L) · 22f (7L) · 39f (12L) · 56f (17L)";
+
+    dom.calcTrimChips.textContent = "";
+    if (!validTrims.length) {
+      const msg = document.createElement("span");
+      msg.style.color = "var(--muted)";
+      msg.textContent = "No salvage trims below " + total + "f (minimum salvage length is 22f).";
+      dom.calcTrimChips.appendChild(msg);
+      return;
+    }
+
+    const fpsScale = state.fps / 24;
+    for (const f24 of validTrims) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "trim-chip" + (f24 === snap.floor ? " recommended" : "");
+      btn.textContent = f24 + "f (" + framesToLatents(f24) + "L · " + (f24 / 24).toFixed(2) + "s)";
+      btn.dataset.trimFrames = String(f24);
+      btn.addEventListener("click", () => {
+        dom.calcTargetFrame.value = String(f24);
+        seekToFrame(Math.round(f24 * fpsScale));
+      });
+      dom.calcTrimChips.appendChild(btn);
+    }
+  }
+
+  // =========================================================================
+  // 8. 1-CLICK EXPORT EXACT CURRENT FRAME AS PNG
+  // =========================================================================
+
+  function getDrawableForSlot(slotId) {
+    const slot = state.slots[slotId];
+    if (slot.mediaKind === "video") {
+      const v = slotId === "A" ? dom.videoA : dom.videoB;
+      if (v.videoWidth > 0 && v.videoHeight > 0) {
+        return { el: v, width: v.videoWidth, height: v.videoHeight, name: slot.meta ? slot.meta.fileName : ("clip_" + slotId) };
+      }
+    } else if (slot.mediaKind === "image") {
+      const im = slotId === "A" ? dom.imgA : dom.imgB;
+      if (im.naturalWidth > 0 && im.naturalHeight > 0) {
+        return { el: im, width: im.naturalWidth, height: im.naturalHeight, name: slot.meta ? slot.meta.fileName : ("image_" + slotId) };
+      }
+    }
+    return null;
+  }
+
+  async function exportCurrentFrame(explicitSlot) {
+    const choice = explicitSlot || dom.selExportSlot.value || "A";
+    const canvas = document.createElement("canvas");
+    let stem = "h3_frame";
+
+    if (choice === "WIPE") {
+      const dA = getDrawableForSlot("A");
+      const dB = getDrawableForSlot("B");
+      if (!dA && !dB) {
+        dom.exportStatusPill.textContent = "No frame loaded";
+        dom.exportStatusPill.className = "pill pill-warn";
+        return null;
+      }
+      const w = Math.max(dA ? dA.width : 0, dB ? dB.width : 0);
+      const h = Math.max(dA ? dA.height : 0, dB ? dB.height : 0);
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (dA) ctx.drawImage(dA.el, 0, 0, w, h);
+      if (dB) {
+        const splitX = Math.round((state.wipePct / 100) * w);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(splitX, 0, w - splitX, h);
+        ctx.clip();
+        ctx.drawImage(dB.el, 0, 0, w, h);
+        ctx.restore();
+      }
+      stem = "h3_wipe_compare";
+    } else {
+      const d = getDrawableForSlot(choice) || getDrawableForSlot(choice === "A" ? "B" : "A");
+      if (!d) {
+        dom.exportStatusPill.textContent = "No visual media loaded";
+        dom.exportStatusPill.className = "pill pill-warn";
+        return null;
+      }
+      canvas.width = d.width;
+      canvas.height = d.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(d.el, 0, 0, d.width, d.height);
+      stem = d.name.replace(/\.[^.]+$/, "");
+    }
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) return null;
+
+    const filename = stem + "_f" + String(state.currentFrame).padStart(4, "0") + "_" + canvas.width + "x" + canvas.height + ".png";
+    const dataUrl = canvas.toDataURL("image/png");
+    const blobUrl = URL.createObjectURL(blob);
+
+    // Trigger download
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+    dom.exportThumb.src = dataUrl;
+    dom.exportThumb.classList.add("visible");
+    dom.exportStatusPill.textContent = "Exported PNG";
+    dom.exportStatusPill.className = "pill pill-good";
+    dom.exportMeta.textContent =
+      filename + "\n" +
+      canvas.width + "x" + canvas.height + " · Frame " + state.currentFrame +
+      " (" + (state.currentFrame / state.fps).toFixed(3) + "s) · " + blob.size + " B";
+
+    state.lastExport = {
+      filename,
+      width: canvas.width,
+      height: canvas.height,
+      frame: state.currentFrame,
+      sizeBytes: blob.size,
+      dataUrl,
+    };
+    return state.lastExport;
+  }
+
+  // =========================================================================
+  // 9. EVENT WIRING (DRAG/DROP, SCRUBBER, WIPE, ZOOM/PAN, SHORTCUTS)
+  // =========================================================================
+
+  function bindDropZone(el, slotId) {
+    el.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      el.classList.add("drag-over");
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        loadFilesIntoSlot(slotId, e.dataTransfer.files);
+      }
+    });
+  }
+  bindDropZone(dom.dropZoneA, "A");
+  bindDropZone(dom.dropZoneB, "B");
+  bindDropZone(dom.paneA, "A");
+  bindDropZone(dom.paneB, "B");
+
+  dom.btnLoadA.addEventListener("click", () => dom.fileInputA.click());
+  dom.btnLoadB.addEventListener("click", () => dom.fileInputB.click());
+  dom.fileInputA.addEventListener("change", (e) => {
+    if (e.target.files.length) loadFilesIntoSlot("A", e.target.files);
+    e.target.value = "";
+  });
+  dom.fileInputB.addEventListener("change", (e) => {
+    if (e.target.files.length) loadFilesIntoSlot("B", e.target.files);
+    e.target.value = "";
+  });
+  dom.btnClearA.addEventListener("click", () => clearSlot("A"));
+  dom.btnClearB.addEventListener("click", () => clearSlot("B"));
+
+  for (const [id, vid] of [["A", dom.videoA], ["B", dom.videoB]]) {
+    vid.addEventListener("loadedmetadata", () => {
+      const slot = state.slots[id];
+      slot.duration = Number.isFinite(vid.duration) ? vid.duration : 0;
+      if (slot.meta) {
+        if (!slot.meta.width && vid.videoWidth) slot.meta.width = vid.videoWidth;
+        if (!slot.meta.height && vid.videoHeight) slot.meta.height = vid.videoHeight;
+      }
+      recomputeTimelineLength();
+      renderDiffTable();
+    });
+    vid.addEventListener("ended", () => {
+      if (vid !== getSyncMasterVideo()) return;
+      if (state.loopSeam) {
+        onVideoTick(Number.isFinite(vid.duration) ? vid.duration : (state.totalFrames / state.fps));
+      } else {
+        setPlaying(false);
+      }
+    });
+  }
+
+  for (const [id, im] of [["A", dom.imgA], ["B", dom.imgB]]) {
+    im.addEventListener("load", () => {
+      const slot = state.slots[id];
+      if (slot.meta) {
+        if (!slot.meta.width && im.naturalWidth) slot.meta.width = im.naturalWidth;
+        if (!slot.meta.height && im.naturalHeight) slot.meta.height = im.naturalHeight;
+      }
+      updateHuds();
+      renderDiffTable();
+    });
+  }
+
+  dom.btnModeSplit.addEventListener("click", () => setViewMode("split"));
+  dom.btnModeWipe.addEventListener("click", () => setViewMode("wipe"));
+
+  dom.selSpeed.addEventListener("change", () => {
+    state.speed = parseFloat(dom.selSpeed.value) || 1.0;
+    for (const v of getActiveVideos()) v.playbackRate = state.speed;
+  });
+  dom.selFps.addEventListener("change", () => {
+    state.fps = parseInt(dom.selFps.value, 10) || 24;
+    recomputeTimelineLength();
+  });
+
+  // Zoom & Pan
+  dom.btnZoomIn.addEventListener("click", () => {
+    state.zoom = Math.min(8, state.zoom * 1.25);
+    applyTransform();
+  });
+  dom.btnZoomOut.addEventListener("click", () => {
+    state.zoom = Math.max(0.5, state.zoom / 1.25);
+    applyTransform();
+  });
+  dom.btnZoomReset.addEventListener("click", () => {
+    state.zoom = 1.0;
+    state.panX = 0;
+    state.panY = 0;
+    applyTransform();
+  });
+
+  dom.viewportArea.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+    state.zoom = Math.max(0.5, Math.min(8, state.zoom * factor));
+    applyTransform();
+  }, { passive: false });
+
+  let panning = false;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOrigX = 0;
+  let panOrigY = 0;
+  dom.viewportArea.addEventListener("pointerdown", (e) => {
+    if (e.target === dom.wipeDivider || e.target.closest("#wipeDivider")) return;
+    panning = true;
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panOrigX = state.panX;
+    panOrigY = state.panY;
+    dom.viewportArea.classList.add("panning");
+    dom.viewportArea.setPointerCapture(e.pointerId);
+  });
+  dom.viewportArea.addEventListener("pointermove", (e) => {
+    if (!panning) return;
+    state.panX = panOrigX + (e.clientX - panStartX);
+    state.panY = panOrigY + (e.clientY - panStartY);
+    applyTransform();
+  });
+  dom.viewportArea.addEventListener("pointerup", () => {
+    panning = false;
+    dom.viewportArea.classList.remove("panning");
+  });
+
+  // Draggable Wipe Slider
+  let draggingWipe = false;
+  dom.wipeDivider.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    draggingWipe = true;
+    dom.wipeDivider.setPointerCapture(e.pointerId);
+  });
+  dom.wipeDivider.addEventListener("pointermove", (e) => {
+    if (!draggingWipe) return;
+    const rect = dom.viewportArea.getBoundingClientRect();
+    if (rect.width > 0) {
+      state.wipePct = ((e.clientX - rect.left) / rect.width) * 100;
+      applyWipePosition();
+    }
+  });
+  dom.wipeDivider.addEventListener("pointerup", () => { draggingWipe = false; });
+
+  // Scrubber interaction
+  let scrubbing = false;
+  function scrubAtClientX(clientX) {
+    const rect = dom.scrubberWrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    seekToFrame(Math.round(ratio * Math.max(0, state.totalFrames - 1)));
+  }
+  dom.scrubberWrap.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".h3-tick")) return;
+    scrubbing = true;
+    dom.scrubberWrap.setPointerCapture(e.pointerId);
+    scrubAtClientX(e.clientX);
+  });
+  dom.scrubberWrap.addEventListener("pointermove", (e) => {
+    if (scrubbing) scrubAtClientX(e.clientX);
+  });
+  dom.scrubberWrap.addEventListener("pointerup", () => { scrubbing = false; });
+
+  // Transport buttons
+  dom.btnPlayPause.addEventListener("click", () => setPlaying(!state.playing));
+  dom.btnPrevFrame.addEventListener("click", () => stepFrame(-1));
+  dom.btnNextFrame.addEventListener("click", () => stepFrame(1));
+  dom.btnPrevTick.addEventListener("click", () => jumpGridTick(-1));
+  dom.btnNextTick.addEventListener("click", () => jumpGridTick(1));
+  dom.btnExportFrame.addEventListener("click", () => exportCurrentFrame());
+
+  // Audio controls
+  dom.btnAudioSoloA.addEventListener("click", () => { state.audioMode = "A"; ensureAudioGraph(); applyAudioRouting(); });
+  dom.btnAudioSoloB.addEventListener("click", () => { state.audioMode = "B"; ensureAudioGraph(); applyAudioRouting(); });
+  dom.btnAudioMix.addEventListener("click", () => { state.audioMode = "MIX"; ensureAudioGraph(); applyAudioRouting(); });
+  dom.btnAudioMute.addEventListener("click", () => { state.audioMode = "MUTE"; applyAudioRouting(); });
+  dom.rngVolume.addEventListener("input", () => {
+    state.volume = parseFloat(dom.rngVolume.value) || 0;
+    applyAudioRouting();
+  });
+
+  // Loop Seam Tester
+  function setLoopSeam(enabled) {
+    state.loopSeam = Boolean(enabled);
+    dom.btnLoopSeam.textContent = state.loopSeam ? "Loop Seam: ON" : "Loop Seam: OFF";
+    dom.btnLoopSeam.classList.toggle("active-warn", state.loopSeam);
+    dom.seamStatePill.textContent = state.loopSeam
+      ? ("Armed: Last " + state.seamSec.toFixed(1) + "s → First " + state.seamSec.toFixed(1) + "s")
+      : ("Idle (Last " + state.seamSec.toFixed(1) + "s → First " + state.seamSec.toFixed(1) + "s)");
+    updateSeamHighlights();
+    drawWaveformPeek();
+  }
+  dom.btnLoopSeam.addEventListener("click", () => setLoopSeam(!state.loopSeam));
+  dom.selSeamSlot.addEventListener("change", () => {
+    state.seamSlot = dom.selSeamSlot.value;
+    if (state.playing && state.loopSeam) schedulePlaybackSync();
+    drawWaveformPeek();
+  });
+  dom.selSeamSec.addEventListener("change", () => {
+    state.seamSec = parseFloat(dom.selSeamSec.value) || 1.5;
+    setLoopSeam(state.loopSeam);
+  });
+
+  // Diff controls
+  dom.chkDiffOnly.addEventListener("change", () => {
+    state.diffOnly = dom.chkDiffOnly.checked;
+    renderDiffTable();
+  });
+  dom.btnCopyDiffJson.addEventListener("click", () => {
+    const payload = JSON.stringify({ A: state.slots.A.meta, B: state.slots.B.meta }, null, 2);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(payload).catch(() => {});
+    }
+    dom.btnCopyDiffJson.textContent = "Copied!";
+    setTimeout(() => { dom.btnCopyDiffJson.textContent = "Copy JSON"; }, 1200);
+  });
+
+  // Calculator manual inputs
+  dom.calcTotalFrames.addEventListener("input", updateCalculatorUI);
+  dom.calcTargetFrame.addEventListener("input", updateCalculatorUI);
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    if (e.code === "Space") {
+      e.preventDefault();
+      setPlaying(!state.playing);
+    } else if (e.key === ",") {
+      e.preventDefault();
+      stepFrame(-1);
+    } else if (e.key === ".") {
+      e.preventDefault();
+      stepFrame(1);
+    } else if (e.key === "a" || e.key === "A") {
+      state.audioMode = "A";
+      ensureAudioGraph();
+      applyAudioRouting();
+    } else if (e.key === "b" || e.key === "B") {
+      state.audioMode = "B";
+      ensureAudioGraph();
+      applyAudioRouting();
+    } else if (e.key === "m" || e.key === "M") {
+      state.audioMode = "MUTE";
+      applyAudioRouting();
+    } else if (e.key === "l" || e.key === "L") {
+      setLoopSeam(!state.loopSeam);
+    } else if (e.key === "w" || e.key === "W") {
+      setViewMode(state.viewMode === "split" ? "wipe" : "split");
+    } else if (e.key === "e" || e.key === "E") {
+      exportCurrentFrame();
+    } else if (e.key === "0") {
+      state.zoom = 1.0;
+      state.panX = 0;
+      state.panY = 0;
+      applyTransform();
+    }
+  });
+
+  // Initial render
+  renderScrubberTicks();
+  updateTransportUI();
+  updateCalculatorUI();
+  applyAudioRouting();
+  drawWaveformPeek();
+
+  // Expose clean API for debugging & automated Playwright tests
+  window.H3MediaLab = {
+    state,
+    parseFile,
+    parseSafetensorsHeader,
+    parseMp4Comment,
+    parsePngMetadata,
+    parseJsonSidecar,
+    parseInfotext,
+    extractLoras,
+    diffMetadata,
+    calcTrimPoints,
+    calcAllGridTicks,
+    snapToH3Grid,
+    framesToLatents,
+    loadFilesIntoSlot,
+    clearSlot,
+    setViewMode,
+    setLoopSeam,
+    setPlaying,
+    getSyncMasterVideo,
+    onVideoTick,
+    seekToFrame,
+    stepFrame,
+    exportCurrentFrame,
+  };
+})();
+</script>
+</body>
+</html>
