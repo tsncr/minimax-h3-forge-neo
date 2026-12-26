@@ -484,6 +484,37 @@ class RecentLatentsTests(unittest.TestCase):
             self.assertEqual(len(recent_latents.list_recent_latents([root], limit=2)), 2)
             self.assertEqual(recent_latents.list_recent_latents([root], limit=0), [])
 
+    def test_default_limit_50_and_staging_dir_excluded_but_resolvable(self):
+        with tempfile.TemporaryDirectory(prefix="alice_cap50_") as tmp:
+            root = Path(tmp).resolve() / "outputs"
+            root.mkdir()
+            staging = root / recent_latents.UPLOAD_STAGING_DIRNAME
+            staging.mkdir()
+
+            for i in range(55):
+                p = root / f"clip_{i:02d}.h3cont.safetensors"
+                p.write_bytes(b"placeholder")
+                os.utime(p, (1000 + i, 1000 + i))
+
+            staged = staging / "deadbeef_uploaded.h3full.safetensors"
+            staged.write_bytes(b"placeholder")
+            os.utime(staged, (99999, 99999))
+            recent_latents.record_saved(staged, is_full=True)
+
+            # Default limit is 50 and staging directory files are excluded from scan AND tracked ring
+            choices = recent_latents.list_recent_latents([root])
+            self.assertEqual(len(choices), 50)
+            self.assertFalse(any(recent_latents.UPLOAD_STAGING_DIRNAME in val for _lbl, val in choices))
+
+            # ui_quick_route.refresh_choices also defaults to 50
+            fake_gr = _fake_gradio_module()
+            with _isolated_fake_gradio(fake_gr, ("ui_quick_route",)) as (ui_quick_route,):
+                ref = ui_quick_route.refresh_choices([root])
+                self.assertEqual(len(ref["choices"]), 50)
+
+            # resolve_recent_latent() MUST still accept staged upload files strictly inside allowed_roots
+            self.assertEqual(recent_latents.resolve_recent_latent(str(staged), [root]), str(staged))
+
     def test_resolve_recent_latent_rejects_attacks_and_never_leaks_paths(self):
         with tempfile.TemporaryDirectory(prefix="alice_host_") as tmp:
             base = Path(tmp).resolve()

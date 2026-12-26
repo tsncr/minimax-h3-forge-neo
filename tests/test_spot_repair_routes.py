@@ -127,11 +127,12 @@ class SpotRepairRoutesTests(unittest.TestCase):
                 "/h3/spot_repair/sam_segment",
                 "/h3/spot_repair/sam_track",
                 "/h3/spot_repair/status",
+                "/h3/spot_repair/upload",
             ],
         )
-        # Count registered route entries (must be exactly 9, no duplicates)
+        # Count registered route entries (must be exactly 10, no duplicates)
         route_count = len(spot_repair_routes._iter_route_paths(self.app) & set(paths))
-        self.assertEqual(route_count, 9)
+        self.assertEqual(route_count, 10)
         self.assertEqual(len([r for r in self.app.routes if getattr(r, "original_router", None) is not None]), 1)
         self.assertFalse(spot_repair_routes.register_routes(None))
 
@@ -666,6 +667,198 @@ class SpotRepairRoutesTests(unittest.TestCase):
             self.assertIn("left.h3cont.safetensors", status["value"])
             self.assertIn("right.h3cont.safetensors", status["value"])
             _assert_no_host_leak(self, status["value"], *self._forbidden_strings())
+
+    def test_upload_valid_corrupt_bad_ext_and_opaque_token_reuse(self):
+        raw_valid = self.ckpt.read_bytes()
+        res = self.client.post(
+            "/h3/spot_repair/upload",
+            content=raw_valid,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-H3-Filename": "uploaded%20scene.h3full.safetensors",
+                "X-H3-Tab": "txt2img",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        self.assertEqual(
+            set(data.keys()),
+            {
+                "ok",
+                "path",
+                "basename",
+                "width",
+                "height",
+                "frames",
+                "fps",
+                "valid_left_cuts",
+                "valid_right_starts",
+                "has_mp4",
+                "has_audio",
+                "armed_job",
+            },
+        )
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["basename"], "uploaded scene.h3full.safetensors")
+        self.assertEqual(data["width"], 64)
+        self.assertEqual(data["height"], 64)
+        self.assertEqual(data["frames"], 56)
+        self.assertEqual(data["fps"], 24)
+        self.assertTrue(data["has_audio"])
+        self.assertNotIn(os.sep, data["path"])
+        _assert_no_host_leak(self, res.text, *self._forbidden_strings())
+
+        # Staged inside .h3_spot_repair_uploads and hidden from list_recent_latents
+        staging = self.root / recent_latents.UPLOAD_STAGING_DIRNAME
+        staged_files = list(staging.iterdir())
+        self.assertEqual(len(staged_files), 1)
+        self.assertTrue(staged_files[0].name.endswith(".h3full.safetensors"))
+        self.assertFalse(
+            any(recent_latents.UPLOAD_STAGING_DIRNAME in val for _lbl, val in recent_latents.list_recent_latents([self.root]))
+        )
+
+        # Opaque token from upload works cleanly on /frame and /apply
+        token = data["path"]
+        with patch.object(spot_repair, "extract_single_frame_png", return_value=_make_png_bytes(64, 64)):
+            r_frame = self.client.get("/h3/spot_repair/frame", params={"path": token, "frame": 0})
+        self.assertEqual(r_frame.status_code, 200)
+        self.assertTrue(r_frame.content.startswith(b"\x89PNG"))
+
+        r_apply = self.client.post(
+            "/h3/spot_repair/apply",
+            json={
+                "tab": "txt2img",
+                "path": token,
+                "mode": "repair",
+                "in_frame": 5,
+                "out_frame": 20,
+                "strength": 0.65,
+                "steps": 4,
+                "keyframes": {"5": _make_mask_b64(64, 64)},
+            },
+        )
+        self.assertEqual(r_apply.status_code, 200, r_apply.text)
+        _assert_no_host_leak(self, r_apply.text, *self._forbidden_strings())
+
+        # Corrupt safetensors rejected with HTTP 400 basename-only error and cleaned up
+        before_count = len(list(staging.iterdir()))
+        r_corrupt = self.client.post(
+            "/h3/spot_repair/upload",
+            content=b"not-a-valid-safetensors-checkpoint",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-H3-Filename": "broken_clip.h3cont.safetensors",
+            },
+        )
+        self.assertEqual(r_corrupt.status_code, 400)
+        self.assertIn("broken_clip.h3cont.safetensors", r_corrupt.json()["error"])
+        _assert_no_host_leak(self, r_corrupt.text, *self._forbidden_strings())
+        self.assertEqual(len(list(staging.iterdir())), before_count)
+
+        # Bad extensions, empty stem, missing header, empty body, invalid tab -> HTTP 400
+        bad_cases = [
+            (b"abc", {"X-H3-Filename": "weights.safetensors"}),
+            (b"abc", {"X-H3-Filename": "video.mp4"}),
+            (b"abc", {"X-H3-Filename": ".h3full.safetensors"}),
+            (b"abc", {}),
+            (b"", {"X-H3-Filename": "empty.h3full.safetensors"}),
+            (raw_valid, {"X-H3-Filename": "ok.h3full.safetensors", "X-H3-Tab": "bogus"}),
+        ]
+        for content, hdrs in bad_cases:
+            with self.subTest(headers=hdrs, size=len(content)):
+                r_bad = self.client.post("/h3/spot_repair/upload", content=content, headers=hdrs)
+                self.assertEqual(r_bad.status_code, 400)
+                _assert_no_host_leak(self, r_bad.text, *self._forbidden_strings())
+        self.assertEqual(len(list(staging.iterdir())), before_count)
+
+        # Oversized Content-Length -> HTTP 413 without touching disk
+        r_big = self.client.post(
+            "/h3/spot_repair/upload",
+            content=b"tiny",
+            headers={
+                "X-H3-Filename": "huge.h3full.safetensors",
+                "Content-Length": str(spot_repair_routes._MAX_UPLOAD_BYTES + 1),
+            },
+        )
+        self.assertEqual(r_big.status_code, 413)
+        _assert_no_host_leak(self, r_big.text, *self._forbidden_strings())
+        self.assertEqual(len(list(staging.iterdir())), before_count)
+
+        # Traversal in X-H3-Filename never escapes staging dir
+        r_trav = self.client.post(
+            "/h3/spot_repair/upload",
+            content=raw_valid,
+            headers={"X-H3-Filename": "../escape_attempt.h3cont.safetensors"},
+        )
+        self.assertEqual(r_trav.status_code, 200, r_trav.text)
+        self.assertEqual(r_trav.json()["basename"], "escape_attempt.h3cont.safetensors")
+        self.assertFalse((self.base / "escape_attempt.h3cont.safetensors").exists())
+        _assert_no_host_leak(self, r_trav.text, *self._forbidden_strings())
+
+    def test_inspect_resolves_gradio4_display_label_basename_and_empty_placeholder(self):
+        stitched_name = "00021-1378293211-stitched.h3full.safetensors"
+        sub_a = self.root / "batch_a"
+        sub_b = self.root / "batch_b"
+        sub_a.mkdir()
+        sub_b.mkdir()
+        stitched_old = sub_a / stitched_name
+        stitched_new = sub_b / stitched_name
+        _write_full_ckpt(stitched_old, frames=39, width=64, height=64, with_audio=False)
+        _write_full_ckpt(stitched_new, frames=56, width=64, height=64, with_audio=True)
+        os.utime(stitched_old, (1000, 1000))
+        os.utime(stitched_new, (5000, 5000))
+
+        # Exact Gradio 4 dropdown display label (matches older clip specifically via exact metadata)
+        label_old = f"{stitched_name} (full · 39f · 64x64)"
+        r_old = self.client.post("/h3/spot_repair/inspect", json={"path": label_old, "tab": "txt2img"})
+        self.assertEqual(r_old.status_code, 200, r_old.text)
+        self.assertEqual(r_old.json()["basename"], stitched_name)
+        self.assertEqual(r_old.json()["frames"], 39)
+        _assert_no_host_leak(self, r_old.text, *self._forbidden_strings())
+
+        # Exact Gradio 4 display label for newer clip
+        label_new = f"{stitched_name} (full · 56f · 64x64)"
+        r_new = self.client.post("/h3/spot_repair/inspect", json={"path": label_new, "tab": "txt2img"})
+        self.assertEqual(r_new.status_code, 200, r_new.text)
+        self.assertEqual(r_new.json()["frames"], 56)
+        self.assertTrue(r_new.json()["has_audio"])
+        _assert_no_host_leak(self, r_new.text, *self._forbidden_strings())
+
+        # User-reported exact label format with different dims still falls back to matching bare basename (newest)
+        r_live_fmt = self.client.post(
+            "/h3/spot_repair/inspect",
+            json={"path": f"{stitched_name} (full · 821f · 1024x576)", "tab": "txt2img"},
+        )
+        self.assertEqual(r_live_fmt.status_code, 200, r_live_fmt.text)
+        self.assertEqual(r_live_fmt.json()["frames"], 56)
+        _assert_no_host_leak(self, r_live_fmt.text, *self._forbidden_strings())
+
+        # Bare safe basename resolves to newest matching clip inside allowed roots
+        r_bare = self.client.post("/h3/spot_repair/inspect", json={"path": stitched_name, "tab": "txt2img"})
+        self.assertEqual(r_bare.status_code, 200, r_bare.text)
+        self.assertEqual(r_bare.json()["frames"], 56)
+        _assert_no_host_leak(self, r_bare.text, *self._forbidden_strings())
+
+        # Empty-picker placeholder labels behave as "" (falling back to latest saved)
+        recent_latents.record_saved(self.ckpt, is_full=True)
+        for placeholder in ("No recent latents yet — generate a clip or click ↻", "No recent H3 latents yet"):
+            with self.subTest(placeholder=placeholder):
+                r_ph = self.client.post("/h3/spot_repair/inspect", json={"path": placeholder, "tab": "txt2img"})
+                self.assertEqual(r_ph.status_code, 200, r_ph.text)
+                self.assertEqual(r_ph.json()["basename"], self.ckpt.name)
+
+        # Traversal, outside basename, and disguised non-latent labels MUST still return HTTP 400
+        for bad in (
+            f"../{stitched_name}",
+            f"..\\{stitched_name}",
+            "evil.txt (full · 10f · 512x512)",
+            "secret_clip.h3full.safetensors",
+            "missing_clip.h3full.safetensors (full · 73f · 640x360)",
+        ):
+            with self.subTest(bad=bad):
+                r_bad = self.client.post("/h3/spot_repair/inspect", json={"path": bad, "tab": "txt2img"})
+                self.assertEqual(r_bad.status_code, 400)
+                _assert_no_host_leak(self, r_bad.text, *self._forbidden_strings())
 
 
 if __name__ == "__main__":

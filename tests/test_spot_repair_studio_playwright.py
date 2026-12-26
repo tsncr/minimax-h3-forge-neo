@@ -194,6 +194,9 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
         initial_status: dict[str, Any] | None = None,
         apply_fallback_note: str | None = None,
         armed_job: dict[str, Any] | None = None,
+        inspect_status: int = 200,
+        inspect_error: str = "No recent latent found.",
+        upload_handler_response: dict[str, Any] | None = None,
     ):
         page = self._browser.new_page(viewport={"width": 1440, "height": 900})
         self.addCleanup(page.close)
@@ -226,9 +229,50 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
                     ),
                 )
                 return
+            if "/h3/spot_repair/upload" in url:
+                headers = {k.lower(): v for k, v in (req.headers or {}).items()}
+                raw_bytes = req.post_data_buffer or b""
+                recorded_requests.append(
+                    {
+                        "endpoint": "upload",
+                        "headers": headers,
+                        "size": len(raw_bytes),
+                    }
+                )
+                fname = headers.get("x-h3-filename", "uploaded.h3full.safetensors")
+                from urllib.parse import unquote
+
+                decoded_name = unquote(fname)
+                payload = upload_handler_response or {
+                    "ok": True,
+                    "path": "tok_uploaded_56f",
+                    "basename": decoded_name,
+                    "width": 512,
+                    "height": 320,
+                    "frames": 56,
+                    "fps": 24,
+                    "valid_left_cuts": [22, 39],
+                    "valid_right_starts": [17, 34],
+                    "has_mp4": False,
+                    "has_audio": True,
+                    "armed_job": None,
+                }
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(payload),
+                )
+                return
             if "/h3/spot_repair/inspect" in url:
                 body = req.post_data_json or {}
                 recorded_requests.append({"endpoint": "inspect", "body": body})
+                if inspect_status != 200:
+                    route.fulfill(
+                        status=inspect_status,
+                        content_type="application/json",
+                        body=json.dumps({"ok": False, "error": inspect_error}),
+                    )
+                    return
                 route.fulfill(
                     status=200,
                     content_type="application/json",
@@ -693,6 +737,151 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
         self.assertLessEqual(rr["sh"], rr["ch"] + 1, f"Right rail vertical overflow in Stretch mode at 1280x800: {rr}")
         self.assertEqual(ce, [])
         self.assertEqual(pe, [])
+
+    def test_load_file_drag_drop_empty_state_fallback_and_display_label(self):
+        # 1) Empty-state open when recent latent is empty and /inspect returns 400
+        page, ce, pe, reqs = self._open_mock_studio(
+            inspect_status=400,
+            inspect_error="No recent latent found. Generate a clip first.",
+        )
+        # Clear mock recent select so initialSource is ""
+        page.evaluate("() => { document.querySelector('#txt2img_h3_recent_latent select').innerHTML = ''; }")
+        page.click("#txt2img_h3_route_spot_repair")
+        page.wait_for_selector("#h3-spot-repair-modal.is-open")
+        page.wait_for_selector("#h3-sr-empty-state:not([hidden])")
+        self.assertIn(
+            "Drop a .h3full / .h3cont file here or click Load file",
+            page.text_content("#h3-sr-empty-state") or "",
+        )
+        self.assertTrue(page.locator("#h3-sr-apply-btn").is_disabled())
+        self.assertTrue(page.locator("#h3-sr-load-file").is_visible())
+
+        # Check top bar zero overflow/clipping at 1920/1440/1280 in empty state
+        for width, height in ((1920, 1080), (1440, 900), (1280, 800)):
+            with self.subTest(empty_viewport=f"{width}x{height}"):
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(50)
+                metrics = page.evaluate("""() => {
+                    const top = document.querySelector('.h3-sr-topbar');
+                    const shell = document.querySelector('.h3-sr-shell').getBoundingClientRect();
+                    const loadBtn = document.getElementById('h3-sr-load-file').getBoundingClientRect();
+                    const btns = [...document.querySelectorAll('.h3-sr-topbar button')];
+                    return {
+                        sw: top.scrollWidth,
+                        cw: top.clientWidth,
+                        loadVisible: loadBtn.width > 30 && loadBtn.right <= shell.right + 1,
+                        clippedBtns: btns.filter((b) => b.getBoundingClientRect().right > shell.right + 1).length,
+                    };
+                }""")
+                self.assertLessEqual(metrics["sw"], metrics["cw"] + 1, metrics)
+                self.assertTrue(metrics["loadVisible"], metrics)
+                self.assertEqual(metrics["clippedBtns"], 0, metrics)
+
+        # 2) Load file... button uploads raw application/octet-stream with X-H3-Filename + X-H3-Tab
+        page.set_input_files(
+            "#h3-sr-file-input",
+            {
+                "name": "my uploaded clip.h3full.safetensors",
+                "mimeType": "application/octet-stream",
+                "buffer": b"fake-valid-bytes",
+            },
+        )
+        page.wait_for_function(
+            "() => document.getElementById('h3-sr-clip-chip').textContent.includes('my uploaded clip.h3full.safetensors')"
+        )
+        upload_req = next(r for r in reqs if r["endpoint"] == "upload")
+        self.assertEqual(upload_req["headers"].get("content-type"), "application/octet-stream")
+        self.assertEqual(upload_req["headers"].get("x-h3-filename"), "my%20uploaded%20clip.h3full.safetensors")
+        self.assertEqual(upload_req["headers"].get("x-h3-tab"), "txt2img")
+        self.assertEqual(upload_req["size"], len(b"fake-valid-bytes"))
+        self.assertFalse(page.locator("#h3-sr-apply-btn").is_disabled())
+        self.assertFalse(page.locator("#h3-sr-empty-state").is_visible())
+
+        # Paint a mask on the loaded clip to verify swapping via drag-drop resets old masks cleanly
+        box = page.locator("#h3-sr-preview-canvas").bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] * 0.3, box["y"] + box["height"] * 0.3)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5, steps=4)
+        page.mouse.up()
+        self.assertGreater(
+            page.evaluate("() => globalThis.__h3SpotRepairStudio.getStateSnapshot().keyframeCount"),
+            0,
+        )
+
+        # 3) Drag invalid extension onto modal -> inline error, keeps current clip & mask intact
+        page.evaluate("""() => {
+            const modal = document.getElementById('h3-spot-repair-modal');
+            const dt = new DataTransfer();
+            dt.items.add(new File(['nope'], 'bad_video.mp4', { type: 'video/mp4' }));
+            modal.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            modal.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""")
+        page.wait_for_function(
+            "() => (document.getElementById('h3-sr-status-text').textContent || '').includes('Unsupported file')"
+        )
+        self.assertIn("my uploaded clip", page.text_content("#h3-sr-clip-chip") or "")
+        self.assertEqual(
+            page.evaluate("() => globalThis.__h3SpotRepairStudio.getStateSnapshot().keyframeCount"),
+            1,
+        )
+        self.assertFalse(
+            page.evaluate("() => document.getElementById('h3-spot-repair-modal').classList.contains('is-drag-over')")
+        )
+
+        # 4) Drag valid .h3cont.safetensors onto modal -> highlights then swaps clip and resets mask
+        page.evaluate("""() => {
+            const modal = document.getElementById('h3-spot-repair-modal');
+            const dt = new DataTransfer();
+            dt.items.add(new File(['ok-data'], 'dropped_clip.h3cont.safetensors', { type: 'application/octet-stream' }));
+            modal.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            window.__hadDragClass = modal.classList.contains('is-drag-over');
+            modal.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }""")
+        self.assertTrue(page.evaluate("() => window.__hadDragClass"))
+        page.wait_for_function(
+            "() => document.getElementById('h3-sr-clip-chip').textContent.includes('dropped_clip.h3cont.safetensors')"
+        )
+        self.assertEqual(
+            page.evaluate("() => globalThis.__h3SpotRepairStudio.getStateSnapshot().keyframeCount"),
+            0,
+        )
+        unexpected_ce = [msg for msg in ce if "400 (Bad Request)" not in msg]
+        self.assertEqual(unexpected_ce, [])
+        self.assertEqual(pe, [])
+
+        # 5) Gradio 4 display-label dropdown <input> + fallback trim_source + empty placeholder ignored
+        page2, ce2, pe2, reqs2 = self._open_mock_studio(inspect_status=200)
+        page2.evaluate("""() => {
+            const wrap = document.querySelector('#txt2img_h3_recent_latent .wrap');
+            wrap.innerHTML = '<input type="text" value="00021-1378293211-stitched.h3full.safetensors (full · 821f · 1024x576)" />';
+        }""")
+        page2.click("#txt2img_h3_route_spot_repair")
+        page2.wait_for_function("() => document.getElementById('h3-sr-clip-chip').textContent.includes('demo_73f')")
+        ins_label = next(r for r in reqs2 if r["endpoint"] == "inspect")
+        self.assertEqual(
+            ins_label["body"]["path"],
+            "00021-1378293211-stitched.h3full.safetensors (full · 821f · 1024x576)",
+        )
+        page2.keyboard.press("Escape")
+        page2.wait_for_selector("#h3-spot-repair-modal", state="hidden")
+
+        # Empty placeholder ignored -> falls back to #txt2img_h3_trim_source loaded filename
+        page2.evaluate("""() => {
+            const input = document.querySelector('#txt2img_h3_recent_latent input');
+            input.value = 'No recent H3 latents yet — click refresh';
+            const src = document.createElement('div');
+            src.id = 'txt2img_h3_trim_source';
+            src.innerHTML = '<div class="file-preview"><a download="from_trim.h3full.safetensors">from_trim.h3full.safetensors</a></div>';
+            document.getElementById('tab_txt2img').appendChild(src);
+        }""")
+        reqs2.clear()
+        page2.click("#txt2img_h3_route_spot_repair")
+        page2.wait_for_function("() => document.getElementById('h3-sr-clip-chip').textContent.includes('demo_73f')")
+        ins_fb = next(r for r in reqs2 if r["endpoint"] == "inspect")
+        self.assertEqual(ins_fb["body"]["path"], "from_trim.h3full.safetensors")
+        self.assertEqual(ce2, [])
+        self.assertEqual(pe2, [])
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ def allowed_video_roots() -> list[Path]:
         return []
 
 
-def refresh_choices(allowed_roots, current_value: str | None = None, *, limit: int = 20) -> dict:
+def refresh_choices(allowed_roots, current_value: str | None = None, *, limit: int = 50) -> dict:
     """Build a Gradio dropdown update for `recent_latent_picker` keeping valid selection."""
     choices = recent_latents.list_recent_latents(allowed_roots, limit=limit)
     if not choices:

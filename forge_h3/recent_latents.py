@@ -15,6 +15,7 @@ _MAX_TRACKED = 64
 _MAX_SCAN_DEPTH = 3
 _MAX_SCAN_DIRS = 128
 _MAX_SCAN_ENTRIES = 2000
+UPLOAD_STAGING_DIRNAME = ".h3_spot_repair_uploads"
 
 _LOCK = threading.Lock()
 # Ordered newest-first: list of (resolved_path_str, is_full)
@@ -201,6 +202,8 @@ def _scan_root_latents(roots: list[Path]) -> list[tuple[float, str]]:
                             break
                         try:
                             if entry.is_dir(follow_symlinks=False):
+                                if entry.name == UPLOAD_STAGING_DIRNAME:
+                                    continue
                                 if depth < _MAX_SCAN_DEPTH:
                                     stack.append((Path(entry.path), depth + 1))
                                 continue
@@ -220,7 +223,19 @@ def _scan_root_latents(roots: list[Path]) -> list[tuple[float, str]]:
     return [(mtime, path_str) for path_str, mtime in found.items()]
 
 
-def list_recent_latents(allowed_roots, *, limit: int = 20) -> list[tuple[str, str]]:
+def _is_in_staging_dir(resolved_path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        if resolved_path.is_relative_to(root):
+            try:
+                rel_parts = resolved_path.relative_to(root).parts
+            except ValueError:
+                continue
+            if UPLOAD_STAGING_DIRNAME in rel_parts:
+                return True
+    return False
+
+
+def list_recent_latents(allowed_roots, *, limit: int = 50) -> list[tuple[str, str]]:
     """Return newest-first `(privacy_safe_label, resolved_path)` choices for recent H3 latents."""
     cap = max(0, int(limit))
     if cap == 0:
@@ -238,7 +253,10 @@ def list_recent_latents(allowed_roots, *, limit: int = 20) -> list[tuple[str, st
     for path_str, _is_full in tracked:
         try:
             resolved = resolve_recent_latent(path_str, roots)
-            mtime = Path(resolved).stat().st_mtime
+            resolved_path = Path(resolved)
+            if _is_in_staging_dir(resolved_path, roots):
+                continue
+            mtime = resolved_path.stat().st_mtime
         except (OSError, H3Error):
             continue
         prev = by_path.get(resolved)

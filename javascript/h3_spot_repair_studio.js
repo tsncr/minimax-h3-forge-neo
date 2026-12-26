@@ -4,8 +4,12 @@
     const TABS = ["txt2img", "img2img"];
     const API_BASE = "/h3/spot_repair";
     const MAX_UNDO_STEPS = 30;
+    const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
     const BRIDGE_OVERLAP_FRAMES = 44; // 22f left + 22f right
     const BRIDGE_TARGETS = [56, 73, 90, 107, 124, 141, 158, 175, 192, 209]; // 17k + 5
+    const VALID_LATENT_SUFFIX_RE = /\.h3(?:full|cont)\.safetensors$/i;
+    const EMPTY_PICKER_RE = /^no recent (?:h3 )?latents\b/i;
+    const EMBEDDED_LATENT_NAME_RE = /([A-Za-z0-9._-]+\.h3(?:full|cont)\.safetensors)\b/i;
 
     const PRESETS = [
         {
@@ -131,17 +135,55 @@
         return Boolean(target.isContentEditable);
     }
 
+    function isValidLatentFilename(raw) {
+        const name = safeBasename(raw);
+        if (!name || name === "clip") return false;
+        if (!VALID_LATENT_SUFFIX_RE.test(name)) return false;
+        const stem = name.replace(VALID_LATENT_SUFFIX_RE, "");
+        return stem.length > 0;
+    }
+
     function readRecentLatentValue(tab) {
         const root = document.getElementById(`${tab}_h3_recent_latent`);
         if (!root) return "";
         const select = root.querySelector("select");
         if (select && typeof select.value === "string") {
-            return select.value.trim();
+            const v = select.value.trim();
+            if (v && v.toLowerCase() !== "none" && !EMPTY_PICKER_RE.test(v)) return v;
         }
         const input = root.querySelector("input");
         if (input && typeof input.value === "string") {
             const v = input.value.trim();
-            if (v && v.toLowerCase() !== "none") return v;
+            if (v && v.toLowerCase() !== "none" && !EMPTY_PICKER_RE.test(v)) return v;
+        }
+        return "";
+    }
+
+    function extractLatentBasenameFromText(raw) {
+        const text = String(raw || "").trim();
+        if (!text) return "";
+        const m = EMBEDDED_LATENT_NAME_RE.exec(text);
+        if (!m || !m[1]) return "";
+        const candidate = safeBasename(m[1]);
+        return isValidLatentFilename(candidate) ? candidate : "";
+    }
+
+    function readFallbackSourceFileName(tab) {
+        const ids = [`${tab}_h3_trim_source`, `${tab}_h3_hires_source_latent`];
+        for (const id of ids) {
+            const root = document.getElementById(id);
+            if (!root) continue;
+            const nodes = root.querySelectorAll(
+                "a[download], .file-preview a, table .filename, td.filename, .filename, .file-preview .label, input[type='text']"
+            );
+            for (const node of nodes) {
+                if (node.closest && node.closest(".upload-container")) continue;
+                const raw = node.tagName === "INPUT"
+                    ? node.value
+                    : (node.getAttribute("download") || node.textContent || "");
+                const found = extractLatentBasenameFromText(raw);
+                if (found) return found;
+            }
         }
         return "";
     }
@@ -237,6 +279,7 @@
     let resizeObs = null;
     let hydratedTabs = new Set();
     let syncQueued = false;
+    let dragDepth = 0;
 
     const armedBadges = {
         txt2img: null,
@@ -500,8 +543,15 @@
         state.busy = Boolean(busy);
         state.busyLabel = busy ? String(label || "Working...") : "";
         if (!dom) return;
-        dom.applyBtn.disabled = state.busy;
+        const hasClip = Boolean(state.clip.path);
+        dom.applyBtn.disabled = state.busy || !hasClip;
         dom.applyBtn.textContent = state.busy ? (state.busyLabel || "Working...") : "Apply to H3";
+        if (dom.loadFileBtn) {
+            setBtnDisabled(dom.loadFileBtn, state.busy);
+        }
+        if (dom.emptyLoadBtn) {
+            setBtnDisabled(dom.emptyLoadBtn, state.busy);
+        }
         updateSamControlsState();
     }
 
@@ -519,17 +569,18 @@
     function updateSamControlsState() {
         if (!dom) return;
         const avail = Boolean(state.capabilities.sam3_available);
+        const hasClip = Boolean(state.clip.path);
         const textAvail = avail && state.capabilities.sam3_text_available !== false;
         const busy = state.busy;
 
-        setBtnDisabled(dom.toolButtons.sam_text, !textAvail || busy);
-        setBtnDisabled(dom.toolButtons.sam_click, !avail || busy);
-        dom.samTextInput.disabled = !textAvail || busy;
-        setBtnDisabled(dom.samSegmentBtn, !textAvail || busy);
-        setBtnDisabled(dom.samIncBtn, !avail || busy);
-        setBtnDisabled(dom.samExcBtn, !avail || busy);
-        setBtnDisabled(dom.trackModeButtons.sam3, !avail || busy);
-        setBtnDisabled(dom.samTrackBtn, !avail || busy);
+        setBtnDisabled(dom.toolButtons.sam_text, !textAvail || busy || !hasClip);
+        setBtnDisabled(dom.toolButtons.sam_click, !avail || busy || !hasClip);
+        dom.samTextInput.disabled = !textAvail || busy || !hasClip;
+        setBtnDisabled(dom.samSegmentBtn, !textAvail || busy || !hasClip);
+        setBtnDisabled(dom.samIncBtn, !avail || busy || !hasClip);
+        setBtnDisabled(dom.samExcBtn, !avail || busy || !hasClip);
+        setBtnDisabled(dom.trackModeButtons.sam3, !avail || busy || !hasClip);
+        setBtnDisabled(dom.samTrackBtn, !avail || busy || !hasClip);
 
         dom.samDisabledNote.hidden = avail;
         if (!avail) {
@@ -1123,7 +1174,7 @@
     }
 
     async function runSamSegmentAction(opts) {
-        if (!state.capabilities.sam3_available || state.busy) return;
+        if (!state.clip.path || !state.capabilities.sam3_available || state.busy) return;
         const frame = state.currentFrame;
         const textVal = (opts && typeof opts.text === "string" ? opts.text : state.samPrompt).trim();
         const pts = opts && Array.isArray(opts.points)
@@ -1171,7 +1222,7 @@
     }
 
     async function runSamTrackAction() {
-        if (!state.capabilities.sam3_available || state.busy) return;
+        if (!state.clip.path || !state.capabilities.sam3_available || state.busy) return;
         const seedFrame = clamp(state.currentFrame, state.inFrame, state.outFrame);
         const textVal = state.samPrompt.trim();
         const seedPts = state.samPoints.get(seedFrame) || state.samPoints.get(state.currentFrame) || [];
@@ -1233,6 +1284,10 @@
 
     async function runApplyAction() {
         if (state.busy) return;
+        if (!state.clip.path) {
+            setStatus("warn", "Load a .h3full or .h3cont file first.");
+            return;
+        }
         const isBridge = state.mode === "bridge_bg_lock";
         if (isBridge && state.rightStart <= state.leftCut) {
             setStatus("error", "Choose a Right resume frame after Left cut before applying Stretch / Insert.");
@@ -1429,6 +1484,7 @@
         }
 
         if (e.key === " " || e.code === "Space") {
+            if (!state.clip.path) return;
             e.preventDefault();
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
@@ -1437,6 +1493,7 @@
         }
 
         if (e.key === ",") {
+            if (!state.clip.path) return;
             e.preventDefault();
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
@@ -1445,6 +1502,7 @@
         }
 
         if (e.key === ".") {
+            if (!state.clip.path) return;
             e.preventDefault();
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
@@ -1463,7 +1521,15 @@
         }
     }
 
+    function clearDragHighlight() {
+        dragDepth = 0;
+        if (dom && dom.modal) {
+            dom.modal.classList.remove("is-drag-over");
+        }
+    }
+
     function onWindowBlur() {
+        clearDragHighlight();
         if (state.open && state.peekClean) {
             state.peekClean = false;
             renderMaskOverlay();
@@ -1541,6 +1607,29 @@
         brand.appendChild(brandPill);
         brand.appendChild(title);
         brand.appendChild(clipChip);
+
+        const loadFileBtn = el("button", "h3-sr-btn h3-sr-btn-sm h3-sr-load-file-btn", "Load file\u2026");
+        loadFileBtn.type = "button";
+        loadFileBtn.id = "h3-sr-load-file";
+        loadFileBtn.title = "Load a local .h3full.safetensors or .h3cont.safetensors file";
+
+        const fileInput = document.createElement("input");
+        fileInput.type = "file";
+        fileInput.id = "h3-sr-file-input";
+        fileInput.accept = ".safetensors";
+        fileInput.hidden = true;
+
+        loadFileBtn.addEventListener("click", () => {
+            if (!state.busy) fileInput.click();
+        });
+        fileInput.addEventListener("change", () => {
+            const file = fileInput.files && fileInput.files[0];
+            fileInput.value = "";
+            if (file) handleUploadFile(file);
+        });
+
+        brand.appendChild(loadFileBtn);
+        brand.appendChild(fileInput);
 
         const presetsGroup = el("div", "h3-sr-presets");
         presetsGroup.setAttribute("role", "group");
@@ -1776,6 +1865,22 @@
         canvasStage.appendChild(maskCanvas);
         canvasStage.appendChild(previewCanvas);
         canvasWrap.appendChild(canvasStage);
+
+        const emptyState = el("div", "h3-sr-empty-state");
+        emptyState.id = "h3-sr-empty-state";
+        emptyState.hidden = true;
+        const emptyTitle = el("div", "h3-sr-empty-title", "Drop a .h3full / .h3cont file here or click Load file\u2026");
+        const emptySub = el("div", "h3-sr-empty-sub", "Supports saved MiniMax H3 latent checkpoints (.h3full.safetensors, .h3cont.safetensors).");
+        const emptyLoadBtn = el("button", "h3-sr-btn h3-sr-btn-accent", "Load file\u2026");
+        emptyLoadBtn.type = "button";
+        emptyLoadBtn.id = "h3-sr-empty-load-file";
+        emptyLoadBtn.addEventListener("click", () => {
+            if (!state.busy) fileInput.click();
+        });
+        emptyState.appendChild(emptyTitle);
+        emptyState.appendChild(emptySub);
+        emptyState.appendChild(emptyLoadBtn);
+        canvasWrap.appendChild(emptyState);
 
         center.appendChild(hud);
         center.appendChild(canvasWrap);
@@ -2208,6 +2313,44 @@
         backdrop.appendChild(shell);
         modal.appendChild(backdrop);
 
+        const isFileDragEvent = (e) => {
+            if (!e || !e.dataTransfer) return false;
+            const types = e.dataTransfer.types;
+            if (!types) return false;
+            return Array.from(types).includes("Files");
+        };
+        modal.addEventListener("dragenter", (e) => {
+            if (!state.open || !isFileDragEvent(e)) return;
+            e.preventDefault();
+            dragDepth += 1;
+            modal.classList.add("is-drag-over");
+        });
+        modal.addEventListener("dragover", (e) => {
+            if (!state.open || !isFileDragEvent(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            modal.classList.add("is-drag-over");
+        });
+        modal.addEventListener("dragleave", (e) => {
+            if (!state.open || !isFileDragEvent(e)) return;
+            e.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (dragDepth === 0) {
+                modal.classList.remove("is-drag-over");
+            }
+        });
+        modal.addEventListener("drop", (e) => {
+            if (!state.open) return;
+            e.preventDefault();
+            e.stopPropagation();
+            clearDragHighlight();
+            const dt = e.dataTransfer;
+            const file = dt && dt.files && dt.files[0];
+            if (file) {
+                handleUploadFile(file);
+            }
+        });
+
         document.body.appendChild(modal);
 
         dom = {
@@ -2216,6 +2359,10 @@
             clipChip,
             clipName,
             clipMeta,
+            loadFileBtn,
+            fileInput,
+            emptyState,
+            emptyLoadBtn,
             presetButtons,
             presetHint,
             cancelBtn,
@@ -2316,8 +2463,167 @@
         }
     }
 
+    function enterEmptyClipState() {
+        resetClipRuntimeState();
+        state.clip = {
+            path: "",
+            basename: "No clip loaded",
+            width: 640,
+            height: 384,
+            frames: 1,
+            fps: state.capabilities.default_fps || 24,
+            valid_left_cuts: [],
+            valid_right_starts: [],
+            has_mp4: false,
+            has_audio: false,
+            armed_job: null,
+        };
+        state.inFrame = 0;
+        state.outFrame = 0;
+        state.currentFrame = 0;
+        state.leftCut = 0;
+        state.rightStart = 0;
+        state.pinAudio = false;
+        if (dom) {
+            dom.clipName.textContent = "No clip loaded";
+            dom.clipMeta.textContent = "";
+            dom.clipChip.removeAttribute("title");
+            dom.canvasStage.hidden = true;
+            dom.emptyState.hidden = false;
+            dom.tlFilmstrip.removeAttribute("src");
+            dom.tlFilmstrip.hidden = true;
+            syncControlValues();
+            syncToolButtons();
+            syncTrackingButtons();
+            syncPresetUI();
+            renderHud();
+            renderTimeline();
+            updateUndoRedoButtons();
+            updateSamControlsState();
+        }
+    }
+
+    function applyInspectedClip(inspected) {
+        resetClipRuntimeState();
+
+        const frames = Math.max(1, Number(inspected.frames) || 1);
+        const fps = Number(inspected.fps) || state.capabilities.default_fps || 24;
+        const width = Math.max(16, Number(inspected.width) || 640);
+        const height = Math.max(16, Number(inspected.height) || 384);
+        const basename = safeBasename(inspected.basename || inspected.path || "clip");
+
+        state.clip = {
+            path: String(inspected.path || ""),
+            basename,
+            width,
+            height,
+            frames,
+            fps,
+            valid_left_cuts: Array.isArray(inspected.valid_left_cuts) ? inspected.valid_left_cuts : [],
+            valid_right_starts: Array.isArray(inspected.valid_right_starts) ? inspected.valid_right_starts : [],
+            has_mp4: Boolean(inspected.has_mp4),
+            has_audio: Boolean(inspected.has_audio),
+            armed_job: inspected.armed_job || null,
+        };
+
+        const maxF = Math.max(0, frames - 1);
+        state.inFrame = Math.min(maxF, Math.max(0, Math.round(maxF * 0.25)));
+        state.outFrame = Math.max(state.inFrame, Math.min(maxF, Math.round(maxF * 0.75)));
+        state.currentFrame = Math.round((state.inFrame + state.outFrame) / 2);
+        state.pinAudio = Boolean(state.clip.has_audio);
+
+        // Seed Stretch cut points from backend valid cuts if available.
+        if (state.clip.valid_left_cuts.length > 0) {
+            state.leftCut = closestValue(state.clip.valid_left_cuts, state.inFrame);
+        } else {
+            state.leftCut = state.inFrame;
+        }
+        if (state.clip.valid_right_starts.length > 0) {
+            const later = state.clip.valid_right_starts.filter((v) => v > state.leftCut);
+            state.rightStart = closestValue(later.length > 0 ? later : state.clip.valid_right_starts, state.outFrame);
+        } else {
+            state.rightStart = state.outFrame;
+        }
+        state.targetFrames = chooseDefaultBridgeTarget(Math.max(0, state.rightStart - state.leftCut));
+
+        // If an armed job exists on this clip, hydrate its mode & key params.
+        const armed = inspected.armed_job;
+        if (armed && typeof armed === "object") {
+            if (armed.mode === "repair" || armed.mode === "controlnet" || armed.mode === "bridge_bg_lock") {
+                state.mode = armed.mode;
+            }
+            if (Number.isFinite(Number(armed.in_frame))) state.inFrame = clamp(armed.in_frame, 0, maxF);
+            if (Number.isFinite(Number(armed.out_frame))) state.outFrame = clamp(armed.out_frame, state.inFrame, maxF);
+            if (state.mode === "bridge_bg_lock") {
+                state.leftCut = state.inFrame;
+                state.rightStart = state.outFrame;
+            }
+            if (Number.isFinite(Number(armed.strength))) state.strength = clamp(armed.strength, 0.15, 1.0);
+            if (Number.isFinite(Number(armed.steps))) state.steps = clamp(Math.round(armed.steps), 1, 8);
+            if (Number.isFinite(Number(armed.target_frames))) state.targetFrames = Number(armed.target_frames);
+            if (typeof armed.lock_background === "boolean") state.lockBackground = armed.lock_background;
+            if (typeof armed.invert === "boolean") state.invert = armed.invert;
+        }
+
+        dom.clipName.textContent = basename;
+        dom.clipMeta.textContent = `\u00b7 ${width}\u00d7${height} \u00b7 ${frames}f`;
+        dom.clipChip.title = `${basename} \u00b7 ${width}\u00d7${height} \u00b7 ${frames}f`;
+        dom.emptyState.hidden = true;
+        dom.canvasStage.hidden = false;
+
+        syncCanvasDimensions();
+        syncControlValues();
+        syncToolButtons();
+        syncTrackingButtons();
+        syncPresetUI();
+        updateSamControlsState();
+        updateFilmstrip();
+        loadAndRenderFrame(state.currentFrame);
+    }
+
+    async function handleUploadFile(file) {
+        if (!file || state.busy) return;
+        const displayName = safeBasename(file.name);
+        if (!isValidLatentFilename(displayName)) {
+            setStatus(
+                "error",
+                `Unsupported file "${displayName}". Choose a .h3full.safetensors or .h3cont.safetensors file.`
+            );
+            return;
+        }
+        if (Number(file.size) <= 0) {
+            setStatus("error", `File "${displayName}" is empty.`);
+            return;
+        }
+        if (Number(file.size) > MAX_UPLOAD_BYTES) {
+            setStatus("error", `File "${displayName}" exceeds the 1 GiB upload limit.`);
+            return;
+        }
+
+        setBusy(true, "Loading\u2026");
+        setStatus("info", `Loading ${displayName}...`);
+        try {
+            const inspected = await fetchJson(`${API_BASE}/upload`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/octet-stream",
+                    "X-H3-Filename": encodeURIComponent(displayName),
+                    "X-H3-Tab": state.tab,
+                },
+                body: file,
+            });
+            applyInspectedClip(inspected);
+            setStatus("ok", `Loaded ${safeBasename(inspected.basename || displayName)}.`);
+        } catch (err) {
+            setStatus("error", err.message || `Could not load ${displayName}.`);
+        } finally {
+            setBusy(false);
+        }
+    }
+
     async function openStudio(tab, triggerEl) {
         buildModalDom();
+        clearDragHighlight();
         resetClipRuntimeState();
 
         state.open = true;
@@ -2337,6 +2643,8 @@
         dom.clipName.textContent = "Loading\u2026";
         dom.clipMeta.textContent = "";
         dom.clipChip.removeAttribute("title");
+        dom.canvasStage.hidden = true;
+        dom.emptyState.hidden = true;
 
         try {
             const capsPromise = fetchJson(`${API_BASE}/capabilities`).catch(() => ({
@@ -2345,14 +2653,17 @@
                 fun_controlnet_models: [],
                 default_fps: 24,
             }));
-            const recentVal = readRecentLatentValue(state.tab);
+            const initialSource = readRecentLatentValue(state.tab) || readFallbackSourceFileName(state.tab);
             const inspectPromise = fetchJson(`${API_BASE}/inspect`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ path: recentVal, tab: state.tab }),
-            });
+                body: JSON.stringify({ path: initialSource, tab: state.tab }),
+            }).then(
+                (data) => ({ ok: true, data }),
+                (err) => ({ ok: false, err })
+            );
 
-            const [caps, inspected] = await Promise.all([capsPromise, inspectPromise]);
+            const [caps, inspectRes] = await Promise.all([capsPromise, inspectPromise]);
 
             state.capabilities = {
                 sam3_available: Boolean(caps.sam3_available),
@@ -2361,89 +2672,31 @@
                 default_fps: Number(caps.default_fps) || 24,
             };
 
-            const frames = Math.max(1, Number(inspected.frames) || 1);
-            const fps = Number(inspected.fps) || state.capabilities.default_fps || 24;
-            const width = Math.max(16, Number(inspected.width) || 640);
-            const height = Math.max(16, Number(inspected.height) || 384);
-            const basename = safeBasename(inspected.basename || inspected.path || "clip");
-
-            state.clip = {
-                path: String(inspected.path || ""),
-                basename,
-                width,
-                height,
-                frames,
-                fps,
-                valid_left_cuts: Array.isArray(inspected.valid_left_cuts) ? inspected.valid_left_cuts : [],
-                valid_right_starts: Array.isArray(inspected.valid_right_starts) ? inspected.valid_right_starts : [],
-                has_mp4: Boolean(inspected.has_mp4),
-                has_audio: Boolean(inspected.has_audio),
-                armed_job: inspected.armed_job || null,
-            };
-
-            const maxF = Math.max(0, frames - 1);
-            state.inFrame = Math.min(maxF, Math.max(0, Math.round(maxF * 0.25)));
-            state.outFrame = Math.max(state.inFrame, Math.min(maxF, Math.round(maxF * 0.75)));
-            state.currentFrame = Math.round((state.inFrame + state.outFrame) / 2);
-            state.pinAudio = Boolean(state.clip.has_audio);
-
-            // Seed Stretch cut points from backend valid cuts if available.
-            if (state.clip.valid_left_cuts.length > 0) {
-                state.leftCut = closestValue(state.clip.valid_left_cuts, state.inFrame);
+            if (inspectRes.ok) {
+                applyInspectedClip(inspectRes.data);
+                setStatus("", "");
             } else {
-                state.leftCut = state.inFrame;
-            }
-            if (state.clip.valid_right_starts.length > 0) {
-                const later = state.clip.valid_right_starts.filter((v) => v > state.leftCut);
-                state.rightStart = closestValue(later.length > 0 ? later : state.clip.valid_right_starts, state.outFrame);
-            } else {
-                state.rightStart = state.outFrame;
-            }
-            state.targetFrames = chooseDefaultBridgeTarget(Math.max(0, state.rightStart - state.leftCut));
-
-            // If an armed job exists on this clip, hydrate its mode & key params.
-            const armed = inspected.armed_job;
-            if (armed && typeof armed === "object") {
-                if (armed.mode === "repair" || armed.mode === "controlnet" || armed.mode === "bridge_bg_lock") {
-                    state.mode = armed.mode;
+                const err = inspectRes.err;
+                enterEmptyClipState();
+                if (!initialSource && (err.status === 400 || err.status === 404)) {
+                    setStatus("", "");
+                } else if (err.status === 400 || err.status === 404) {
+                    setStatus("warn", err.message || "Drop a .h3full / .h3cont file here or click Load file\u2026");
+                } else {
+                    setStatus("error", err.message || "Could not inspect latent clip.");
                 }
-                if (Number.isFinite(Number(armed.in_frame))) state.inFrame = clamp(armed.in_frame, 0, maxF);
-                if (Number.isFinite(Number(armed.out_frame))) state.outFrame = clamp(armed.out_frame, state.inFrame, maxF);
-                if (state.mode === "bridge_bg_lock") {
-                    state.leftCut = state.inFrame;
-                    state.rightStart = state.outFrame;
-                }
-                if (Number.isFinite(Number(armed.strength))) state.strength = clamp(armed.strength, 0.15, 1.0);
-                if (Number.isFinite(Number(armed.steps))) state.steps = clamp(Math.round(armed.steps), 1, 8);
-                if (Number.isFinite(Number(armed.target_frames))) state.targetFrames = Number(armed.target_frames);
-                if (typeof armed.lock_background === "boolean") state.lockBackground = armed.lock_background;
-                if (typeof armed.invert === "boolean") state.invert = armed.invert;
             }
-
-            dom.clipName.textContent = basename;
-            dom.clipMeta.textContent = ` \u00b7 ${width}\u00d7${height} \u00b7 ${frames}f`;
-            dom.clipChip.title = `${basename} \u00b7 ${width}\u00d7${height} \u00b7 ${frames}f`;
-
-            syncCanvasDimensions();
-            syncControlValues();
-            syncToolButtons();
-            syncTrackingButtons();
-            syncPresetUI();
-            updateSamControlsState();
-            updateFilmstrip();
-            loadAndRenderFrame(state.currentFrame);
-
-            setStatus("", "");
         } catch (err) {
-            dom.clipName.textContent = "Unavailable";
-            dom.clipMeta.textContent = "";
-            dom.clipChip.removeAttribute("title");
+            enterEmptyClipState();
             setStatus("error", err.message || "Could not inspect latent clip.");
-            updateSamControlsState();
         } finally {
             setBusy(false);
             if (dom && state.open) {
-                dom.cancelBtn.focus();
+                if (state.clip.path) {
+                    dom.cancelBtn.focus();
+                } else if (dom.loadFileBtn) {
+                    dom.loadFileBtn.focus();
+                }
             }
         }
     }
@@ -2451,6 +2704,7 @@
     function closeModal(opts) {
         if (!state.open) return;
         stopPlayback();
+        clearDragHighlight();
         state.open = false;
         state.peekClean = false;
 
@@ -2523,6 +2777,8 @@
         getStateSnapshot: () => ({
             open: state.open,
             tab: state.tab,
+            clipLoaded: Boolean(state.clip.path),
+            basename: state.clip.basename,
             mode: state.mode,
             tool: state.tool,
             trackingMode: state.trackingMode,

@@ -8,10 +8,12 @@ import ntpath
 import os
 import re
 import secrets
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import extend, recent_latents
 from .contracts import FPS, H3Error
@@ -29,7 +31,12 @@ _MAX_TOTAL_MASK_B64 = 32_000_000
 _MAX_POINTS = 128
 _MAX_TEXT_LEN = 512
 _MAX_JSON_BODY_BYTES = 40_000_000
+_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB
 _MAX_ERR_LEN = 240
+
+_SAFE_UPLOAD_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_DISPLAY_LABEL_SUFFIX_RE = re.compile(r"\s+\((?:full|cont)\b[^)]*\)$", re.IGNORECASE)
+_EMPTY_PICKER_RE = re.compile(r"^no recent (?:h3 )?latents\b", re.IGNORECASE)
 
 _TOKEN_LOCK = threading.Lock()
 _PATH_TOKENS: OrderedDict[str, str] = OrderedDict()
@@ -183,10 +190,115 @@ def _env_settings() -> tuple[list[Path], str, str, bool]:
     return roots, ffmpeg, taesd_folder, relative_paths
 
 
-def _resolve_path_or_token(raw_path: Any, roots: list[Path], *, allow_empty_latest: bool = False) -> str:
-    """Resolve an opaque token OR validated latent path strictly inside `roots`."""
-    raw = "" if raw_path is None else str(raw_path).strip()
+def _is_empty_picker_label(raw: str) -> bool:
     if not raw:
+        return True
+    if _EMPTY_PICKER_RE.match(raw):
+        return True
+    try:
+        from . import ui_quick_route
+
+        return raw == ui_quick_route.EMPTY_PICKER_LABEL
+    except Exception:
+        return False
+
+
+def _is_safe_bare_latent_basename(raw: str) -> bool:
+    if not raw or "\x00" in raw:
+        return False
+    if "/" in raw or "\\" in raw or ":" in raw or ntpath.splitdrive(raw)[0]:
+        return False
+    if raw in (".", ".."):
+        return False
+    if _safe_basename(raw, fallback="") != raw:
+        return False
+    return recent_latents._has_latent_suffix(raw)
+
+
+def _resolve_label_or_basename(raw: str, roots: list[Path]) -> str | None:
+    """Resolve a Gradio 4 dropdown display label or safe bare latent basename inside `roots`."""
+    if not roots or not raw or "\x00" in raw:
+        return None
+    if "/" in raw or "\\" in raw or ":" in raw or ntpath.splitdrive(raw)[0]:
+        return None
+    stripped = _DISPLAY_LABEL_SUFFIX_RE.sub("", raw).strip()
+    bare_candidate = stripped if stripped != raw else raw
+    if not _is_safe_bare_latent_basename(bare_candidate):
+        return None
+
+    choices = recent_latents.list_recent_latents(roots, limit=200)
+    # 1) Exact display-label match (disambiguates identical basenames across subdirs)
+    for label, path_str in choices:
+        if label == raw:
+            return path_str
+    # 2) Fallback: newest file with exact matching safe bare latent basename
+    for _label, path_str in choices:
+        if Path(path_str).name == bare_candidate:
+            return path_str
+    return None
+
+
+def _validate_upload_filename(raw_header: Any) -> tuple[str, str, str]:
+    """Validate `X-H3-Filename` and return `(display_name, safe_stem, canonical_suffix)`."""
+    if raw_header in (None, ""):
+        raise H3Error("Missing upload filename.")
+    try:
+        decoded = unquote(str(raw_header)).strip()
+    except Exception:
+        raise H3Error("Invalid upload filename.") from None
+    if not decoded or "\x00" in decoded or _CONTROL_RE.search(decoded):
+        raise H3Error("Invalid upload filename.")
+    display_name = _safe_basename(decoded, fallback="")
+    if not display_name or not recent_latents._has_latent_suffix(display_name):
+        raise H3Error("Upload must be a .h3full.safetensors or .h3cont.safetensors file.")
+
+    lower = display_name.lower()
+    if lower.endswith(extend.FULL_SUFFIX.lower()):
+        suffix = extend.FULL_SUFFIX
+        raw_stem = display_name[: -len(extend.FULL_SUFFIX)]
+    else:
+        suffix = extend.SUFFIX
+        raw_stem = display_name[: -len(extend.SUFFIX)]
+    safe_stem = _SAFE_UPLOAD_STEM_RE.sub("_", raw_stem).strip("._-")[:80]
+    if not raw_stem.strip():
+        raise H3Error("Upload must have a non-empty filename before .h3full/.h3cont.safetensors.")
+    if not safe_stem:
+        safe_stem = "upload"
+    return display_name, safe_stem, suffix
+
+
+def _ensure_upload_staging_dir(roots: list[Path]) -> Path:
+    """Create and validate `<first_allowed_root>/.h3_spot_repair_uploads` without following symlinks."""
+    norm_roots = recent_latents._normalize_roots(roots)
+    if not norm_roots:
+        raise H3Error("No allowed video directories are configured.")
+    first_root = norm_roots[0]
+    staging_dir = first_root / recent_latents.UPLOAD_STAGING_DIRNAME
+    if staging_dir.is_symlink():
+        raise H3Error("Upload staging directory is not allowed.")
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        resolved = staging_dir.resolve(strict=True)
+    except OSError:
+        raise H3Error("Could not prepare upload staging directory.") from None
+    if not resolved.is_dir() or not resolved.is_relative_to(first_root):
+        raise H3Error("Upload staging directory is not allowed.")
+    return resolved
+
+
+def _cleanup_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _resolve_path_or_token(raw_path: Any, roots: list[Path], *, allow_empty_latest: bool = False) -> str:
+    """Resolve an opaque token, validated latent path, Gradio display label, or bare latent basename inside `roots`."""
+    raw = "" if raw_path is None else str(raw_path).strip()
+    if _is_empty_picker_label(raw):
         if allow_empty_latest:
             latest = recent_latents.latest_saved(prefer_full=True)
             if not latest:
@@ -198,8 +310,14 @@ def _resolve_path_or_token(raw_path: Any, roots: list[Path], *, allow_empty_late
         raise H3Error("Invalid latent file path.")
 
     mapped = _lookup_token(raw)
-    target = mapped if mapped is not None else raw
-    return recent_latents.resolve_recent_latent(target, roots)
+    if mapped is not None:
+        return recent_latents.resolve_recent_latent(mapped, roots)
+
+    matched = _resolve_label_or_basename(raw, roots)
+    if matched is not None:
+        return recent_latents.resolve_recent_latent(matched, roots)
+
+    return recent_latents.resolve_recent_latent(raw, roots)
 
 
 def _validate_tab(raw: Any) -> str:
@@ -423,6 +541,27 @@ def build_router():
 
         return JSONResponse(_get_safe_capabilities(spot_repair), headers={"Cache-Control": "no-store"})
 
+    def _inspect_payload(resolved: str, info: dict[str, Any], roots: list[Path], *, basename_override: str | None = None):
+        token = _issue_token(resolved)
+        raw_name = basename_override if basename_override else (info.get("basename") or Path(resolved).name)
+        return JSONResponse(
+            {
+                "ok": True,
+                "path": token,
+                "basename": _safe_basename(raw_name, fallback="latent"),
+                "width": int(info["width"]),
+                "height": int(info["height"]),
+                "frames": int(info["frames"]),
+                "fps": int(info.get("fps", FPS)),
+                "valid_left_cuts": [int(v) for v in (info.get("valid_left_cuts") or ())],
+                "valid_right_starts": [int(v) for v in (info.get("valid_right_starts") or ())],
+                "has_mp4": bool(info.get("has_mp4", False)),
+                "has_audio": bool(info.get("has_audio", False)),
+                "armed_job": _sanitize_public_job(info.get("armed_job"), roots),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @router.post("/inspect")
     async def inspect_clip(request: Request):
         roots, _ffmpeg, _taesd, _rel = _env_settings()
@@ -434,28 +573,86 @@ def build_router():
             from . import spot_repair
 
             info = spot_repair.inspect_latent_info(resolved, tab=tab, allowed_roots=tuple(roots))
-            token = _issue_token(resolved)
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "path": token,
-                    "basename": _safe_basename(info.get("basename") or Path(resolved).name, fallback="latent"),
-                    "width": int(info["width"]),
-                    "height": int(info["height"]),
-                    "frames": int(info["frames"]),
-                    "fps": int(info.get("fps", FPS)),
-                    "valid_left_cuts": [int(v) for v in (info.get("valid_left_cuts") or ())],
-                    "valid_right_starts": [int(v) for v in (info.get("valid_right_starts") or ())],
-                    "has_mp4": bool(info.get("has_mp4", False)),
-                    "has_audio": bool(info.get("has_audio", False)),
-                    "armed_job": _sanitize_public_job(info.get("armed_job"), roots),
-                },
-                headers={"Cache-Control": "no-store"},
-            )
+            return _inspect_payload(resolved, info, roots)
         except H3Error as exc:
             return _error_json(400, str(exc), roots)
         except Exception as exc:
             return _error_json(500, f"Could not inspect clip: {exc}", roots)
+
+    @router.post("/upload")
+    async def upload_clip(request: Request):
+        roots, _ffmpeg, _taesd, _rel = _env_settings()
+        tmp_path: Path | None = None
+        staged_path: Path | None = None
+        display_name = "latent file"
+        try:
+            tab = _validate_tab(request.headers.get("x-h3-tab", "txt2img"))
+            display_name, safe_stem, suffix = _validate_upload_filename(request.headers.get("x-h3-filename", ""))
+
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    cl_val = int(content_length)
+                except ValueError:
+                    return _error_json(400, "Invalid content length.", roots)
+                if cl_val < 0:
+                    return _error_json(400, "Invalid content length.", roots)
+                if cl_val > _MAX_UPLOAD_BYTES:
+                    return _error_json(413, f"Upload exceeds maximum size (1 GiB): {display_name}.", roots)
+
+            staging_dir = _ensure_upload_staging_dir(roots)
+
+            total_bytes = 0
+            fd, raw_tmp = tempfile.mkstemp(dir=staging_dir, prefix=".tmp_", suffix=".part")
+            tmp_path = Path(raw_tmp)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    async for chunk in request.stream():
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_UPLOAD_BYTES:
+                            handle.close()
+                            _cleanup_file(tmp_path)
+                            tmp_path = None
+                            return _error_json(413, f"Upload exceeds maximum size (1 GiB): {display_name}.", roots)
+                        handle.write(chunk)
+            except Exception:
+                _cleanup_file(tmp_path)
+                tmp_path = None
+                raise
+
+            if total_bytes == 0:
+                _cleanup_file(tmp_path)
+                tmp_path = None
+                return _error_json(400, f"Uploaded file is empty: {display_name}.", roots)
+
+            staged_path = staging_dir / f"{secrets.token_hex(8)}_{safe_stem}{suffix}"
+            os.replace(tmp_path, staged_path)
+            tmp_path = None
+
+            # Validate checkpoint contents strictly before accepting.
+            try:
+                extend.inspect_checkpoint(staged_path)
+            except Exception:
+                _cleanup_file(staged_path)
+                staged_path = None
+                return _error_json(400, f"Invalid or corrupt H3 latent checkpoint: {display_name}.", roots)
+
+            resolved = recent_latents.resolve_recent_latent(str(staged_path), roots)
+
+            from . import spot_repair
+
+            info = spot_repair.inspect_latent_info(resolved, tab=tab, allowed_roots=tuple(roots))
+            return _inspect_payload(resolved, info, roots, basename_override=display_name)
+        except H3Error as exc:
+            _cleanup_file(tmp_path)
+            _cleanup_file(staged_path)
+            return _error_json(400, str(exc), roots)
+        except Exception as exc:
+            _cleanup_file(tmp_path)
+            _cleanup_file(staged_path)
+            return _error_json(500, f"Could not upload {display_name}: {exc}", roots)
 
     @router.get("/frame")
     async def get_frame(path: str = "", frame: str = "0"):

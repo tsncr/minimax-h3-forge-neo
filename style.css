@@ -697,8 +697,9 @@ body.h3-sr-modal-open {
 .h3-sr-clip-chip {
     display: inline-flex;
     align-items: center;
+    gap: 4px;
     min-width: 0;
-    max-width: 430px;
+    max-width: 360px;
     padding: 2px 9px;
     white-space: nowrap;
     border-radius: 999px;
@@ -707,6 +708,13 @@ body.h3-sr-modal-open {
     color: #c9d6e8;
     background: var(--sr-surface-2);
     border: 1px solid var(--sr-border);
+}
+
+.h3-sr-load-file-btn {
+    flex: 0 0 auto;
+    min-height: 24px;
+    padding: 3px 9px;
+    font-size: 11px;
 }
 
 .h3-sr-clip-name {
@@ -1378,6 +1386,57 @@ body.h3-sr-modal-open {
     transition: opacity 80ms ease;
 }
 
+.h3-sr-canvas-stage[hidden] {
+    display: none !important;
+}
+
+.h3-sr-empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    width: min(460px, calc(100% - 32px));
+    padding: 32px 24px;
+    text-align: center;
+    border-radius: 12px;
+    border: 2px dashed var(--sr-border-strong);
+    background: rgba(19, 25, 34, 0.78);
+    color: var(--sr-text);
+    transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.h3-sr-empty-state[hidden] {
+    display: none !important;
+}
+
+.h3-sr-empty-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--sr-text);
+}
+
+.h3-sr-empty-sub {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--sr-muted);
+    max-width: 360px;
+}
+
+#h3-spot-repair-modal.is-drag-over .h3-sr-shell {
+    border-color: var(--sr-accent);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+#h3-spot-repair-modal.is-drag-over .h3-sr-center {
+    box-shadow: inset 0 0 0 2px rgba(56, 189, 248, 0.55);
+}
+
+#h3-spot-repair-modal.is-drag-over .h3-sr-empty-state {
+    border-color: var(--sr-accent);
+    background: rgba(14, 116, 144, 0.22);
+}
+
 .h3-sr-preview-canvas {
     z-index: 3;
 }
@@ -1588,12 +1647,18 @@ body.h3-sr-modal-open {
     }
 
     .h3-sr-clip-chip {
-        max-width: 300px;
+        max-width: 240px;
+        font-size: 10.5px;
+    }
+
+    .h3-sr-load-file-btn {
+        min-height: 22px;
+        padding: 2px 7px;
         font-size: 10.5px;
     }
 
     .h3-sr-preset-btn {
-        padding: 4px 7px;
+        padding: 4px 6px;
         font-size: 10.5px;
     }
 
