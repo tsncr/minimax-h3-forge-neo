@@ -84,6 +84,7 @@ def _build_mock_html() -> str:
 <style>
   html, body {{ margin: 0; padding: 0; background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; }}
   .hide, .hidden {{ display: none !important; }}
+  footer {{ display: none !important; }}
   #forge-host {{ padding: 12px; }}
 </style>
 <style>{css}</style>
@@ -421,16 +422,21 @@ class SpotRepairPlaywrightTests(unittest.TestCase):
                     const shell = document.querySelector('.h3-sr-shell').getBoundingClientRect();
                     const topBtns = [...document.querySelectorAll('.h3-sr-topbar button')];
                     const clippedRight = topBtns.filter((b) => b.getBoundingClientRect().right > shell.right + 1).length;
+                    const tl = document.querySelector('.h3-sr-timeline');
                     return {
                         docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
                         overflows,
                         clippedRight,
                         stageW: document.getElementById('h3-sr-canvas-stage').getBoundingClientRect().width,
+                        timelineTag: tl ? tl.tagName : '',
+                        timelineH: tl ? tl.getBoundingClientRect().height : 0,
                     };
                 }""")
                 self.assertLessEqual(metrics["docOverflow"], 1)
                 self.assertEqual(metrics["clippedRight"], 0)
                 self.assertGreater(metrics["stageW"], 320)
+                self.assertNotEqual(metrics["timelineTag"], "FOOTER")
+                self.assertGreater(metrics["timelineH"], 40)
                 for sel, m in metrics["overflows"].items():
                     self.assertLessEqual(m["sw"], m["cw"] + 1, f"Horizontal overflow on {sel} at {width}x{height}: {m}")
 

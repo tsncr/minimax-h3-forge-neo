@@ -2277,7 +2277,9 @@
         body.appendChild(rightRail);
 
         // 3. Bottom Timeline
-        const timeline = el("footer", "h3-sr-timeline");
+        const timeline = el("div", "h3-sr-timeline");
+        timeline.setAttribute("role", "region");
+        timeline.setAttribute("aria-label", "Clip timeline");
 
         const transport = el("div", "h3-sr-transport");
         const playBtn = el("button", "h3-sr-btn h3-sr-btn-sm h3-sr-play-btn", "Play");
