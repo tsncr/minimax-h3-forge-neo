@@ -1030,6 +1030,123 @@ def trim_video_range(
     return target
 
 
+def extract_preview_clip(
+    src_path,
+    dst_path,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    *,
+    ffmpeg: str = "",
+    max_width: int = 640,
+) -> Path:
+    """Extract a fast low-latency H.264 preview clip for `[start_frame, end_frame)` on the 24 fps H3 grid."""
+    start = int(start_frame)
+    if start < 0:
+        raise H3Error(f"Preview start frame must be >= 0; got {start}.")
+    end: int | None = None
+    if end_frame is not None:
+        end = int(end_frame)
+        if end <= start:
+            raise H3Error(f"Preview end frame ({end}) must be greater than start frame ({start}).")
+    source = Path(src_path).resolve()
+    if not source.is_file():
+        raise H3Error(f"Source video not found: {source.name}")
+    target = Path(dst_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    info = probe_video(source, ffmpeg=ffmpeg)
+    max_w = max(64, (int(max_width) // 2) * 2)
+    vf = f"scale='trunc(min(iw,{max_w})/2)*2':-2"
+    with _scratch_folder(target.parent, ".h3-prev-") as scratch:
+        encoded = scratch / "preview.mp4"
+        command = [executable, "-hide_banner", "-loglevel", "error", "-y"]
+        if start > 0:
+            command += ["-ss", f"{start / float(FPS):.6f}"]
+        command += ["-i", str(source)]
+        if end is not None:
+            command += ["-t", f"{(end - start) / float(FPS):.6f}"]
+        command += ["-vf", vf]
+        if info.has_audio:
+            command += ["-c:a", "aac", "-b:a", "128k"]
+        else:
+            command += ["-an"]
+        command += [
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, check=False, timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video preview failed: {exc}") from exc
+        if result.returncode != 0 or not encoded.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 video preview failed: " + detail)
+        os.replace(encoded, target)
+    return target
+
+
+def export_preview_frames(
+    frames_rgb_uint8: list,
+    dst_path,
+    *,
+    fps: int = FPS,
+    ffmpeg: str = "",
+    max_width: int = 640,
+) -> Path:
+    """Encode RGB uint8 arrays or PIL Images into a silent H.264 preview MP4 (TAEH3 fallback)."""
+    if not frames_rgb_uint8:
+        raise H3Error("Cannot build video preview from an empty frame list.")
+    arrays: list[np.ndarray] = []
+    for frame in frames_rgb_uint8:
+        arr = np.asarray(frame.convert("RGB") if hasattr(frame, "convert") else frame)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise H3Error(f"Preview frame must have shape [H, W, 3]; got {arr.shape}.")
+        if arr.dtype != np.uint8:
+            arr = arr.astype(np.uint8)
+        arrays.append(np.ascontiguousarray(arr))
+    height, width = int(arrays[0].shape[0]), int(arrays[0].shape[1])
+    target = Path(dst_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    max_w = max(64, (int(max_width) // 2) * 2)
+    vf = f"scale='trunc(min(iw,{max_w})/2)*2':-2"
+    rate = max(1, int(fps))
+    with _scratch_folder(target.parent, ".h3-prev-") as scratch:
+        encoded = scratch / "preview.mp4"
+        command = [
+            executable, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(rate), "-i", "-",
+            "-vf", vf, "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded),
+        ]
+        try:
+            proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert proc.stdin is not None
+            try:
+                for arr in arrays:
+                    proc.stdin.write(arr.tobytes())
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.stdin.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            returncode = proc.wait(timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video preview failed: {exc}") from exc
+        if returncode != 0 or not encoded.is_file():
+            detail = stderr_bytes.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 video preview failed: " + detail)
+        os.replace(encoded, target)
+    return target
+
+
 def strip_metadata(src_path, dst_path, *, ffmpeg: str = "") -> Path:
     """Losslessly copy an MP4 with all container metadata stripped for share-safe exports."""
     source = Path(src_path).resolve()

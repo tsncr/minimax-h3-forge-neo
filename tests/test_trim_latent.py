@@ -653,6 +653,7 @@ class TrimLatentTests(unittest.TestCase):
             Radio=_FakeComp,
             Checkbox=_FakeComp,
             Image=_FakeComp,
+            Video=_FakeComp,
             Markdown=_FakeComp,
             File=_FakeComp,
             Slider=_FakeComp,
@@ -990,6 +991,7 @@ class TrimLatentTests(unittest.TestCase):
             Radio=_FakeComp,
             Checkbox=_FakeComp,
             Image=_FakeComp,
+            Video=_FakeComp,
             Markdown=_FakeComp,
             File=_FakeComp,
             Slider=_FakeComp,
@@ -1226,6 +1228,355 @@ class TrimLatentTests(unittest.TestCase):
                     audio=(1, 32, 2, round(cur.frames / 24.0 * 40)),
                 )
                 ext.pack_guide_latents(guide, shapes)
+
+
+class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
+    def setUp(self):
+        from forge_h3 import extend as ext
+
+        self.extend = ext
+
+    def test_compute_trim_preview_range_all_modes_and_clamping(self):
+        ext = self.extend
+        # First half (keep=56 of 124)
+        self.assertEqual(ext.compute_trim_preview_range(124, "first", 56, 34, "selection")[:2], (0, 56))
+        self.assertEqual(ext.compute_trim_preview_range(124, "Keep first half (cut tail)", 56, 34, "prev")[:2], (0, 56))
+        self.assertEqual(ext.compute_trim_preview_range(124, "first", 56, 34, "next")[:2], (56, 124))
+        self.assertEqual(ext.compute_trim_preview_range(124, "first", 56, 34, "around")[:2], (0, 124))
+        # Second half (end_start=85 of 200)
+        self.assertEqual(ext.compute_trim_preview_range(200, "second", 56, 85, "selection")[:2], (85, 200))
+        self.assertEqual(ext.compute_trim_preview_range(200, "Keep second half (front-trim)", 56, 85, "prev")[:2], (13, 85))
+        self.assertEqual(ext.compute_trim_preview_range(200, "second", 56, 85, "next")[:2], (85, 157))
+        self.assertEqual(ext.compute_trim_preview_range(200, "second", 56, 85, "around")[:2], (13, 157))
+        # Excise middle ([39, 119) of 200)
+        self.assertEqual(ext.compute_trim_preview_range(200, "excise", 39, 119, "selection")[:2], (39, 119))
+        self.assertEqual(ext.compute_trim_preview_range(200, "Excise middle (Bridge splice)", 39, 119, "prev")[:2], (0, 39))
+        self.assertEqual(ext.compute_trim_preview_range(200, "excise", 39, 119, "next")[:2], (119, 191))
+        self.assertEqual(ext.compute_trim_preview_range(200, "excise", 39, 119, "around")[:2], (0, 191))
+        # Invalid cases
+        with self.assertRaises(ext.H3Error):
+            ext.compute_trim_preview_range(124, "excise", 56, 34, "selection")
+        with self.assertRaises(ext.H3Error):
+            ext.compute_trim_preview_range(124, "first", 56, 34, "bogus")
+        with self.assertRaises(ext.H3Error):
+            ext.compute_trim_preview_range(124, "first", 0, 34, "selection")
+
+    def test_media_extract_preview_clip_flags_and_real_ffmpeg_smoke(self):
+        import shutil
+        import subprocess
+
+        from forge_h3 import media
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.mp4"
+            dst = Path(tmp) / "prev.mp4"
+            src.write_bytes(b"fake")
+            recorded = []
+
+            def _fake_run(cmd, **_kw):
+                recorded.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"out")
+                return types.SimpleNamespace(returncode=0, stderr=b"")
+
+            info_audio = types.SimpleNamespace(has_audio=True)
+            with (
+                patch.object(media, "find_ffmpeg", return_value="ffmpeg"),
+                patch.object(media, "probe_video", return_value=info_audio),
+                patch.object(subprocess, "run", side_effect=_fake_run),
+            ):
+                media.extract_preview_clip(src, dst, 24, 72, max_width=640)
+            cmd = recorded[0]
+            self.assertIn("-ss", cmd)
+            self.assertLess(cmd.index("-ss"), cmd.index("-i"))
+            self.assertIn("-t", cmd)
+            self.assertIn("aac", cmd)
+            self.assertIn("trunc(min(iw,640)/2)*2", " ".join(cmd))
+
+            # Validation errors
+            with self.assertRaises(media.H3Error):
+                media.extract_preview_clip(src, dst, -1, 10)
+            with self.assertRaises(media.H3Error):
+                media.extract_preview_clip(src, dst, 20, 20)
+            with self.assertRaises(media.H3Error):
+                media.extract_preview_clip(Path(tmp) / "missing.mp4", dst, 0, 10)
+
+            # Real FFmpeg smoke test when ffmpeg binary is present on VM
+            ffmpeg_exe = shutil.which("ffmpeg")
+            if ffmpeg_exe:
+                real_src = Path(tmp) / "real.mp4"
+                real_dst = Path(tmp) / "real_prev.mp4"
+                gen = subprocess.run(
+                    [
+                        ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=24",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(real_src),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(gen.returncode, 0, gen.stderr.decode("utf-8", "replace"))
+                out = media.extract_preview_clip(real_src, real_dst, 12, 36, ffmpeg=ffmpeg_exe, max_width=128)
+                self.assertTrue(out.is_file())
+                self.assertGreater(out.stat().st_size, 500)
+
+    def test_render_trim_preview_video_cache_offset_eviction_and_taeh3(self):
+        from PIL import Image
+
+        from forge_h3 import media
+
+        ext = self.extend
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            cache_dir = Path(tmp) / "cache"
+            out_dir.mkdir()
+            ckpt = out_dir / "seg.h3cont.safetensors"
+            mp4 = out_dir / "seg.mp4"
+            mp4.write_bytes(b"mp4")
+            ext.save_checkpoint(
+                ckpt,
+                torch.zeros(1, 24, 17, 4, 4),
+                None,
+                frames=56,
+                width=64,
+                height=64,
+                seed=1,
+                previous_video=mp4.name,
+                total_frames=100,
+                is_full=False,
+            )
+            calls = []
+
+            def _fake_extract(s_path, d_path, start_f, end_f, **_kw):
+                calls.append((start_f, end_f))
+                Path(d_path).write_bytes(b"preview")
+                return Path(d_path)
+
+            ext._cleanup_trim_video_previews()
+            try:
+                with patch.object(media, "extract_preview_clip", side_effect=_fake_extract):
+                    p1, k1 = ext.render_trim_preview_video(
+                        ckpt, 10, 30, allowed_roots=(out_dir,), cache_dir=cache_dir
+                    )
+                    # Cache hit avoids second extract
+                    p2, k2 = ext.render_trim_preview_video(
+                        ckpt, 10, 30, allowed_roots=(out_dir,), cache_dir=cache_dir
+                    )
+                    self.assertEqual((p1, k1), (p2, k2))
+                    self.assertEqual(k1, "mp4")
+                    # .h3cont prefix offset applied: (100 - 56) = 44 -> [54, 74)
+                    self.assertEqual(calls, [(54, 74)])
+
+                    # Fill beyond LRU cap (12) -> oldest file unlinked
+                    old_first = Path(p1)
+                    for end_f in range(31, 45):
+                        ext.render_trim_preview_video(
+                            ckpt, 10, end_f, allowed_roots=(out_dir,), cache_dir=cache_dir
+                        )
+                    self.assertFalse(old_first.exists())
+
+                # TAEH3 fallback when MP4 missing
+                mp4_missing_ckpt = out_dir / "nomp4.h3full.safetensors"
+                ext.save_checkpoint(
+                    mp4_missing_ckpt,
+                    torch.zeros(1, 24, 17, 4, 4),
+                    None,
+                    frames=56,
+                    width=64,
+                    height=64,
+                    seed=1,
+                    is_full=True,
+                    total_frames=56,
+                )
+                with (
+                    patch.object(
+                        ext, "_filmstrip_tiles_from_taeh3", return_value=[Image.new("RGB", (64, 64))] * 5
+                    ),
+                    patch.object(
+                        media, "export_preview_frames", side_effect=lambda _t, d, **_kw: Path(d).write_bytes(b"t") or Path(d)
+                    ) as mock_exp,
+                ):
+                    pt, kt = ext.render_trim_preview_video(
+                        mp4_missing_ckpt, 0, 5, allowed_roots=(out_dir,), taesd_folder="dummy", cache_dir=cache_dir
+                    )
+                    self.assertEqual(kt, "taeh3")
+                    self.assertTrue(Path(pt).is_file())
+                    self.assertEqual(mock_exp.call_count, 1)
+
+                # Neither MP4 nor TAEH3 -> H3Error (use uncached range 5..10)
+                with self.assertRaises(ext.H3Error):
+                    ext.render_trim_preview_video(
+                        mp4_missing_ckpt, 5, 10, allowed_roots=(out_dir,), taesd_folder="", cache_dir=cache_dir
+                    )
+            finally:
+                ext._cleanup_trim_video_previews()
+
+    def test_ui_trim_playback_and_arm_audio_repair_callbacks(self):
+        import importlib
+
+        import forge_h3
+        from forge_h3 import spot_repair
+
+        class _FakeComp:
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.elem_id = kwargs.get("elem_id")
+                self.visible = kwargs.get("visible", True)
+                self.value = kwargs.get("value")
+                self.do_not_save_to_config = False
+                self.change_fns = []
+                self.click_fns = []
+
+            def change(self, fn, inputs=None, outputs=None, **_kw):
+                self.change_fns.append((fn, inputs or [], outputs or []))
+                return self
+
+            def click(self, fn, inputs=None, outputs=None, **_kw):
+                self.click_fns.append((fn, inputs or [], outputs or []))
+                return self
+
+            def then(self, *_a, **_kw):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        fake_gr = types.SimpleNamespace(
+            Column=_FakeComp,
+            Row=_FakeComp,
+            Accordion=_FakeComp,
+            Radio=_FakeComp,
+            Checkbox=_FakeComp,
+            Image=_FakeComp,
+            Video=_FakeComp,
+            Markdown=_FakeComp,
+            File=_FakeComp,
+            Slider=_FakeComp,
+            Dropdown=_FakeComp,
+            Textbox=_FakeComp,
+            Button=_FakeComp,
+            State=_FakeComp,
+            update=lambda **kw: kw,
+        )
+        sentinel = object()
+        saved_mod = sys.modules.get("forge_h3.ui_continuation", sentinel)
+        saved_attr = getattr(forge_h3, "ui_continuation", sentinel)
+        try:
+            with patch.dict(sys.modules, {"gradio": fake_gr}):
+                sys.modules.pop("forge_h3.ui_continuation", None)
+                ui_continuation = importlib.import_module("forge_h3.ui_continuation")
+
+            class _FakePanel(ui_continuation.ContinuationFields):
+                def __init__(self):
+                    self.tab = "txt2img"
+                    self.is_img2img = False
+                    self.saved = _FakeComp(value={})
+                    self.start_frame_meta = _FakeComp(value=False)
+                    self.end_frame_meta = _FakeComp(value=False)
+                    self.audio = _FakeComp(value=True)
+                    self.guide_video = _FakeComp(value=None)
+                    self.guide_audio = _FakeComp(value=None)
+                    self.soundtrack = _FakeComp(value="")
+                    self.cont_direction = _FakeComp(value=self.extend.DIRECTION_FORWARD)
+                    self.cont_to = _FakeComp(value=None)
+                    self.start_mode = _FakeComp(value=self.extend.ANCHOR_NONE)
+                    self.start_frame = _FakeComp(value=None)
+                    self.end_mode = _FakeComp(value=self.extend.ANCHOR_NONE)
+                    self.start_frame_scale = _FakeComp(value=1.0)
+                    self.end_frame_scale = _FakeComp(value=1.0)
+
+                extend = self.extend
+
+                def accel_prompt_bar_row(self, _start_hidden):
+                    return None
+
+            panel = _FakePanel()
+            hidden = []
+            panel.continuation_prompt_bar(False, hidden.append)
+            panel.continuation_accordion_fields(hidden.append)
+            self.assertEqual(len(panel.continuation_inputs), 14)
+            for comp in (
+                panel.trim_play_prev_btn,
+                panel.trim_play_sel_btn,
+                panel.trim_play_next_btn,
+                panel.trim_play_around_btn,
+                panel.trim_video_preview,
+                panel.trim_audio_repair_btn,
+            ):
+                self.assertTrue(comp.do_not_save_to_config)
+            self.assertEqual(panel.trim_video_preview.elem_id, "txt2img_h3_trim_video_preview")
+            self.assertEqual(panel.trim_audio_repair_btn.elem_id, "txt2img_h3_trim_audio_repair")
+
+            panel.bind_continuation(_FakeComp(value=73), {}, lambda _p: True)
+            on_src_reset = panel.trim_source.change_fns[-1][0]
+            on_mode_labels = panel.trim_mode.change_fns[-1][0]
+            on_play_prev = panel.trim_play_prev_btn.click_fns[0][0]
+            on_play_sel = panel.trim_play_sel_btn.click_fns[0][0]
+            on_play_next = panel.trim_play_next_btn.click_fns[0][0]
+            on_play_around = panel.trim_play_around_btn.click_fns[0][0]
+            on_arm_audio = panel.trim_audio_repair_btn.click_fns[0][0]
+
+            # Reset & mode label updates
+            self.assertFalse(on_src_reset()["visible"])
+            btn_upd, vid_upd = on_mode_labels(ui_continuation.TRIM_MODE_EXCISE)
+            self.assertIn("Selection ±3s", btn_upd["value"])
+            self.assertFalse(vid_upd["visible"])
+            btn_upd2, _ = on_mode_labels(ui_continuation.TRIM_MODE_FIRST)
+            self.assertIn("Across cut", btn_upd2["value"])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "out"
+                out_dir.mkdir()
+                ckpt = out_dir / "scene.h3full.safetensors"
+                self.extend.save_checkpoint(
+                    ckpt,
+                    torch.zeros(1, 24, 22, 4, 4),
+                    torch.zeros(1, 32, 2, 122),
+                    frames=73,
+                    width=64,
+                    height=64,
+                    seed=1,
+                    is_full=True,
+                    total_frames=73,
+                )
+                with patch.object(
+                    self.extend, "render_trim_preview_video", return_value=(str(out_dir / "p.mp4"), "taeh3")
+                ):
+                    for fn in (on_play_prev, on_play_sel, on_play_next, on_play_around):
+                        v_out, s_out = fn(str(ckpt), ui_continuation.TRIM_MODE_EXCISE, 22, 51)
+                        self.assertTrue(v_out["visible"])
+                        self.assertIn("TAEH3 silent preview", s_out["value"])
+                        self.assertNotIn(str(out_dir), s_out["value"])
+
+                spot_repair.clear_all_jobs()
+                try:
+                    for mode, exp_in, exp_out in (
+                        (ui_continuation.TRIM_MODE_FIRST, 0, 38),
+                        (ui_continuation.TRIM_MODE_SECOND, 34, 72),
+                        (ui_continuation.TRIM_MODE_EXCISE, 22, 50),
+                    ):
+                        msg = on_arm_audio(str(ckpt), mode, 39 if mode == ui_continuation.TRIM_MODE_FIRST else 22, 34 if mode == ui_continuation.TRIM_MODE_SECOND else 51)
+                        self.assertIn("Audio Repair", msg["value"])
+                        self.assertNotIn(str(out_dir), msg["value"])
+                        armed = spot_repair.get_armed_job("txt2img")
+                        self.assertIsNotNone(armed)
+                        self.assertEqual(armed.spec.mode, "audio_repair")
+                        self.assertEqual((armed.spec.in_frame, armed.spec.out_frame), (exp_in, exp_out))
+                finally:
+                    spot_repair.clear_all_jobs()
+        finally:
+            if saved_mod is sentinel:
+                sys.modules.pop("forge_h3.ui_continuation", None)
+            else:
+                sys.modules["forge_h3.ui_continuation"] = saved_mod
+            if saved_attr is sentinel:
+                if hasattr(forge_h3, "ui_continuation"):
+                    delattr(forge_h3, "ui_continuation")
+            else:
+                forge_h3.ui_continuation = saved_attr
 
 
 if __name__ == "__main__":

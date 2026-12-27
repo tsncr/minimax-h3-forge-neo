@@ -414,6 +414,29 @@ class SpotRepairRoutesTests(unittest.TestCase):
         self.assertFalse(self.client.post("/h3/spot_repair/clear", json={"tab": "txt2img"}).json()["cleared"])
         self.assertFalse(self.client.get("/h3/spot_repair/status", params={"tab": "txt2img"}).json()["armed"])
 
+        # 1b) Audio-only repair mode (no spatial mask keyframes required)
+        r_aud = self.client.post(
+            "/h3/spot_repair/apply",
+            json={
+                "tab": "txt2img",
+                "path": token,
+                "mode": "audio_repair",
+                "in_frame": 10,
+                "out_frame": 30,
+                "strength": 1.0,
+                "steps": 8,
+                "keyframes": {},
+            },
+        )
+        self.assertEqual(r_aud.status_code, 200, r_aud.text)
+        aud = r_aud.json()
+        self.assertTrue(aud["ok"])
+        self.assertEqual(aud["mode"], "audio_repair")
+        self.assertTrue(aud["armed"])
+        self.assertIn("Audio Repair", aud["summary"])
+        _assert_no_host_leak(self, r_aud.text, *self._forbidden_strings())
+        self.assertEqual(self.client.post("/h3/spot_repair/clear", json={"tab": "txt2img"}).status_code, 200)
+
         # 2) Bridge BG Lock mode (real excision producing left/right checkpoints, returning basenames ONLY)
         r_br = self.client.post(
             "/h3/spot_repair/apply",

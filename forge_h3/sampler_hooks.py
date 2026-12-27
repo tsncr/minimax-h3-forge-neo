@@ -186,6 +186,7 @@ def run_masked_euler_pass(
     video_latent: torch.Tensor,
     audio_scaled: torch.Tensor,
     video_mask: torch.Tensor | None,
+    audio_mask: torch.Tensor | None = None,
     width: int,
     height: int,
     seed: int,
@@ -228,6 +229,8 @@ def run_masked_euler_pass(
     if video_mask is not None:
         generation.pinned_video = video_latent.to(device=init_dev, dtype=init_dtype)
         generation.video_denoise_mask = video_mask.to(device=init_dev, dtype=torch.float32)
+    if audio_mask is not None:
+        generation.audio_denoise_mask = audio_mask.to(device=init_dev, dtype=torch.float32)
 
     try:
         setup_attention_fn(p)
@@ -251,6 +254,8 @@ def run_masked_euler_pass(
             p_s2.sampler_noise_scheduler_override = schedule_override_fn(sigmas)
         p_s2.seeds = [seed]
         p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
+        pin_audio_val = getattr(generation, "pinned_audio", None) if audio_mask is not None else None
+        pin_audio_scale = float(getattr(generation, "audio_scale", 1.0))
         stage2_noise = mask_noise_for_pin(
             generation.shapes,
             p_s2.rng.next().to(device=init_dev, dtype=init_dtype),
@@ -258,6 +263,9 @@ def run_masked_euler_pass(
             video_mask,
             device=init_dev,
             dtype=init_dtype,
+            pinned_audio=pin_audio_val,
+            audio_mask=audio_mask,
+            audio_scale=pin_audio_scale,
         )
         packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
         p_s2.init_latent = packed_dev
@@ -279,6 +287,9 @@ def run_masked_euler_pass(
                 video_mask,
                 device=init_dev,
                 dtype=init_dtype,
+                pinned_audio=pin_audio_val,
+                audio_mask=audio_mask,
+                audio_scale=pin_audio_scale,
             )
 
         def _sample():
@@ -307,6 +318,8 @@ def run_masked_euler_pass(
         if video_mask is not None and getattr(engine, "generation", None) is not None:
             engine.generation.pinned_video = None
             engine.generation.video_denoise_mask = None
+        if audio_mask is not None and getattr(engine, "generation", None) is not None:
+            engine.generation.audio_denoise_mask = None
         engine.forge_objects.unet = prev_unet
         if hasattr(engine, "set_flow_shifts"):
             engine.set_flow_shifts(prev_shift_v, prev_shift_a)

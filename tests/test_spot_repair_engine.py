@@ -742,3 +742,183 @@ def test_extract_timeline_filmstrip_ffmpeg_pyav_and_taeh3_fallbacks(tmp_path):
     assert strip_tae.width > strip_tae.height * 4
     arr_tae = np.asarray(strip_tae)
     assert float(np.abs(arr_tae[32, 16].astype(float) - arr_tae[32, -16].astype(float)).sum()) > 100.0
+
+
+def test_prepare_audio_repair_job_validation_and_summary(tmp_path):
+    frames, width, height = 56, 64, 64
+    lat_t = extend.latent_frames(frames)
+    at = round(frames / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)
+    ckpt = tmp_path / "voice.h3full.safetensors"
+    extend.save_checkpoint(
+        ckpt,
+        torch.zeros(1, 24, lat_t, height // 16, width // 16),
+        torch.zeros(1, 32, 2, at),
+        frames=frames, width=width, height=height, is_full=True, total_frames=frames,
+    )
+    spot_repair.clear_all_jobs()
+    try:
+        spec = spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=12, out_frame=35, strength=1.0, steps=8)
+        job = spot_repair.prepare_audio_repair_job(ckpt, spec, tab="txt2img")
+        assert job.spec.mode == "audio_repair"
+        assert job.spec.keyframes_b64 == {}
+        assert job.spec.pin_audio is False
+        assert "Audio Repair" in spot_repair.job_summary(job)
+        assert "f12–f35" in spot_repair.job_summary(job)
+        assert spot_repair.is_in_place_repair_mode(job.spec.mode) is True
+
+        # Out-of-range rejected
+        with pytest.raises(spot_repair.H3Error):
+            spot_repair.prepare_audio_repair_job(
+                ckpt, spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=10, out_frame=frames), tab="txt2img"
+            )
+
+        # Silent source rejects partial range, allows full clip
+        silent = tmp_path / "silent.h3full.safetensors"
+        extend.save_checkpoint(
+            silent,
+            torch.zeros(1, 24, lat_t, height // 16, width // 16),
+            None,
+            frames=frames, width=width, height=height, is_full=True, total_frames=frames,
+        )
+        with pytest.raises(spot_repair.H3Error):
+            spot_repair.prepare_audio_repair_job(
+                silent, spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=10, out_frame=20), tab="txt2img"
+            )
+        full_job = spot_repair.prepare_audio_repair_job(
+            silent, spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=0, out_frame=frames - 1), tab="txt2img"
+        )
+        assert full_job.spec.mode == "audio_repair"
+    finally:
+        spot_repair.clear_all_jobs()
+
+
+def test_build_audio_repair_sigmas_pdd_full_strength():
+    spec_full = spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=0, out_frame=20, strength=1.0, steps=8)
+    sigmas = spot_repair._build_audio_repair_sigmas(spec_full, 12.0, pdd_heads=32)
+    assert len(sigmas) == 8
+    assert abs(sigmas[0] - 1.0) < 1e-6
+    assert all(sigmas[i] > sigmas[i + 1] for i in range(len(sigmas) - 1))
+
+    spec_part = spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=0, out_frame=20, strength=0.6, steps=3)
+    sigmas_p = spot_repair._build_audio_repair_sigmas(spec_part, 12.0, pdd_heads=32)
+    assert len(sigmas_p) == 3
+    assert sigmas_p[0] < 1.0
+
+
+def test_run_audio_repair_preserves_video_and_unmasked_audio_multi_window(tmp_path):
+    frames, width, height = 73, 64, 64
+    lat_t = extend.latent_frames(frames)  # 22
+    at = round(frames / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)  # 122
+    src_v = torch.arange(lat_t, dtype=torch.float32).view(1, 1, lat_t, 1, 1).expand(1, 24, lat_t, 4, 4).clone()
+    src_a = torch.arange(at, dtype=torch.float32).view(1, 1, 1, at).expand(1, 32, 2, at).clone()
+    ckpt = tmp_path / "scene.h3full.safetensors"
+    extend.save_checkpoint(
+        ckpt, src_v, src_a, frames=frames, width=width, height=height, is_full=True, total_frames=frames
+    )
+
+    spec = spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=24, out_frame=48, strength=1.0, steps=8)
+    job = spot_repair.prepare_audio_repair_job(ckpt, spec, tab="txt2img")
+    seen_masks = []
+    seen_prev_prefix = []
+
+    def _fake_runner(seg_v, seg_a, audio_mask, **_kw):
+        seen_masks.append(audio_mask.clone())
+        seen_prev_prefix.append(seg_a.clone())
+        return torch.where(audio_mask > 0, torch.full_like(seg_a, 999.0), seg_a)
+
+    # Force max_lat_override=12 so the span splits across 2 windows.
+    rep_v, rep_a, saved_ckpt, _out_mp4 = spot_repair.run_spot_repair(
+        job, max_lat_override=12, sampler_runner=_fake_runner, output_dir=tmp_path
+    )
+    assert "audiorepair" in Path(saved_ckpt).name
+    torch.testing.assert_close(rep_v, src_v, atol=0.0, rtol=0.0)
+    rep_a_start = round(24 / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)
+    rep_a_end = round(49 / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)
+    # Audio outside [rep_a_start, rep_a_end) is bit-exact untouched.
+    torch.testing.assert_close(rep_a[..., :rep_a_start], src_a[..., :rep_a_start], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rep_a[..., rep_a_end:], src_a[..., rep_a_end:], atol=0.0, rtol=0.0)
+    # Audio inside [rep_a_start, rep_a_end) was replaced with 999.0.
+    assert bool((rep_a[..., rep_a_start:rep_a_end] == 999.0).all())
+    assert len(seen_masks) >= 1
+    assert all(bool((m == 0).any() or (rep_a_start == 0 and rep_a_end == at)) for m in seen_masks)
+    spot_repair.clear_all_jobs()
+
+
+def test_run_audio_repair_segment_sets_video_mask_zero_and_audio_mask(tmp_path):
+    from unittest.mock import patch
+
+    from forge_h3 import sampler_hooks
+    from forge_h3.native.streams import StreamShapes
+
+    seg_v = torch.full((1, 24, 7, 4, 4), 3.0, dtype=torch.float32)
+    seg_a = torch.full((1, 32, 2, 37), 5.0, dtype=torch.float32)
+    audio_mask = torch.zeros((1, 1, 2, 37), dtype=torch.float32)
+    audio_mask[:, :, :, 10:20] = 1.0
+    shapes = StreamShapes(video=(1, 24, 7, 4, 4), audio=(1, 32, 2, 37))
+
+    class _Eng:
+        video_shift = 12.0
+        audio_shift = 3.0
+        generation = None
+
+        def prepare(self, *_a, **_k):
+            self.generation = types.SimpleNamespace(shapes=shapes, audio_scale=4.0, pinned_audio=None)
+            return (1, 1, shapes.video_size + 32 * 2 * 37)
+
+        def pdd_heads(self):
+            return 32
+
+    eng = _Eng()
+    captured = {}
+
+    def _fake_euler(_p, _e, **kw):
+        captured["video_mask"] = kw["video_mask"].clone()
+        captured["audio_mask"] = kw["audio_mask"].clone()
+        captured["pinned_audio"] = eng.generation.pinned_audio.clone()
+        out_a_scaled = torch.full_like(seg_a, 7.0 * 4.0)
+        return shapes.pack(seg_v, out_a_scaled)
+
+    from forge_h3 import continuation_runner
+
+    spec = spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=0, out_frame=21, strength=1.0, steps=8)
+    with (
+        patch.object(sampler_hooks, "run_masked_euler_pass", side_effect=_fake_euler),
+        patch.object(continuation_runner, "is_interrupted", return_value=False),
+    ):
+        out_a = spot_repair._run_audio_repair_segment(
+            seg_v, seg_a, audio_mask,
+            p=types.SimpleNamespace(), engine=eng, spec=spec,
+            width=64, height=64, seed=42, cur_c=None, cur_uc=None, image_cond=None,
+            setup_attention_fn=lambda _p: None, reserve_video_fn=lambda _p: None,
+            reserve_low_rank_fn=None, init_dev=torch.device("cpu"), init_dtype=torch.float32,
+        )
+    assert bool((captured["video_mask"] == 0.0).all())
+    torch.testing.assert_close(captured["audio_mask"], audio_mask)
+    torch.testing.assert_close(captured["pinned_audio"], seg_a)
+    torch.testing.assert_close(out_a[..., :10], seg_a[..., :10])
+    torch.testing.assert_close(out_a[..., 10:20], torch.full_like(out_a[..., 10:20], 7.0))
+    torch.testing.assert_close(out_a[..., 20:], seg_a[..., 20:])
+
+
+def test_mask_noise_for_pin_and_audio_denoise_mask_integration():
+    from forge_h3 import sampler_hooks
+    from forge_h3.native.streams import StreamShapes
+
+    shapes = StreamShapes(video=(1, 24, 7, 4, 4), audio=(1, 32, 2, 37))
+    raw_v = torch.randn(*shapes.video)
+    raw_a = torch.randn(*shapes.audio)
+    raw_noise = shapes.pack(raw_v, raw_a)
+    pin_v = torch.full_like(raw_v, 2.0)
+    pin_a = torch.full_like(raw_a, 3.0)
+    vm = torch.zeros((1, 1, 7, 4, 4))
+    am = torch.zeros((1, 1, 2, 37))
+    am[:, :, :, 10:20] = 1.0
+    masked = sampler_hooks.mask_noise_for_pin(
+        shapes, raw_noise, pin_v, vm, device=torch.device("cpu"), dtype=torch.float32,
+        pinned_audio=pin_a, audio_mask=am, audio_scale=4.0,
+    )
+    mv, ma = shapes.unpack(masked)
+    torch.testing.assert_close(mv, pin_v)
+    torch.testing.assert_close(ma[..., :10], torch.full_like(ma[..., :10], 12.0))
+    torch.testing.assert_close(ma[..., 10:20], raw_a[..., 10:20])
+    torch.testing.assert_close(ma[..., 20:], torch.full_like(ma[..., 20:], 12.0))

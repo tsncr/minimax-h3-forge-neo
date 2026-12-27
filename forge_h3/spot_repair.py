@@ -30,9 +30,16 @@ from PIL import Image, ImageFilter
 from . import clip_naming, extend, recent_latents, temporal_desmear, video_hires
 from .contracts import FPS, H3Error
 
-MODES = ("repair", "bridge_bg_lock", "controlnet")
+MODES = ("repair", "audio_repair", "bridge_bg_lock", "controlnet")
 TRACKING_MODES = ("static", "keyframes", "sam3")
 DEFAULT_FPS = int(FPS)
+
+
+def is_in_place_repair_mode(mode: str | None) -> bool:
+    """Return True for armed modes that run in-place latent repair instead of full generation."""
+    return str(mode or "").strip().lower() in ("repair", "audio_repair")
+
+
 MAX_MASK_BYTES = 16 * 1024 * 1024  # 16 MiB decoded or base64 payload limit
 MAX_MASK_B64_CHARS = ((MAX_MASK_BYTES * 4) // 3) + 128
 MAX_MASK_PIXELS = 4096 * 4096  # 16 MP DoS ceiling
@@ -167,6 +174,9 @@ def job_summary(job: ArmedSpotRepairJob | None) -> str:
         target = f" → {spec.target_frames}f" if spec.target_frames else ""
         lock_tag = " (bg locked)" if spec.lock_background else ""
         return f"Stretch Bridge {base} [f{spec.in_frame}→f{spec.out_frame}]{target}{lock_tag}"
+    if spec.mode == "audio_repair":
+        dur_s = max(1, int(spec.out_frame) - int(spec.in_frame) + 1) / float(FPS)
+        return f"Audio Repair {base} [f{spec.in_frame}–f{spec.out_frame}] · {dur_s:.2f}s · str {spec.strength:.2f}"
     if spec.mode == "controlnet":
         model_tag = f" · {job.control_model}" if job.control_model else " · mask exported"
         return f"ControlNet Mask {base} [f{spec.in_frame}–f{spec.out_frame}] · {job.area_pct:.1f}%{model_tag}"
@@ -942,6 +952,333 @@ def _run_masked_spot_repair_segment(
     return refined_v.detach().cpu().float()
 
 
+def _build_audio_repair_sigmas(spec: SpotRepairSpec, video_shift: float, pdd_heads: int) -> tuple[float, ...]:
+    """Build Euler sigmas for audio repair; strength=1.0 on PDD allows full generation from sigma=1.0."""
+    from .native.layout import time_shift_sigma
+
+    total_blocks = video_hires.pdd_block_count(pdd_heads)
+    if spec.strength >= 0.999 and total_blocks:
+        shift = float(video_shift) if video_shift and video_shift > 0 else 12.0
+        k = max(1, min(int(spec.steps), total_blocks))
+        return tuple(float(time_shift_sigma((k - i) / total_blocks, 1.0, shift)) for i in range(k))
+    return video_hires.build_stage2_sigmas(
+        video_hires.REFINER_CURRENT, spec.steps, spec.strength, video_shift, pdd_heads=pdd_heads
+    )
+
+
+def _plan_audio_repair_windows(
+    in_frame: int,
+    out_frame: int,
+    total_frames: int,
+    total_lat_t: int,
+    width: int,
+    height: int,
+    *,
+    max_lat_override: int | None = None,
+) -> list[tuple[int, int]]:
+    """Plan phase-aligned 5K+2 video windows covering `[in_frame, out_frame]` with ~5-latent context."""
+    if total_lat_t <= 0:
+        return []
+    a_start = max(0, min(total_lat_t - 1, (max(0, int(in_frame)) // 17) * 5))
+    a_end = max(a_start + 1, min(total_lat_t, ((max(0, int(out_frame)) // 17) + 1) * 5 + 2))
+    max_lat = max_lat_override if max_lat_override is not None else video_hires.max_refine_latent_frames(width, height)
+    ctx = 5 if (a_end - a_start) + 10 <= int(max_lat) else 0
+    return _snap_span_to_5k2(max(0, a_start - ctx), min(total_lat_t, a_end + ctx), total_lat_t, max_lat)
+
+
+def _run_audio_repair_segment(
+    seg_v: torch.Tensor,
+    seg_a: torch.Tensor,
+    audio_mask: torch.Tensor,
+    *,
+    p,
+    engine,
+    spec: SpotRepairSpec,
+    width: int,
+    height: int,
+    seed: int,
+    cur_c,
+    cur_uc,
+    image_cond,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn,
+    init_dev,
+    init_dtype,
+) -> torch.Tensor:
+    """Run one audio-only masked Euler repair segment with 100% of video pinned at t=0."""
+    from . import continuation_runner, sampler_hooks
+
+    seg_frames = extend.pixel_frames(int(seg_v.shape[2]))
+    shape = engine.prepare(seg_frames, width, height, seed)
+    generation = engine.generation
+    video_mask = torch.zeros_like(seg_v[:, :1], dtype=torch.float32)
+    audio_scaled = video_hires._prepare_refine_audio(engine, seg_a, seg_v.dtype, keep_audio=True)
+    pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+    sigmas = _build_audio_repair_sigmas(spec, engine.video_shift, pdd_heads)
+    log_line = (
+        f"[MiniMax H3] Audio Repair: {seg_frames}f at {width}x{height}, {len(sigmas)} Euler steps, "
+        f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
+    )
+    refined = sampler_hooks.run_masked_euler_pass(
+        p,
+        engine,
+        video_latent=seg_v,
+        audio_scaled=audio_scaled,
+        video_mask=video_mask,
+        audio_mask=audio_mask,
+        width=width,
+        height=height,
+        seed=seed,
+        shape=shape,
+        sigmas=sigmas,
+        cur_c=cur_c,
+        cur_uc=cur_uc,
+        image_cond=image_cond,
+        setup_attention_fn=setup_attention_fn,
+        reserve_video_fn=reserve_video_fn,
+        reserve_low_rank_fn=reserve_low_rank_fn,
+        init_dev=init_dev,
+        init_dtype=init_dtype,
+        phase_name="audio_repair",
+        stage_name="audio_repair",
+        log_line=log_line,
+        schedule_override_fn=video_hires.stage2_schedule_override,
+    )
+    if refined is None or continuation_runner.is_interrupted():
+        return seg_a.detach().cpu().float()
+    _refined_v, refined_a_scaled = generation.shapes.unpack(refined[:1].float())
+    audio_scale = float(getattr(generation, "audio_scale", 1.0) or 1.0)
+    refined_a = refined_a_scaled.detach().cpu().float() / audio_scale
+    src_a_cpu = seg_a.detach().cpu().float()
+    mask_cpu = audio_mask.detach().cpu() > 0
+    return torch.where(mask_cpu, refined_a, src_a_cpu)
+
+
+def _save_repaired_checkpoint(
+    job: ArmedSpotRepairJob,
+    state: extend.ContinuationState,
+    repaired_v: torch.Tensor,
+    repaired_a: torch.Tensor | None,
+    *,
+    tag: str,
+    seed: int,
+    p=None,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    relative_paths: bool = True,
+    tab: str | None = None,
+    clip_name: str | None = None,
+) -> tuple[str, str]:
+    ckpt_path = Path(job.source_path)
+    out_dir = Path(output_dir).resolve() if output_dir else ckpt_path.resolve().parent
+    raw_clip_name = clip_name
+    if raw_clip_name is None:
+        active_tab = tab
+        if not active_tab and p is not None:
+            from . import video_save
+
+            active_tab = "img2img" if video_save.is_img2img(p) else "txt2img"
+        if active_tab:
+            raw_clip_name = clip_naming.get_clip_name(active_tab)
+    stem_override: str | None = None
+    if raw_clip_name:
+        try:
+            subfolders, safe_stem = clip_naming.sanitize_clip_name(raw_clip_name)
+        except H3Error:
+            subfolders, safe_stem = (), ""
+        if subfolders:
+            sub_dir = clip_naming.safe_subfolder_path(out_dir, subfolders, allowed_roots)
+            if sub_dir is not None:
+                out_dir = sub_dir
+        if safe_stem:
+            stem_override = safe_stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = extend._trim_base_stem(ckpt_path, None, clip_name=stem_override)
+    suffix = extend.FULL_SUFFIX if state.is_full else extend.SUFFIX
+    out_ckpt, out_mp4 = extend._unique_tagged_paths(out_dir, stem, tag, suffix)
+
+    stored_prev = extend.portable_video_path(
+        str(out_mp4) if out_mp4.is_file() else "",
+        base_dir=out_ckpt.parent,
+        allowed_roots=allowed_roots,
+        relative=relative_paths,
+    )
+    saved_ckpt = extend.save_checkpoint(
+        out_ckpt,
+        repaired_v,
+        repaired_a,
+        frames=state.frames,
+        width=state.width,
+        height=state.height,
+        seed=seed,
+        previous_video=stored_prev,
+        window_index=state.window_index,
+        total_frames=state.frames,
+        is_full=state.is_full,
+        window_specs=state.window_specs or None,
+        direction=state.direction,
+    )
+    recent_latents.record_saved(saved_ckpt, is_full=state.is_full)
+    return saved_ckpt, str(out_mp4)
+
+
+def run_audio_repair(
+    job: ArmedSpotRepairJob,
+    *,
+    p=None,
+    engine=None,
+    cur_c=None,
+    cur_uc=None,
+    image_cond=None,
+    setup_attention_fn=None,
+    reserve_video_fn=None,
+    reserve_low_rank_fn=None,
+    init_dev=None,
+    init_dtype=None,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    relative_paths: bool = True,
+    max_lat_override: int | None = None,
+    sampler_runner: Callable[..., torch.Tensor] | None = None,
+    tab: str | None = None,
+    clip_name: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, str, str]:
+    """Run audio-only segment repair with 100% of video latent pinned bit-exact.
+
+    Returns `(video_latent, repaired_audio_latent, saved_checkpoint_path, out_mp4_path)`.
+    """
+    state = extend.load_checkpoint(job.source_path)
+    spec = job.spec
+    courtesy_offload_sam3()
+
+    repaired_v = state.video_latent.detach().cpu().float().clone()
+    total_lat_t = int(repaired_v.shape[2])
+    if state.audio_latent is not None:
+        repaired_a = state.audio_latent.detach().cpu().float().clone()
+        total_a = int(repaired_a.shape[-1])
+    else:
+        if not (spec.in_frame == 0 and spec.out_frame >= state.frames - 1):
+            raise H3Error(
+                "Source latent has no audio track for partial audio repair "
+                "(select the full clip to generate new audio)."
+            )
+        total_a = max(1, round(state.frames / float(FPS) * extend.AUDIO_LATENTS_PER_SECOND))
+        repaired_a = torch.zeros((1, 32, 2, total_a), dtype=torch.float32)
+    state.video_latent = None
+    state.audio_latent = None
+
+    rep_a_start = max(0, min(total_a - 1, round(spec.in_frame / float(FPS) * extend.AUDIO_LATENTS_PER_SECOND)))
+    rep_a_end = max(rep_a_start + 1, min(total_a, round((spec.out_frame + 1) / float(FPS) * extend.AUDIO_LATENTS_PER_SECOND)))
+    windows = _plan_audio_repair_windows(
+        spec.in_frame,
+        spec.out_frame,
+        state.frames,
+        total_lat_t,
+        state.width,
+        state.height,
+        max_lat_override=max_lat_override,
+    )
+
+    runner = sampler_runner or _run_audio_repair_segment
+    seed = int(getattr(p, "seeds", [state.seed])[0]) if p is not None else int(state.seed)
+    repaired_until = rep_a_start
+
+    saved_first = getattr(engine, "first_frame", None) if engine is not None else None
+    saved_last = getattr(engine, "last_frame", None) if engine is not None else None
+    saved_guide_latents = getattr(engine, "guide_latents", None) if engine is not None else None
+    has_guide = engine is not None and hasattr(engine, "guide")
+    saved_guide = getattr(engine, "guide", None) if has_guide else None
+    has_controls = engine is not None and hasattr(engine, "controls")
+    saved_controls = getattr(engine, "controls", None) if has_controls else None
+    try:
+        if engine is not None:
+            if hasattr(engine, "first_frame"):
+                engine.first_frame = None
+            if hasattr(engine, "last_frame"):
+                engine.last_frame = None
+            if hasattr(engine, "guide_latents"):
+                engine.guide_latents = None
+            if has_guide:
+                engine.guide = None
+            if has_controls:
+                engine.controls = []
+        for start_lat, end_lat in windows:
+            seg_v = repaired_v[:, :, start_lat:end_lat].clone()
+            seg_frames = extend.pixel_frames(end_lat - start_lat)
+            win_start_px = (start_lat // 5) * 17
+            win_a_start = max(0, min(total_a - 1, round(win_start_px / float(FPS) * extend.AUDIO_LATENTS_PER_SECOND)))
+            win_a_len = max(1, round(seg_frames / float(FPS) * extend.AUDIO_LATENTS_PER_SECOND))
+            loc_start = max(0, repaired_until - win_a_start)
+            loc_end = min(win_a_len, rep_a_end - win_a_start)
+            if loc_end <= loc_start:
+                continue
+            win_slice = repaired_a[:, :, :, win_a_start : min(total_a, win_a_start + win_a_len)].clone()
+            if win_slice.shape[-1] < win_a_len:
+                pad_n = win_a_len - int(win_slice.shape[-1])
+                win_slice = torch.cat([win_slice, win_slice[..., -1:].expand(-1, -1, -1, pad_n)], dim=-1).contiguous()
+            else:
+                win_slice = win_slice.contiguous()
+            audio_mask = torch.zeros((1, 1, 2, win_a_len), dtype=torch.float32)
+            audio_mask[:, :, :, loc_start:loc_end] = 1.0
+            out_a = runner(
+                seg_v,
+                win_slice,
+                audio_mask,
+                p=p,
+                engine=engine,
+                spec=spec,
+                width=state.width,
+                height=state.height,
+                seed=seed,
+                cur_c=cur_c,
+                cur_uc=cur_uc,
+                image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_dev,
+                init_dtype=init_dtype,
+            )
+            out_a_cpu = out_a.detach().cpu().float()
+            write_end = min(loc_end, total_a - win_a_start)
+            if write_end > loc_start:
+                repaired_a[:, :, :, win_a_start + loc_start : win_a_start + write_end] = out_a_cpu[
+                    :, :, :, loc_start:write_end
+                ]
+                repaired_until = max(repaired_until, win_a_start + write_end)
+            seg_v = win_slice = audio_mask = out_a = out_a_cpu = None
+    finally:
+        if engine is not None:
+            if hasattr(engine, "first_frame"):
+                engine.first_frame = saved_first
+            if hasattr(engine, "last_frame"):
+                engine.last_frame = saved_last
+            if hasattr(engine, "guide_latents"):
+                engine.guide_latents = saved_guide_latents
+            if has_guide:
+                engine.guide = saved_guide
+            if has_controls:
+                engine.controls = saved_controls
+
+    saved_ckpt, out_mp4 = _save_repaired_checkpoint(
+        job,
+        state,
+        repaired_v,
+        repaired_a,
+        tag="audiorepair",
+        seed=seed,
+        p=p,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        tab=tab,
+        clip_name=clip_name,
+    )
+    return repaired_v, repaired_a, saved_ckpt, out_mp4
+
+
 def run_spot_repair(
     job: ArmedSpotRepairJob,
     *,
@@ -964,11 +1301,33 @@ def run_spot_repair(
     tab: str | None = None,
     clip_name: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, str, str]:
-    """Run window-localized 3D latent spot-repair and save a unique `_repair` checkpoint.
+    """Run window-localized 3D latent spot-repair (or audio-only repair) and save a unique checkpoint.
 
     Returns `(repaired_video_latent, audio_latent, saved_checkpoint_path, out_mp4_path)`.
     Tokens where `latent_mask == 0` are preserved bit-exact from the source checkpoint.
     """
+    if job.spec.mode == "audio_repair":
+        return run_audio_repair(
+            job,
+            p=p,
+            engine=engine,
+            cur_c=cur_c,
+            cur_uc=cur_uc,
+            image_cond=image_cond,
+            setup_attention_fn=setup_attention_fn,
+            reserve_video_fn=reserve_video_fn,
+            reserve_low_rank_fn=reserve_low_rank_fn,
+            init_dev=init_dev,
+            init_dtype=init_dtype,
+            output_dir=output_dir,
+            allowed_roots=allowed_roots,
+            ffmpeg=ffmpeg,
+            relative_paths=relative_paths,
+            max_lat_override=max_lat_override,
+            sampler_runner=sampler_runner,
+            tab=tab,
+            clip_name=clip_name,
+        )
     state = extend.load_checkpoint(job.source_path)
     spec = job.spec
     courtesy_offload_sam3()
@@ -1064,57 +1423,21 @@ def run_spot_repair(
             if has_controls:
                 engine.controls = saved_controls
 
-    ckpt_path = Path(job.source_path)
-    out_dir = Path(output_dir).resolve() if output_dir else ckpt_path.resolve().parent
-    raw_clip_name = clip_name
-    if raw_clip_name is None:
-        active_tab = tab
-        if not active_tab and p is not None:
-            from . import video_save
-
-            active_tab = "img2img" if video_save.is_img2img(p) else "txt2img"
-        if active_tab:
-            raw_clip_name = clip_naming.get_clip_name(active_tab)
-    stem_override: str | None = None
-    if raw_clip_name:
-        try:
-            subfolders, safe_stem = clip_naming.sanitize_clip_name(raw_clip_name)
-        except H3Error:
-            subfolders, safe_stem = (), ""
-        if subfolders:
-            sub_dir = clip_naming.safe_subfolder_path(out_dir, subfolders, allowed_roots)
-            if sub_dir is not None:
-                out_dir = sub_dir
-        if safe_stem:
-            stem_override = safe_stem
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = extend._trim_base_stem(ckpt_path, None, clip_name=stem_override)
-    suffix = extend.FULL_SUFFIX if state.is_full else extend.SUFFIX
-    out_ckpt, out_mp4 = extend._unique_tagged_paths(out_dir, stem, "repair", suffix)
-
-    stored_prev = extend.portable_video_path(
-        str(out_mp4) if out_mp4.is_file() else "",
-        base_dir=out_ckpt.parent,
-        allowed_roots=allowed_roots,
-        relative=relative_paths,
-    )
-    saved_ckpt = extend.save_checkpoint(
-        out_ckpt,
+    saved_ckpt, out_mp4 = _save_repaired_checkpoint(
+        job,
+        state,
         repaired_v,
         src_a,
-        frames=state.frames,
-        width=state.width,
-        height=state.height,
+        tag="repair",
         seed=seed,
-        previous_video=stored_prev,
-        window_index=state.window_index,
-        total_frames=state.frames,
-        is_full=state.is_full,
-        window_specs=state.window_specs or None,
-        direction=state.direction,
+        p=p,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        tab=tab,
+        clip_name=clip_name,
     )
-    recent_latents.record_saved(saved_ckpt, is_full=state.is_full)
-    return repaired_v, src_a, saved_ckpt, str(out_mp4)
+    return repaired_v, src_a, saved_ckpt, out_mp4
 
 
 def install_repair_sampler(
@@ -1179,7 +1502,10 @@ def install_repair_sampler(
         p.extra_generation_params[INFOTEXT] = job_summary(job)
         engine.prepare(job.frames, job.width, job.height, int(p.seeds[0]))
         audio_scaled = video_hires._prepare_refine_audio(
-            engine, src_a, repaired_v.dtype, keep_audio=job.spec.pin_audio
+            engine,
+            src_a,
+            repaired_v.dtype,
+            keep_audio=(True if job.spec.mode == "audio_repair" else job.spec.pin_audio),
         )
         return engine.generation.shapes.pack(repaired_v, audio_scaled).to(device=init_dev, dtype=init_dtype)
 
@@ -1983,6 +2309,37 @@ def prepare_repair_job(path_or_file, spec: SpotRepairSpec, *, tab: str) -> Armed
         height=int(summary.height),
         frames=int(summary.frames),
         area_pct=round(area_pct, 2),
+    )
+    return arm_job(tab, job)
+
+
+def prepare_audio_repair_job(path_or_file, spec: SpotRepairSpec, *, tab: str) -> ArmedSpotRepairJob:
+    """Validate and arm an audio-only segment repair job (no spatial mask needed)."""
+    summary = extend.inspect_checkpoint(path_or_file)
+    total_frames = max(1, int(summary.frames))
+    if spec.in_frame < 0 or spec.out_frame < spec.in_frame or spec.out_frame >= total_frames:
+        raise H3Error(
+            f"Audio repair range [f{spec.in_frame}–f{spec.out_frame}] must lie within [0, {total_frames - 1}]."
+        )
+    full_clip = spec.in_frame == 0 and spec.out_frame >= total_frames - 1
+    if not summary.has_audio and not full_clip:
+        raise H3Error(
+            "Source latent has no audio track for partial audio repair "
+            "(select the full clip to generate new audio)."
+        )
+    spec.mode = "audio_repair"
+    spec.keyframes_b64 = {}
+    spec.pin_audio = False
+    area_pct = round(100.0 * (spec.out_frame - spec.in_frame + 1) / float(total_frames), 2)
+    job = ArmedSpotRepairJob(
+        tab=normalize_tab(tab),
+        source_path=str(Path(str(path_or_file)).resolve()),
+        spec=spec,
+        basename=Path(str(path_or_file)).name,
+        width=int(summary.width),
+        height=int(summary.height),
+        frames=total_frames,
+        area_pct=area_pct,
     )
     return arm_job(tab, job)
 

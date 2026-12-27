@@ -259,9 +259,45 @@ class ContinuationFields:
                     self.trim_preview_right.do_not_save_to_config = True
                     start_hidden(self.trim_preview_right)
                 with gr.Row():
+                    self.trim_play_prev_btn = gr.Button(
+                        "▶ Prev 3s", variant="secondary", size="sm", elem_id=f"{self.tab}_h3_trim_play_prev"
+                    )
+                    self.trim_play_sel_btn = gr.Button(
+                        "▶ Play selection", variant="secondary", size="sm", elem_id=f"{self.tab}_h3_trim_play_sel"
+                    )
+                    self.trim_play_next_btn = gr.Button(
+                        "▶ Next 3s", variant="secondary", size="sm", elem_id=f"{self.tab}_h3_trim_play_next"
+                    )
+                    self.trim_play_around_btn = gr.Button(
+                        "▶ Across cut (±3s)", variant="secondary", size="sm", elem_id=f"{self.tab}_h3_trim_play_around"
+                    )
+                    for _pb in (
+                        self.trim_play_prev_btn,
+                        self.trim_play_sel_btn,
+                        self.trim_play_next_btn,
+                        self.trim_play_around_btn,
+                    ):
+                        _pb.do_not_save_to_config = True
+                self.trim_video_preview = gr.Video(
+                    interactive=False,
+                    autoplay=True,
+                    show_download_button=False,
+                    show_share_button=False,
+                    label="Selection video preview",
+                    height=260,
+                    visible=False,
+                    elem_id=f"{self.tab}_h3_trim_video_preview",
+                )
+                self.trim_video_preview.do_not_save_to_config = True
+                start_hidden(self.trim_video_preview)
+                with gr.Row():
                     self.trim_detect_frozen_btn = gr.Button(
                         "Detect frozen tail", variant="secondary", elem_id=f"{self.tab}_h3_trim_detect_frozen"
                     )
+                    self.trim_audio_repair_btn = gr.Button(
+                        "Arm audio repair", variant="secondary", elem_id=f"{self.tab}_h3_trim_audio_repair"
+                    )
+                    self.trim_audio_repair_btn.do_not_save_to_config = True
                     self.trim_save_btn = gr.Button(
                         "Trim & Save", variant="secondary", elem_id=f"{self.tab}_h3_trim_save"
                     )
@@ -1013,6 +1049,130 @@ class ContinuationFields:
             on_trim_bridge,
             inputs=[self.trim_source, self.trim_frames, self.trim_end_frame],
             outputs=[self.trim_status, self.start_mode, self.cont_from, self.end_mode, self.cont_to],
+            queue=False,
+        )
+
+        def on_trim_video_reset():
+            return gr.update(value=None, visible=False)
+
+        def on_trim_mode_play_labels(mode_val):
+            mode = _norm_trim_mode(mode_val)
+            around_label = "▶ Selection ±3s" if mode == TRIM_MODE_EXCISE else "▶ Across cut (±3s)"
+            return gr.update(value=around_label), gr.update(value=None, visible=False)
+
+        def _make_trim_play_handler(clip_kind: str):
+            def _on_play(file_obj, mode_val, keep_frames, end_frame):
+                if not extend.extract_file_path(file_obj):
+                    return (
+                        gr.update(value=None, visible=False),
+                        gr.update(value="⚠️ Select a `.h3cont` or `.h3full` latent first.", visible=True),
+                    )
+                try:
+                    summary = extend.inspect_checkpoint(file_obj)
+                    mode = _norm_trim_mode(mode_val)
+                    keep = int(keep_frames)
+                    end_start = int(end_frame)
+                    s, e, desc = extend.compute_trim_preview_range(
+                        summary.frames, mode, keep, end_start, clip_kind
+                    )
+                    roots, ffmpeg, taesd_folder = _latent_preview_env()
+                    preview_path, source_kind = extend.render_trim_preview_video(
+                        file_obj,
+                        s,
+                        e,
+                        allowed_roots=roots,
+                        ffmpeg=ffmpeg,
+                        taesd_folder=taesd_folder,
+                    )
+                    label = f"{desc} ({s}–{e}f · {s / 24.0:.2f}–{e / 24.0:.2f}s)"
+                    markers: list[str] = []
+                    if mode == TRIM_MODE_FIRST and s <= keep <= e:
+                        markers.append(f"cut @ {keep}f ({keep / 24.0:.2f}s)")
+                    elif mode == TRIM_MODE_SECOND and s <= end_start <= e:
+                        markers.append(f"resume @ {end_start}f ({end_start / 24.0:.2f}s)")
+                    elif mode == TRIM_MODE_EXCISE:
+                        if s <= keep <= e:
+                            markers.append(f"left cut @ {keep}f ({keep / 24.0:.2f}s)")
+                        if s <= end_start <= e:
+                            markers.append(f"right resume @ {end_start}f ({end_start / 24.0:.2f}s)")
+                    msg = f"▶ **{desc}**: frames **{s}–{e}** ({s / 24.0:.2f}–{e / 24.0:.2f} s)"
+                    if markers:
+                        msg += f" · {', '.join(markers)}"
+                    if source_kind == "taeh3":
+                        msg += " *(TAEH3 silent preview)*"
+                    return gr.update(value=preview_path, visible=True, label=label), gr.update(value=msg, visible=True)
+                except (H3Error, TypeError, ValueError, OSError) as exc:
+                    return gr.update(value=None, visible=False), gr.update(value=f"⚠️ {exc}", visible=True)
+
+            return _on_play
+
+        def on_trim_arm_audio_repair(file_obj, mode_val, keep_frames, end_frame):
+            if not extend.extract_file_path(file_obj):
+                return gr.update(value="⚠️ Select a `.h3cont` or `.h3full` latent first.", visible=True)
+            try:
+                from . import spot_repair
+
+                summary = extend.inspect_checkpoint(file_obj)
+                mode = _norm_trim_mode(mode_val)
+                s, e, desc = extend.compute_trim_preview_range(
+                    summary.frames,
+                    mode,
+                    int(keep_frames),
+                    int(end_frame),
+                    extend.TRIM_PREVIEW_CLIP_SELECTION,
+                )
+                in_f = int(s)
+                out_f = max(in_f, int(e) - 1)
+                spec = spot_repair.SpotRepairSpec(
+                    mode="audio_repair",
+                    in_frame=in_f,
+                    out_frame=out_f,
+                    strength=1.0,
+                    steps=8,
+                )
+                job = spot_repair.prepare_audio_repair_job(file_obj, spec, tab=self.tab)
+                dur_s = (out_f - in_f + 1) / 24.0
+                return gr.update(
+                    value=(
+                        f"✅ Armed **Audio Repair** for `{job.basename}` "
+                        f"({desc}: frames **{in_f}–{out_f}**, {dur_s:.2f} s). "
+                        "Video stays untouched — edit prompt for the desired audio and click **Generate**."
+                    ),
+                    visible=True,
+                )
+            except (H3Error, TypeError, ValueError, OSError) as exc:
+                return gr.update(value=f"⚠️ {exc}", visible=True)
+
+        self.trim_source.change(
+            on_trim_video_reset,
+            inputs=[],
+            outputs=[self.trim_video_preview],
+            queue=False,
+            show_progress=False,
+        )
+        self.trim_mode.change(
+            on_trim_mode_play_labels,
+            inputs=[self.trim_mode],
+            outputs=[self.trim_play_around_btn, self.trim_video_preview],
+            queue=False,
+            show_progress=False,
+        )
+        for play_btn, clip_kind in (
+            (self.trim_play_prev_btn, extend.TRIM_PREVIEW_CLIP_PREV),
+            (self.trim_play_sel_btn, extend.TRIM_PREVIEW_CLIP_SELECTION),
+            (self.trim_play_next_btn, extend.TRIM_PREVIEW_CLIP_NEXT),
+            (self.trim_play_around_btn, extend.TRIM_PREVIEW_CLIP_AROUND),
+        ):
+            play_btn.click(
+                _make_trim_play_handler(clip_kind),
+                inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+                outputs=[self.trim_video_preview, self.trim_status],
+                queue=False,
+            )
+        self.trim_audio_repair_btn.click(
+            on_trim_arm_audio_repair,
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+            outputs=[self.trim_status],
             queue=False,
         )
 

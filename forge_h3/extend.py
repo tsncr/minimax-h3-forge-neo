@@ -8,12 +8,16 @@ frame 0) and backward continuation (head sliced from start, pinned at target_fra
 All helpers here are plain Python / NumPy / PyTorch (no Forge imports), so CPU tests cover them directly.
 """
 
+import atexit
+import hashlib
 import html
 import json
 import ntpath
 import os
 import re
 import secrets
+import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
@@ -3244,3 +3248,175 @@ def extract_trim_filmstrip(
         return sheet, sampled
     except Exception:
         return None, []
+
+
+TRIM_PREVIEW_CONTEXT_SECONDS = 3
+TRIM_PREVIEW_CONTEXT_FRAMES = TRIM_PREVIEW_CONTEXT_SECONDS * FPS
+TRIM_PREVIEW_CLIP_SELECTION = "selection"
+TRIM_PREVIEW_CLIP_PREV = "prev"
+TRIM_PREVIEW_CLIP_NEXT = "next"
+TRIM_PREVIEW_CLIP_AROUND = "around"
+
+_TRIM_VIDEO_PREVIEW_CACHE: OrderedDict[tuple, tuple[Path, str]] = OrderedDict()
+_TRIM_VIDEO_PREVIEW_CACHE_MAX = 12
+
+
+def _cleanup_trim_video_previews() -> None:
+    while _TRIM_VIDEO_PREVIEW_CACHE:
+        _key, (path, _kind) = _TRIM_VIDEO_PREVIEW_CACHE.popitem(last=False)
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_trim_video_previews)
+
+
+def _normalize_trim_preview_mode(mode: str | None) -> str:
+    raw = str(mode or "").strip()
+    low = raw.lower()
+    if low == FILMSTRIP_MODE_SECOND or "second half" in low or "front-trim" in low:
+        return FILMSTRIP_MODE_SECOND
+    if low == FILMSTRIP_MODE_EXCISE or "excise" in low or "bridge splice" in low:
+        return FILMSTRIP_MODE_EXCISE
+    return FILMSTRIP_MODE_FIRST
+
+
+def compute_trim_preview_range(
+    total_frames: int,
+    mode: str,
+    keep: int,
+    end_start: int,
+    clip_kind: str,
+    *,
+    context_frames: int = TRIM_PREVIEW_CONTEXT_FRAMES,
+) -> tuple[int, int, str]:
+    """Compute `(start_frame, end_frame, label)` for Trim / Salvage / Splice playback preview."""
+    total = max(1, int(total_frames))
+    pad = max(1, int(context_frames))
+    pad_label = f"{pad / float(FPS):g}s"
+    k = max(0, min(int(keep), total))
+    e = max(0, min(int(end_start), total))
+    norm_mode = _normalize_trim_preview_mode(mode)
+    kind = str(clip_kind or "").strip().lower()
+
+    if norm_mode == FILMSTRIP_MODE_FIRST:
+        if kind == TRIM_PREVIEW_CLIP_SELECTION:
+            start, end, label = 0, k, f"Selection [0–{k}f]"
+        elif kind == TRIM_PREVIEW_CLIP_PREV:
+            start, end, label = max(0, k - pad), k, f"Prev {pad_label} before cut"
+        elif kind == TRIM_PREVIEW_CLIP_NEXT:
+            start, end, label = k, min(total, k + pad), f"Next {pad_label} after cut"
+        elif kind == TRIM_PREVIEW_CLIP_AROUND:
+            start, end, label = max(0, k - pad), min(total, k + pad), f"Across cut (±{pad_label})"
+        else:
+            raise H3Error(f"Unknown trim preview clip kind: {clip_kind!r}.")
+    elif norm_mode == FILMSTRIP_MODE_SECOND:
+        if kind == TRIM_PREVIEW_CLIP_SELECTION:
+            start, end, label = e, total, f"Selection [{e}–{total}f]"
+        elif kind == TRIM_PREVIEW_CLIP_PREV:
+            start, end, label = max(0, e - pad), e, f"Prev {pad_label} before resume"
+        elif kind == TRIM_PREVIEW_CLIP_NEXT:
+            start, end, label = e, min(total, e + pad), f"Next {pad_label} after resume"
+        elif kind == TRIM_PREVIEW_CLIP_AROUND:
+            start, end, label = max(0, e - pad), min(total, e + pad), f"Across resume (±{pad_label})"
+        else:
+            raise H3Error(f"Unknown trim preview clip kind: {clip_kind!r}.")
+    else:
+        if kind in (TRIM_PREVIEW_CLIP_SELECTION, TRIM_PREVIEW_CLIP_AROUND) and e <= k:
+            raise H3Error("Resume frame must be greater than cut start.")
+        if kind == TRIM_PREVIEW_CLIP_SELECTION:
+            start, end, label = k, e, f"Excised middle [{k}–{e}f]"
+        elif kind == TRIM_PREVIEW_CLIP_PREV:
+            start, end, label = max(0, k - pad), k, f"Prev {pad_label} before left cut"
+        elif kind == TRIM_PREVIEW_CLIP_NEXT:
+            start, end, label = e, min(total, e + pad), f"Next {pad_label} after right resume"
+        elif kind == TRIM_PREVIEW_CLIP_AROUND:
+            start, end, label = max(0, k - pad), min(total, e + pad), f"Selection ±{pad_label} context"
+        else:
+            raise H3Error(f"Unknown trim preview clip kind: {clip_kind!r}.")
+
+    if end <= start:
+        raise H3Error("No frames available in that preview range.")
+    return start, end, label
+
+
+def render_trim_preview_video(
+    path_or_file,
+    start_frame: int,
+    end_frame: int,
+    *,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    taesd_folder: str = "",
+    max_width: int = 640,
+    cache_dir: str | Path | None = None,
+) -> tuple[str, str]:
+    """Render (with bounded LRU temp caching) a playable MP4 preview for `[start_frame, end_frame)`.
+
+    Returns `(preview_mp4_path, source_kind)` where `source_kind` is `'mp4'` or `'taeh3'`.
+    """
+    raw = extract_file_path(path_or_file)
+    if not raw:
+        raise H3Error("Select a `.h3cont` or `.h3full` latent first.")
+    ckpt = Path(raw)
+    try:
+        mtime_ns = ckpt.stat().st_mtime_ns
+    except OSError as exc:
+        raise H3Error(f"Latent file not found: {ckpt.name}") from exc
+    summary = inspect_checkpoint(ckpt)
+    s = max(0, min(int(start_frame), summary.frames))
+    e = max(0, min(int(end_frame), summary.frames))
+    if e <= s:
+        raise H3Error("No frames available in that preview range.")
+
+    video_path, _note = resolve_previous_video(summary, allowed_roots=allowed_roots)
+    if video_path is None:
+        video_path = sibling_video_for(ckpt)
+    mp4_valid = video_path is not None and video_path.is_file()
+    mp4_mtime_ns = video_path.stat().st_mtime_ns if mp4_valid else 0
+
+    target_dir = (Path(cache_dir) if cache_dir is not None else Path(tempfile.gettempdir()) / "h3_trim_previews").resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = (str(ckpt), mtime_ns, mp4_mtime_ns, s, e, int(max_width), str(target_dir))
+    cached = _TRIM_VIDEO_PREVIEW_CACHE.get(cache_key)
+    if cached is not None:
+        cached_path, cached_kind = cached
+        if Path(cached_path).is_file():
+            _TRIM_VIDEO_PREVIEW_CACHE.move_to_end(cache_key)
+            return str(cached_path), cached_kind
+        _TRIM_VIDEO_PREVIEW_CACHE.pop(cache_key, None)
+
+    digest = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:16]
+    out_path = target_dir / f"trim_prev_{digest}.mp4"
+    from . import media
+
+    if mp4_valid:
+        prefix = (
+            summary.total_frames - summary.frames
+            if (not summary.is_full and summary.total_frames > summary.frames and summary.direction != DIRECTION_BACKWARD)
+            else 0
+        )
+        media.extract_preview_clip(
+            video_path, out_path, prefix + s, prefix + e, ffmpeg=ffmpeg, max_width=max_width
+        )
+        kind = "mp4"
+    elif taesd_folder:
+        tiles = _filmstrip_tiles_from_taeh3(ckpt, list(range(s, e)), taesd_folder)
+        if not tiles:
+            raise H3Error("Video preview unavailable (needs companion MP4 + ffmpeg or TAEH3).")
+        media.export_preview_frames(tiles, out_path, fps=FPS, ffmpeg=ffmpeg, max_width=max_width)
+        kind = "taeh3"
+    else:
+        raise H3Error("Video preview unavailable (needs companion MP4 + ffmpeg or TAEH3).")
+
+    _TRIM_VIDEO_PREVIEW_CACHE[cache_key] = (out_path, kind)
+    _TRIM_VIDEO_PREVIEW_CACHE.move_to_end(cache_key)
+    while len(_TRIM_VIDEO_PREVIEW_CACHE) > _TRIM_VIDEO_PREVIEW_CACHE_MAX:
+        _old_key, (old_path, _old_kind) = _TRIM_VIDEO_PREVIEW_CACHE.popitem(last=False)
+        try:
+            Path(old_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return str(out_path), kind

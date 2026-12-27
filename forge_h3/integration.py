@@ -486,7 +486,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
         keyframes.settle_preserved_aspect(p)
     sr_tab = "img2img" if is_img2img else "txt2img"
     sr_job = spot_repair.get_armed_job(sr_tab) if (not still and not image_model) else None
-    if sr_job is not None and sr_job.spec.mode == "repair":
+    if sr_job is not None and spot_repair.is_in_place_repair_mode(sr_job.spec.mode):
         # Decision #6: armed Spot-Repair runs exclusively using its own dimensions and ignores leftover UI state.
         ensure_run_state(p).spot_repair.job = sr_job
         video_hires_settings = None
@@ -877,7 +877,7 @@ def before_sampling(p, noise):
     sr_tab = "img2img" if _is_img2img(p) else "txt2img"
     sr_job = spot_repair.get_armed_job(sr_tab) if request.output == "Video" else None
     ensure_run_state(p).spot_repair.job = sr_job
-    sr_repair_active = bool(sr_job is not None and sr_job.spec.mode == "repair")
+    sr_repair_active = bool(sr_job is not None and spot_repair.is_in_place_repair_mode(sr_job.spec.mode))
     base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
     ensure_run_state(p).reserve_low_rank_fn = _reserve_low_rank
     if sr_repair_active:
@@ -1100,7 +1100,7 @@ def postprocess(p, processed):
             return
         sr_job = (_st.spot_repair.job if (_st := get_run_state(p)) is not None else None)
         _write_video(p, processed, request, generation)
-        if sr_job is not None and getattr(getattr(sr_job, "spec", None), "mode", None) == "repair":
+        if sr_job is not None and spot_repair.is_in_place_repair_mode(getattr(getattr(sr_job, "spec", None), "mode", None)):
             sr_tab = "img2img" if _is_img2img(p) else "txt2img"
             spot_repair.clear_armed_job(sr_tab)
     finally:

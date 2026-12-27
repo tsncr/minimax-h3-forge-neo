@@ -19,6 +19,12 @@
             defaults: { strength: 0.65, steps: 4, growPx: 6, featherPx: 8, temporalFade: 3 },
         },
         {
+            id: "audio_repair",
+            label: "Replace Audio (Audio-Only)",
+            hint: "Re-generates ONLY audio inside [In, Out] to match the video; video stays untouched (no mask needed).",
+            defaults: { strength: 1.0, steps: 8, growPx: 0, featherPx: 0, temporalFade: 0 },
+        },
+        {
             id: "controlnet",
             label: "Replace / Remove (ControlNet)",
             hint: "Swaps or removes masked objects while following unmasked motion.",
@@ -1412,7 +1418,7 @@
                     pin_audio: Boolean(state.pinAudio),
                     lock_background: Boolean(state.lockBackground),
                     tracking_mode: state.trackingMode,
-                    keyframes,
+                    keyframes: state.mode === "audio_repair" ? {} : keyframes,
                 }),
             });
 
@@ -1470,11 +1476,13 @@
                 ? "Stretch"
                 : info.mode === "controlnet"
                     ? "ControlNet"
-                    : "Spot-Repair"
+                    : info.mode === "audio_repair"
+                        ? "Audio Repair"
+                        : "Spot-Repair"
         );
         const rawSummary = String(info.summary || safeBasename(info.basename) || "").trim();
         const cleanedSummary = rawSummary
-            .replace(/^(?:Spot-Repair|Stretch(?:\s+Bridge)?|ControlNet)\s*[:·—–-]?\s*/i, "")
+            .replace(/^(?:Spot-Repair|Audio\s+Repair|Stretch(?:\s+Bridge)?|ControlNet)\s*[:·—–-]?\s*/i, "")
             .trim() || safeBasename(info.basename);
         const summary = el("span", "h3-sr-armed-summary", cleanedSummary);
 
@@ -2737,7 +2745,12 @@
         // If an armed job exists on this clip, hydrate its mode & key params.
         const armed = inspected.armed_job;
         if (armed && typeof armed === "object") {
-            if (armed.mode === "repair" || armed.mode === "controlnet" || armed.mode === "bridge_bg_lock") {
+            if (
+                armed.mode === "repair"
+                || armed.mode === "audio_repair"
+                || armed.mode === "controlnet"
+                || armed.mode === "bridge_bg_lock"
+            ) {
                 state.mode = armed.mode;
             }
             if (Number.isFinite(Number(armed.in_frame))) state.inFrame = clamp(armed.in_frame, 0, maxF);

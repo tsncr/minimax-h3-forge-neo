@@ -21,7 +21,7 @@ from .contracts import FPS, H3Error
 
 ROUTE_PREFIX = "/h3/spot_repair"
 VALID_TABS = ("txt2img", "img2img")
-VALID_MODES = ("repair", "bridge_bg_lock", "controlnet")
+VALID_MODES = ("repair", "audio_repair", "bridge_bg_lock", "controlnet")
 VALID_TRACKING_MODES = ("static", "keyframes", "sam3")
 VALID_FILMSTRIP_MODES = ("first", "second", "excise")
 
@@ -902,7 +902,7 @@ def build_router():
             resolved = _resolve_path_or_token(body.get("path", ""), roots)
             mode = str(body.get("mode", "repair")).strip().lower()
             if mode not in VALID_MODES:
-                raise H3Error("Mode must be repair, bridge_bg_lock, or controlnet.")
+                raise H3Error("Mode must be repair, audio_repair, bridge_bg_lock, or controlnet.")
             tracking_mode = str(body.get("tracking_mode", "static")).strip().lower()
             if tracking_mode not in VALID_TRACKING_MODES:
                 raise H3Error("Tracking mode must be static, keyframes, or sam3.")
@@ -949,6 +949,8 @@ def build_router():
 
             if mode == "repair":
                 job = spot_repair.prepare_repair_job(resolved, spec, tab=tab)
+            elif mode == "audio_repair":
+                job = spot_repair.prepare_audio_repair_job(resolved, spec, tab=tab)
             elif mode == "bridge_bg_lock":
                 job = spot_repair.prepare_bridge_bg_lock_job(
                     resolved,
