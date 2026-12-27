@@ -591,8 +591,10 @@ def plan_latent_upscale_windows(
     use_resident = token_budget is None and (attention_mode is not None or model_bytes is not None)
     if use_resident:
         eff_budget = resident_video_token_budget(attention_mode=attention_mode, model_bytes=model_bytes)
+        ov_floor = (extend.overlap_latent_t(overlap_frames) + 10) if overlap_frames > 0 else 12
+        # Phase 2 pins overlap frames in-place inside the target video stream (no extra cond tokens).
         sub_max_lat = max_refine_latent_frames(
-            target_w, target_h, eff_budget, overlap_frames=overlap_frames
+            target_w, target_h, eff_budget, overlap_frames=0, min_latent_frames=ov_floor
         )
     else:
         eff_budget = token_budget
@@ -618,8 +620,9 @@ def plan_latent_upscale_windows(
                 s_lat = prev_end - max_ov_lat
             first_ov = extend.pixel_frames(prev_end - s_lat)
         if use_resident:
+            first_floor = (extend.overlap_latent_t(first_ov) + 10) if first_ov > 0 else 12
             spec_first_max_lat = max_refine_latent_frames(
-                target_w, target_h, eff_budget, overlap_frames=first_ov
+                target_w, target_h, eff_budget, overlap_frames=0, min_latent_frames=first_floor
             )
         else:
             spec_first_max_lat = sub_max_lat
@@ -1509,6 +1512,7 @@ def _run_single_stage2_refine(
     patched_unet=None,
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
+    pinned_prefix_lat: int = 0,
 ):
     """Run one Stage-2 Euler refine pass on an upscaled video latent (shared by 2-Stage & From latent)."""
     from modules import sd_samplers
@@ -1519,6 +1523,7 @@ def _run_single_stage2_refine(
 
     prev_unet = engine.forge_objects.unet
     prev_shift_v, prev_shift_a = engine.video_shift, engine.audio_shift
+    video_mask: torch.Tensor | None = None
     try:
         if patched_unet is not None:
             engine.forge_objects.unet = patched_unet
@@ -1541,6 +1546,23 @@ def _run_single_stage2_refine(
             p_s2.cfg_scale = 1.0
 
         audio_scaled = _prepare_refine_audio(engine, win_audio, upscaled_video.dtype, settings.keep_audio)
+        pin_prefix = int(pinned_prefix_lat or 0)
+        if 0 < pin_prefix < int(upscaled_video.shape[2]):
+            video_mask = torch.ones_like(upscaled_video[:, :1], dtype=torch.float32)
+            video_mask[:, :, :pin_prefix] = 0.0
+            engine.generation.pinned_video = upscaled_video.to(device=init_dev, dtype=init_dtype)
+            engine.generation.video_denoise_mask = video_mask.to(device=init_dev, dtype=torch.float32)
+
+        def _build_stage2_noise(raw_noise: torch.Tensor) -> torch.Tensor:
+            if video_mask is None:
+                return raw_noise
+            # Keep pinned prefix frames bit-exact under Flow Matching CONST.noise_scaling.
+            noise_v, noise_a = engine.generation.shapes.unpack(raw_noise[:1])
+            mask_dev = video_mask.to(device=init_dev, dtype=init_dtype)
+            pin_dev = upscaled_video.to(device=init_dev, dtype=init_dtype)
+            masked_noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
+            return engine.generation.shapes.pack(masked_noise_v, noise_a).to(device=init_dev, dtype=init_dtype)
+
         setup_attention_fn(p)
         if settings.refiner == REFINER_REGEN_2K and patched_unet is None:
             if not regen_lora:
@@ -1568,7 +1590,7 @@ def _run_single_stage2_refine(
         p_s2.sampler_noise_scheduler_override = stage2_schedule_override(sigmas)
         p_s2.seeds = [seed]
         p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
-        stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
+        stage2_noise = _build_stage2_noise(p_s2.rng.next().to(device=init_dev, dtype=init_dtype))
         packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
         p_s2.init_latent = packed_dev
 
@@ -1578,9 +1600,10 @@ def _run_single_stage2_refine(
         else:
             prefix = "[MiniMax H3] 2-Stage refine:"
         audio_tag = " (audio pinned)" if (settings.keep_audio and getattr(engine.generation, "pinned_audio", None) is not None) else ""
+        pin_tag = f" (prefix {pin_prefix} lat pinned)" if video_mask is not None else ""
         print(
             f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
-            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}"
+            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}{pin_tag}"
         )
         from .native import oom_diag, oom_recovery
 
@@ -1590,7 +1613,7 @@ def _run_single_stage2_refine(
             if unet_holder is not None:
                 unet_holder[:] = [engine.forge_objects.unet]
             p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
-            stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
+            stage2_noise = _build_stage2_noise(p_s2.rng.next().to(device=init_dev, dtype=init_dtype))
 
         def _sample():
             if continuation_runner.is_interrupted():
@@ -1610,6 +1633,9 @@ def _run_single_stage2_refine(
             return None
         return refined
     finally:
+        if video_mask is not None and getattr(engine, "generation", None) is not None:
+            engine.generation.pinned_video = None
+            engine.generation.video_denoise_mask = None
         engine.forge_objects.unet = prev_unet
         engine.set_flow_shifts(prev_shift_v, prev_shift_a)
         veda_bridge.finish_if_active(engine.generation)
@@ -1642,6 +1668,7 @@ def _refine_video_chunked(
     patched_unet=None,
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
+    pinned_prefix_lat: int = 0,
 ):
     """Run `_run_single_stage2_refine`, auto-chunking when a dilated clip exceeds MAX_REFINE_VIDEO_TOKENS."""
     max_lat = max_refine_latent_frames(final_w, final_h)
@@ -1661,6 +1688,7 @@ def _refine_video_chunked(
             patched_unet=patched_unet,
             evict_lora_on_end=evict_lora_on_end,
             unet_holder=unet_holder,
+            pinned_prefix_lat=pinned_prefix_lat,
         )
     chunks = _chunk_latent_span(0, lat_t, max_lat, extend.DEFAULT_OVERLAP_FRAMES, seed=seed)
     saved_first, saved_last, saved_guide = engine.first_frame, engine.last_frame, engine.guide_latents
@@ -1680,6 +1708,20 @@ def _refine_video_chunked(
             engine.first_frame = saved_first if idx == 0 else None
             engine.last_frame = saved_last if idx == len(chunks) - 1 else None
             sv = upscaled_video[:, :, ch.start_lat:ch.end_lat]
+            ch_pin = 0
+            if idx == 0:
+                if 0 < int(pinned_prefix_lat or 0) < int(sv.shape[2]):
+                    ch_pin = int(pinned_prefix_lat)
+            elif acc_v is not None and ch.overlap_frames > 0:
+                ch_ov_lat = extend.overlap_latent_t(ch.overlap_frames)
+                if (
+                    0 < ch_ov_lat < int(sv.shape[2])
+                    and int(acc_v.shape[2]) >= ch_ov_lat
+                    and acc_v.shape[3:] == sv.shape[3:]
+                ):
+                    sv = sv.clone()
+                    sv[:, :, :ch_ov_lat] = acc_v[:, :, -ch_ov_lat:].to(device=sv.device, dtype=sv.dtype)
+                    ch_pin = ch_ov_lat
             sa = slice_source_audio_latent(win_audio, ch.start_lat, ch.frames) if win_audio is not None else None
             chunk_holder: list = []
             ref = _run_single_stage2_refine(
@@ -1696,6 +1738,7 @@ def _refine_video_chunked(
                 patched_unet=cur_patched,
                 evict_lora_on_end=(evict_lora_on_end if idx == len(chunks) - 1 else False),
                 unet_holder=chunk_holder,
+                pinned_prefix_lat=ch_pin,
             )
             if chunk_holder and cur_patched is not None:
                 cur_patched = chunk_holder[0]
@@ -2584,19 +2627,45 @@ def run_from_latent_windows(
                             win_prompt_text = extend.strip_lora_tags(win_prompt)
                             win_seed = int(win.seed) if win.seed else (base_seed + idx)
 
-                            tail_guide = (
-                                extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
-                                if (last_video_latent is not None and win.overlap_frames > 0)
-                                else None
-                            )
                             is_bridge = bool(
                                 continuation is not None and continuation.is_bridge and deferred_end_head is not None
                             )
-                            guide_latents = (
-                                ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
-                                if (is_bridge and is_last)
-                                else tail_guide
+                            upscaled_video = upscaled_source[
+                                :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
+                            ]
+                            ov_lat = (
+                                extend.overlap_latent_t(win.overlap_frames)
+                                if (last_video_latent is not None and win.overlap_frames > 0)
+                                else 0
                             )
+                            pin_prefix = (
+                                ov_lat
+                                if (
+                                    ov_lat > 0
+                                    and ov_lat < int(upscaled_video.shape[2])
+                                    and int(last_video_latent.shape[2]) >= ov_lat
+                                    and last_video_latent.shape[3:] == upscaled_video.shape[3:]
+                                )
+                                else 0
+                            )
+                            if pin_prefix > 0:
+                                # Clone before splicing so upscaled_source is never mutated in-place.
+                                upscaled_video = upscaled_video.clone()
+                                upscaled_video[:, :, :pin_prefix] = last_video_latent[:, :, -pin_prefix:].to(
+                                    device=upscaled_video.device, dtype=upscaled_video.dtype
+                                )
+                                guide_latents = deferred_end_head if (is_bridge and is_last) else None
+                            else:
+                                tail_guide = (
+                                    extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
+                                    if (last_video_latent is not None and win.overlap_frames > 0)
+                                    else None
+                                )
+                                guide_latents = (
+                                    ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
+                                    if (is_bridge and is_last)
+                                    else tail_guide
+                                )
                             engine.first_frame = None
                             engine.last_frame = deferred_last if is_last else None
                             continuation_runner.set_engine_guide(engine, None)
@@ -2609,13 +2678,11 @@ def run_from_latent_windows(
                             if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
                                 cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc)
 
-                            upscaled_video = upscaled_source[
-                                :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
-                            ]
                             win_audio = slice_source_audio_latent(audio_cond_source, win.start_lat, win.frames)
+                            pin_note = " (pinned)" if pin_prefix > 0 else ""
                             print(
                                 f"[MiniMax H3] From latent Phase 2 refine window {idx + 1}/{len(windows)}: "
-                                f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f"
+                                f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f{pin_note}"
                             )
                             unet_holder: list = []
                             with h3_progress.stage(f"Window {idx + 1}/{len(windows)}"):
@@ -2633,6 +2700,7 @@ def run_from_latent_windows(
                                     patched_unet=regen_unet,
                                     evict_lora_on_end=False,
                                     unet_holder=unet_holder,
+                                    pinned_prefix_lat=pin_prefix,
                                 )
                             if unet_holder:
                                 regen_unet = unet_holder[0]

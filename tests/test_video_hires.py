@@ -1581,15 +1581,16 @@ class FromLatentTests(unittest.TestCase):
             is_full=True,
         )
         with patch.object(video_hires, "detect_total_vram_bytes", return_value=24 * gib):
-            # 2048x1152 Veda + 22f overlap: Win 1 = 22 lat (73f), overlap sub-windows = 17 lat (56f).
+            # In-place overlap pinning adds zero cond tokens, so sub-windows stay full resident length.
+            # 2048x1152 Veda + 22f overlap: Win 1 = 22 lat (73f), overlap sub-windows = 22 lat (73f).
             p_2k_veda = video_hires.plan_latent_upscale_windows(
                 long_state, 2048, 1152, overlap_frames=22, attention_mode="Veda", model_bytes=kmodel_bytes
             )
             _assert_aligned(p_2k_veda, 62)
             self.assertEqual(p_2k_veda[0].frames, 73)
-            self.assertEqual(p_2k_veda[1].frames, 56)
+            self.assertEqual(p_2k_veda[1].frames, 73)
 
-            # 1920x1088 Dense + 22f overlap: Win 1 = 17 lat (56f), overlap floor prevents shredding below 56f.
+            # 1920x1088 Dense + 22f overlap: Win 1 = 17 lat (56f), overlap sub-windows = 17 lat (56f).
             p_1088_dense = video_hires.plan_latent_upscale_windows(
                 long_state, 1920, 1088, overlap_frames=22, attention_mode="Default", model_bytes=kmodel_bytes
             )
@@ -1597,13 +1598,13 @@ class FromLatentTests(unittest.TestCase):
             self.assertEqual(p_1088_dense[0].frames, 56)
             self.assertEqual(p_1088_dense[1].frames, 56)
 
-            # 1536x864 Dense + 22f overlap: Win 1 = 27 lat (90f), overlap sub-windows = 22 lat (73f).
+            # 1536x864 Dense + 22f overlap: Win 1 = 27 lat (90f), overlap sub-windows = 27 lat (90f).
             p_864_dense = video_hires.plan_latent_upscale_windows(
                 long_state, 1536, 864, overlap_frames=22, attention_mode="Default", model_bytes=kmodel_bytes
             )
             _assert_aligned(p_864_dense, 62)
             self.assertEqual(p_864_dense[0].frames, 90)
-            self.assertEqual(p_864_dense[1].frames, 73)
+            self.assertEqual(p_864_dense[1].frames, 90)
 
     def test_run_from_latent_windows_batch_encodes_unique_prompts_and_caches_repeats(self):
         import tempfile
