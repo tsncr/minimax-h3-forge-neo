@@ -33,6 +33,7 @@ from ..frame_line import add as add_frame_line
 from ..resize import area_resize_to, scaled_size
 from . import (
     dit,
+    filebacked,
     fun_control,
     h3_image,
     oom_diag,
@@ -223,6 +224,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
         clip = CLIP(model_dict={"qwen3vl_32b": huggingface_components["text_encoder"]},
                     tokenizer_dict={"qwen3vl_32b": huggingface_components["tokenizer"]})
+        filebacked.register_gguf_owner(huggingface_components["text_encoder"], getattr(clip, "cond_stage_model", None))
 
         pair = huggingface_components["vae"]
         self.variant = component_variant(huggingface_components)

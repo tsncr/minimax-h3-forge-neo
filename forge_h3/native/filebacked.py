@@ -12,6 +12,7 @@ the usual way. Quantized weights (comfy-kitchen's QuantizedTensor, as in the INT
 their packed data, and Forge replaces their Parameter objects on every move, so the original object is kept whole.
 """
 
+import weakref
 from typing import NamedTuple
 
 import torch
@@ -80,13 +81,41 @@ def _is_cpu_move(fn, tensor: torch.Tensor) -> bool:
     return probe.device.type == "cpu" and probe.dtype == tensor.dtype
 
 
+def _invalidate_gguf_baked(module: nn.Module, owners: list[weakref.ref[nn.Module]] | None) -> None:
+    if getattr(module, "gguf_baked", False):
+        module.gguf_baked = False
+    if not owners:
+        return
+    for ref in owners:
+        owner = ref()
+        if owner is not None and getattr(owner, "gguf_baked", False):
+            owner.gguf_baked = False
+
+
+def register_gguf_owner(model: nn.Module | None, owner: nn.Module | None) -> None:
+    """Register a parent container (such as JointTextEncoder) whose gguf_baked flag must be cleared on offload."""
+    if model is None or owner is None:
+        return
+    owners: list[weakref.ref[nn.Module]] | None = getattr(model, "_h3_filebacked_owners", None)
+    if owners is None:
+        return
+    live_owners = [ref for ref in owners if ref() is not None]
+    if any(ref() is owner for ref in live_owners):
+        owners[:] = live_owners
+        return
+    live_owners.append(weakref.ref(owner))
+    owners[:] = live_owners
+
+
 def _restore(
     module: nn.Module,
     saved: dict[str, _SavedWeight],
     fn,
+    owners: list[weakref.ref[nn.Module]] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     restored_params: dict[str, torch.Tensor] = {}
     restored_buffers: dict[str, torch.Tensor] = {}
+    restored_unbaked_gguf = False
     for name, entry in saved.items():
         is_param = name in module._parameters
         tensor = module._parameters.get(name) if is_param else module._buffers.get(name)
@@ -101,6 +130,8 @@ def _restore(
         if tensor.device.type == "cpu":
             # Already on CPU with its file-backed storage: shield from original_apply re-copying it.
             if _storage(tensor) == entry.storage:
+                if getattr(tensor, "gguf_cls", None) is not None and not getattr(tensor, "baked", True):
+                    restored_unbaked_gguf = True
                 if is_param:
                     if getattr(tensor, "grad", None) is None:
                         restored_params[name] = tensor
@@ -142,21 +173,29 @@ def _restore(
             restored = entry.original
 
         if restored is not None:
+            if getattr(restored, "gguf_cls", None) is not None and not getattr(restored, "baked", True):
+                restored_unbaked_gguf = True
             if is_param:
                 if getattr(restored, "grad", None) is None:
                     restored_params[name] = restored
             else:
                 restored_buffers[name] = restored
 
+    if restored_unbaked_gguf:
+        _invalidate_gguf_baked(module, owners)
     return restored_params, restored_buffers
 
 
-def _remember(module: nn.Module, saved: dict[str, _SavedWeight]) -> None:
+def _remember(
+    module: nn.Module,
+    saved: dict[str, _SavedWeight],
+    owners: list[weakref.ref[nn.Module]] | None = None,
+) -> None:
     original_apply = module._apply
     is_std_apply = getattr(original_apply, "__func__", None) is nn.Module._apply
 
     def _apply(fn, recurse=True):
-        restored_params, restored_buffers = _restore(module, saved, fn)
+        restored_params, restored_buffers = _restore(module, saved, fn, owners=owners)
         if not restored_params and not restored_buffers:
             return original_apply(fn, recurse)
         if is_std_apply:
@@ -198,6 +237,12 @@ def keep_file_backed(model: nn.Module, storages: set[int]) -> tuple[int, int]:
     """Make model's file-backed weights go back to their file views on every move to the CPU.
 
     Returns (file-backed bytes, all bytes) for the console."""
+    owners: list[weakref.ref[nn.Module]] | None = getattr(model, "_h3_filebacked_owners", None)
+    if owners is None:
+        owners = [weakref.ref(model)]
+        model._h3_filebacked_owners = owners
+    elif not any(ref() is model for ref in owners):
+        owners.append(weakref.ref(model))
     backed = total = 0
     for module in model.modules():
         saved: dict[str, _SavedWeight] = {}
@@ -216,5 +261,5 @@ def keep_file_backed(model: nn.Module, storages: set[int]) -> tuple[int, int]:
                     saved[name] = _SavedWeight(raw_data, raw_data, storage, False)
                 backed += _size(tensor)
         if saved:
-            _remember(module, saved)
+            _remember(module, saved, owners)
     return backed, total

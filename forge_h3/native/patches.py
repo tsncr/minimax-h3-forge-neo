@@ -464,6 +464,28 @@ def _hook_unload() -> None:
     processing.manage_model_and_prompt_cache = manage_model_and_prompt_cache
 
 
+def _hook_gguf_bake() -> None:
+    # File-backed GGUF weights return to their unbaked mmap ParameterGGUF on CPU offload, while Forge's parent
+    # container (e.g. JointTextEncoder) keeps gguf_baked = True from the first load. Re-enable baking whenever any
+    # GGUF parameter on the target is unbaked; Forge's TorchQuant.bake() skips already-baked parameters in O(1).
+    original = getattr(memory_management, "bake_gguf_model", None)
+    if original is None or getattr(original, "_h3_filebacked_gguf_bake", False):
+        return
+
+    @functools.wraps(original)
+    def bake_gguf_model(target):
+        if target is not None and getattr(target, "gguf_baked", False):
+            if any(
+                getattr(param, "gguf_cls", None) is not None and not getattr(param, "baked", True)
+                for param in target.parameters()
+            ):
+                target.gguf_baked = False
+        return original(target)
+
+    bake_gguf_model._h3_filebacked_gguf_bake = True
+    memory_management.bake_gguf_model = bake_gguf_model
+
+
 def _hook_taesd() -> None:
     # Forge's TAESD live preview asks decoder_model() for a decoder; for H3 that is taeh3 (taeh3.py), downloaded once
     # into models/VAE-taesd with Forge's own downloader. Without it Forge falls back to the RGB preview.
@@ -585,6 +607,7 @@ def apply() -> None:
     _hook_components()
     _hook_conditions()
     _hook_unload()
+    _hook_gguf_bake()
     try:
         _hook_taesd()
     except Exception as e:

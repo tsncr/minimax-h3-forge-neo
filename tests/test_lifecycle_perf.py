@@ -113,16 +113,17 @@ class _FakeParameterGGUF(nn.Parameter):
 
     to_calls = 0
 
-    def __new__(cls, data: torch.Tensor, gguf_cls: str = "Q4_K"):
+    def __new__(cls, data: torch.Tensor, gguf_cls: str = "Q4_K", *, baked: bool = False):
         param = super().__new__(cls, data, requires_grad=False)
         param.gguf_cls = gguf_cls
+        param.baked = baked
         return param
 
     def to(self, *args, **kwargs):
         type(self).to_calls += 1
         # Simulate copy into fresh anonymous RAM even on CPU->CPU moves.
         new_data = torch.Tensor.to(self.data, *args, **kwargs).clone()
-        return _FakeParameterGGUF(new_data, self.gguf_cls)
+        return _FakeParameterGGUF(new_data, self.gguf_cls, baked=self.baked)
 
 
 @unittest.skipIf(torch is None, "needs torch")
@@ -263,6 +264,112 @@ class FileBackedGGUFAndVaeTests(unittest.TestCase):
             self.assertEqual(recorded_fb[0][0], "P-H3-Image VAE")
             self.assertIs(recorded_fb[0][1], img_pair)
             self.assertIn(w_v.untyped_storage().data_ptr(), recorded_fb[0][2])
+
+    def test_filebacked_gguf_offload_clears_parent_gguf_baked_and_rebakes_on_reload(self):
+        from forge_h3.native.filebacked import (
+            file_storages,
+            keep_file_backed,
+            register_gguf_owner,
+        )
+
+        raw = torch.randint(0, 255, (64,), dtype=torch.uint8)
+        orig_ptr = raw.untyped_storage().data_ptr()
+        orig_param = _FakeParameterGGUF(raw, gguf_cls="Q4_K", baked=False)
+
+        text_encoder = nn.Module()
+        text_encoder.register_parameter("weight", orig_param)
+        parent = nn.Module()
+        parent.qwen3vl_32b = text_encoder
+
+        backed, total = keep_file_backed(text_encoder, file_storages({"weight": orig_param}))
+        self.assertEqual(backed, total)
+        register_gguf_owner(text_encoder, parent)
+        # Registering twice should be a no-op without duplicating refs.
+        register_gguf_owner(text_encoder, parent)
+
+        bake_calls = 0
+
+        def fake_bake_gguf_model(target):
+            nonlocal bake_calls
+            if getattr(target, "gguf_baked", False):
+                return target
+            bake_calls += 1
+            for p in target.parameters():
+                if getattr(p, "gguf_cls", None) is not None:
+                    p.baked = True
+            target.gguf_baked = True
+            return target
+
+        # Run 1: Forge copies unbaked weight off-CPU and bakes the copy while orig_param stays unbaked on CPU.
+        gpu_copy_1 = _FakeParameterGGUF(torch.empty(64, dtype=torch.uint8, device="meta"), "Q4_K", baked=False)
+        text_encoder._parameters["weight"] = gpu_copy_1
+        fake_bake_gguf_model(parent)
+        self.assertEqual(bake_calls, 1)
+        self.assertTrue(gpu_copy_1.baked)
+        self.assertTrue(parent.gguf_baked)
+        self.assertFalse(orig_param.baked)
+
+        # Offload: filebacked restores unbaked orig_param and clears parent.gguf_baked.
+        text_encoder._apply(lambda t: t.to("cpu", copy=True) if not t.is_meta else torch.empty(t.shape, dtype=t.dtype))
+        self.assertIs(text_encoder._parameters["weight"], orig_param)
+        self.assertEqual(text_encoder._parameters["weight"].untyped_storage().data_ptr(), orig_ptr)
+        self.assertFalse(orig_param.baked)
+        self.assertFalse(parent.gguf_baked)
+
+        # Run 2: Forge moves orig_param off-CPU again and bake_gguf_model must re-bake instead of short-circuiting.
+        gpu_copy_2 = _FakeParameterGGUF(torch.empty(64, dtype=torch.uint8, device="meta"), "Q4_K", baked=False)
+        text_encoder._parameters["weight"] = gpu_copy_2
+        fake_bake_gguf_model(parent)
+        self.assertEqual(bake_calls, 2)
+        self.assertTrue(gpu_copy_2.baked)
+        self.assertTrue(parent.gguf_baked)
+        self.assertFalse(orig_param.baked)
+
+    def test_hook_gguf_bake_rebakes_when_unbaked_param_present_and_noop_when_all_baked(self):
+        from forge_h3.native import filebacked
+
+        with _import_patches(real_filebacked=filebacked) as patches:
+            bake_calls = 0
+
+            def fake_bake_gguf_model(target):
+                nonlocal bake_calls
+                if getattr(target, "gguf_baked", False):
+                    return target
+                bake_calls += 1
+                for p in target.parameters():
+                    if getattr(p, "gguf_cls", None) is not None:
+                        p.baked = True
+                target.gguf_baked = True
+                return target
+
+            patches.memory_management.bake_gguf_model = fake_bake_gguf_model
+            patches._hook_gguf_bake()
+            hooked_fn = patches.memory_management.bake_gguf_model
+            # Idempotent when called more than once.
+            patches._hook_gguf_bake()
+            self.assertIs(patches.memory_management.bake_gguf_model, hooked_fn)
+
+            parent = nn.Module()
+            p1 = _FakeParameterGGUF(torch.randint(0, 255, (32,), dtype=torch.uint8), "Q4_K", baked=True)
+            p2 = _FakeParameterGGUF(torch.randint(0, 255, (32,), dtype=torch.uint8), "Q6_K", baked=True)
+            parent.register_parameter("w1", p1)
+            parent.register_parameter("w2", p2)
+            parent.register_parameter("plain", nn.Parameter(torch.randn(4, 4), requires_grad=False))
+            parent.gguf_baked = True
+
+            # All GGUF params are already baked: hook must be a no-op and not re-run baking.
+            patches.memory_management.bake_gguf_model(parent)
+            self.assertEqual(bake_calls, 0)
+            self.assertTrue(parent.gguf_baked)
+
+            # One param is unbaked while parent.gguf_baked stayed True (e.g. without register_gguf_owner).
+            p2_unbaked = _FakeParameterGGUF(torch.randint(0, 255, (32,), dtype=torch.uint8), "Q6_K", baked=False)
+            parent._parameters["w2"] = p2_unbaked
+            patches.memory_management.bake_gguf_model(parent)
+            self.assertEqual(bake_calls, 1)
+            self.assertTrue(p1.baked)
+            self.assertTrue(p2_unbaked.baked)
+            self.assertTrue(parent.gguf_baked)
 
     def test_filebacked_restores_parameter_gguf_with_logical_real_shape_after_bake(self):
         from forge_h3.native.filebacked import file_storages, keep_file_backed
