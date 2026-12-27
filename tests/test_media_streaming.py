@@ -434,3 +434,37 @@ def test_nvenc_4096_dim_guard_runtime_fallback_and_popen_isolation(tmp_path, mon
             _ = media._detect_nvenc(exe)
     finally:
         media._NVENC_CACHE.pop(exe, None)
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg/FFprobe required")
+def test_streaming_video_writer_infotext_and_privacy_empty_metadata(tmp_path):
+    frames = _synthetic_frames(8, 64, 64, base_r=50)
+    tagged = tmp_path / "tagged.mp4"
+    clean = tmp_path / "clean.mp4"
+
+    with media.StreamingVideoWriter(fps=FPS, scratch_parent=tmp_path) as w1:
+        w1.write_frames(frames)
+        w1.finalize(tagged, audio=None, infotext="Prompt text\nSteps: 8, Seed: 7")
+
+    info_tagged = _ffprobe(tagged)
+    assert info_tagged["format"]["tags"]["comment"] == "Prompt text\nSteps: 8, Seed: 7"
+
+    # Empty infotext="" (privacy mode h3_embed_mp4_metadata=False) writes empty comment= like export_video
+    seen_mux_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd, **kw):
+        seen_mux_cmds.append(list(cmd))
+        return real_run(cmd, **kw)
+
+    with mock.patch("forge_h3.media.subprocess.run", side_effect=_spy_run):
+        with media.StreamingVideoWriter(fps=FPS, scratch_parent=tmp_path) as w2:
+            w2.write_frames(frames)
+            w2.finalize(clean, audio=None, metadata="")
+
+    assert len(seen_mux_cmds) == 1
+    cmd = seen_mux_cmds[0]
+    assert "-metadata" in cmd
+    assert cmd[cmd.index("-metadata") + 1] == "comment="
+    info_clean = _ffprobe(clean)
+    assert info_clean.get("format", {}).get("tags", {}).get("comment", "") == ""

@@ -1,0 +1,1462 @@
+"""Unit and lifecycle tests for Wave 2's 4-Phase Decoupled Multi-Window From-Latent pipeline,
+streaming VAE-to-FFmpeg export, throttled .h3full checkpoints, and skip_video_decode."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+try:
+    import torch
+except ImportError:
+    torch = None
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+
+def _cuda_oom(msg: str = "CUDA out of memory") -> RuntimeError:
+    return RuntimeError(msg)
+
+
+class _FakeUnet:
+    """Minimal UnetPatcher stand-in supporting clone() and reserve tracking."""
+
+    def __init__(self, *, tag: str = "base", preserved: int = 0, base_mem: int = 0):
+        self.tag = tag
+        self.extra_preserved_memory_during_sampling = preserved
+        self._base_mem = base_mem
+        self.model = types.SimpleNamespace(
+            diffusion_model=types.SimpleNamespace(generation=None),
+            predictor=types.SimpleNamespace(),
+            memory_required=lambda _shape: base_mem,
+        )
+
+    def clone(self):
+        return _FakeUnet(
+            tag=self.tag,
+            preserved=self.extra_preserved_memory_during_sampling,
+            base_mem=self._base_mem,
+        )
+
+    def add_extra_preserved_memory_during_sampling(self, amount: int):
+        self.extra_preserved_memory_during_sampling += int(amount)
+
+
+class _FakeVideoVAEModel:
+    """Video VAE model supporting both streaming `emit_chunk` and full-tensor `decode`."""
+
+    def __init__(self, *, fail_oom_once: bool = False, fail_error: Exception | None = None, chunk_size: int = 8):
+        self.fail_oom_once = fail_oom_once
+        self.fail_error = fail_error
+        self.chunk_size = chunk_size
+        self.calls: list[tuple[tuple[int, ...], bool]] = []
+        self._attempt = 0
+
+    def decode(self, z, output_buffer=None, *, keep_frame_indices=None, emit_chunk=None):
+        from forge_h3 import extend
+
+        self._attempt += 1
+        self.calls.append((tuple(z.shape), emit_chunk is not None))
+        total_px = extend.pixel_frames(int(z.shape[2]))
+        h_px, w_px = int(z.shape[3]) * 16, int(z.shape[4]) * 16
+        if emit_chunk is not None:
+            emitted = 0
+            chunk_idx = 0
+            while emitted < total_px:
+                n = min(self.chunk_size, total_px - emitted)
+                if self.fail_oom_once and self._attempt == 1 and chunk_idx == 2:
+                    raise _cuda_oom("CUDA out of memory during streaming VAE chunk 2")
+                if self.fail_error is not None and chunk_idx == 1:
+                    raise self.fail_error
+                val = 0.5 if chunk_idx == 0 else 0.25
+                emit_chunk(torch.full((1, 3, n, h_px, w_px), val, dtype=torch.float32))
+                emitted += n
+                chunk_idx += 1
+            return None
+        if self.fail_oom_once and self._attempt == 1:
+            raise _cuda_oom("CUDA out of memory during full VAE decode")
+        if self.fail_error is not None:
+            raise self.fail_error
+        return torch.full((1, 3, total_px, h_px, w_px), 0.5, dtype=torch.float32)
+
+
+class _FakeAudioVAEModel:
+    def __init__(self):
+        self.calls: list[tuple[int, ...]] = []
+
+    def decode(self, z):
+        self.calls.append(tuple(z.shape))
+        samples = int(z.shape[-1]) * 800
+        return torch.zeros((1, 2, samples), dtype=torch.float32)
+
+
+class _FakeStreamingWriter:
+    """In-memory StreamingVideoWriter stand-in recording every lifecycle call and emitted frame count."""
+
+    instances: list["_FakeStreamingWriter"] = []
+
+    def __init__(self, *, fps=24, ffmpeg="", scratch_parent=None, cancelled=None):
+        self.fps = fps
+        self.ffmpeg = ffmpeg
+        self.scratch_parent = scratch_parent
+        self.cancelled = cancelled
+        self.chunks: list[tuple[int, int, int, int]] = []
+        self.frame_count = 0
+        self.aborted = False
+        self.finalized = False
+        self.finalize_args = None
+        type(self).instances.append(self)
+
+    def write_frames(self, frames_uint8: np.ndarray) -> int:
+        if callable(self.cancelled) and self.cancelled():
+            from forge_h3.contracts import GenerationCancelled
+
+            raise GenerationCancelled("cancelled")
+        self.chunks.append(tuple(frames_uint8.shape))
+        self.frame_count += int(frames_uint8.shape[0])
+        return int(frames_uint8.shape[0])
+
+    def finalize(self, output_path, audio=None, *, sample_rate=32000, metadata=None):
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fake-mp4")
+        self.finalized = True
+        self.finalize_args = {
+            "output_path": str(target),
+            "audio_shape": (tuple(audio.shape) if audio is not None else None),
+            "sample_rate": sample_rate,
+            "metadata": metadata,
+        }
+        return str(target)
+
+    def abort(self):
+        self.aborted = True
+
+
+def _build_decoupled_engine(*, video_vae_model=None, audio_vae_model=None, better_sound: bool = False):
+    from forge_h3 import extend
+    from forge_h3.native.streams import StreamShapes
+
+    v_model = video_vae_model or _FakeVideoVAEModel()
+    a_model = audio_vae_model or _FakeAudioVAEModel()
+    orig_unet = _FakeUnet(tag="orig")
+    base_unet = _FakeUnet(tag="base")
+
+    class _Engine:
+        def __init__(self):
+            self.first_frame = None
+            self.last_frame = None
+            self.references = []
+            self.guide = None
+            self.guide_latents = None
+            self.capture_latents = False
+            self.better_sound = better_sound
+            self.video_shift = 12.0
+            self.audio_shift = 3.0
+            self.decode_first_stage_calls = 0
+            self.vae_patcher = object()
+            self.audio_patcher = object()
+            self.forge_objects = types.SimpleNamespace(
+                unet=base_unet,
+                vae=types.SimpleNamespace(
+                    first_stage_model=v_model,
+                    device=torch.device("cpu"),
+                    vae_dtype=torch.float32,
+                    patcher=self.vae_patcher,
+                ),
+            )
+            self.forge_objects_original = types.SimpleNamespace(unet=orig_unet)
+            self.audio_vae = types.SimpleNamespace(
+                first_stage_model=a_model,
+                device=torch.device("cpu"),
+                patcher=self.audio_patcher,
+            )
+            self.generation = None
+
+        def set_flow_shifts(self, v, a):
+            self.video_shift, self.audio_shift = v, a
+
+        def set_guide(self, g):
+            self.guide = g
+
+        def set_guide_latents(self, gl):
+            self.guide_latents = gl
+
+        def set_capture_latents(self, flag):
+            self.capture_latents = bool(flag)
+
+        def pdd_heads(self):
+            return 1
+
+        def prepare(self, frames, width, height, seed):
+            t_lat = extend.latent_frames(frames)
+            at = round(frames / 24.0 * 40)
+            shapes = StreamShapes(video=(1, 24, t_lat, height // 16, width // 16), audio=(1, 32, 2, at))
+            self.generation = types.SimpleNamespace(
+                shapes=shapes,
+                seed=seed,
+                audio_scale=self.video_shift / self.audio_shift,
+                pinned_audio=None,
+                veda=None,
+                sparse=None,
+                frames=None,
+                waveform=None,
+                video_latent=None,
+                audio_latent=None,
+                skip_video_decode=False,
+                skip_audio_decode=False,
+            )
+            self.forge_objects.unet.model.diffusion_model.generation = self.generation
+            return (1, 1, shapes.video_size + 32 * 2 * at)
+
+        def decode_first_stage(self, samples):
+            self.decode_first_stage_calls += 1
+            v, a = self.generation.shapes.unpack(samples[:1].float().cpu())
+            self.generation.video_latent = v
+            pinned = getattr(self.generation, "pinned_audio", None)
+            self.generation.audio_latent = pinned if pinned is not None else a / self.generation.audio_scale
+            if getattr(self.generation, "skip_video_decode", False):
+                self.generation.frames = None
+                self.generation.waveform = None
+                return torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+            f_cnt = extend.pixel_frames(int(v.shape[2]))
+            h_px, w_px = int(v.shape[3]) * 16, int(v.shape[4]) * 16
+            self.generation.frames = torch.zeros((f_cnt, 3, h_px, w_px), dtype=torch.float32)
+            self.generation.waveform = torch.zeros((2, round(f_cnt / 24.0 * 32000)), dtype=torch.float32)
+            return self.generation.frames[:1]
+
+    return _Engine(), v_model, a_model, orig_unet, base_unet
+
+
+def _make_windows(n_windows: int, *, prompts: list[str] | None = None):
+    from forge_h3 import extend, video_hires
+
+    # Each window is 12 latent frames (39 px) with 7-latent (22 px) overlap -> stride 5 lat.
+    # Total lat = 5 * (n_windows - 1) + 12.
+    wins = []
+    for i in range(n_windows):
+        s_lat = i * 5
+        e_lat = s_lat + 12
+        ov = 0 if i == 0 else 22
+        pr = prompts[i] if prompts is not None else f"scene {i + 1}"
+        wins.append(video_hires.LatentUpscaleWindow(s_lat, e_lat, 39, ov, pr, seed=100 + i, source_window_index=i))
+    total_lat = wins[-1].end_lat
+    total_px = extend.pixel_frames(total_lat)
+    source = extend.ContinuationState(
+        path=Path("draft.h3full.safetensors"),
+        video_latent=torch.arange(total_lat, dtype=torch.float32).view(1, 1, total_lat, 1, 1).expand(1, 24, total_lat, 4, 4).clone(),
+        audio_latent=torch.full((1, 32, 2, round(total_px / 24.0 * 40)), 0.25, dtype=torch.float32),
+        frames=total_px,
+        width=64,
+        height=64,
+        seed=100,
+        is_full=True,
+    )
+    return wins, source
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class EngineSkipVideoDecodeTests(unittest.TestCase):
+    def test_decode_first_stage_skip_video_and_audio_decode_captures_latents_without_loading_vae(self):
+        import forge_stubs
+
+        forge_stubs.install_comfy_kitchen_shim()
+        stubs = forge_stubs.engine_modules()
+        load_calls: list[object] = []
+        stubs["backend.memory_management"].load_models_gpu = lambda models, **_k: load_calls.extend(models)
+        stubs["backend.memory_management"].load_model_gpu = lambda model, **_k: load_calls.append(model)
+        stubs["backend.memory_management"].unload_all_models = lambda: None
+
+        with patch.dict(sys.modules, stubs):
+            from forge_h3.native.engine import MiniMaxH3Engine
+            from forge_h3.native.streams import Generation, StreamShapes
+
+            shapes = StreamShapes(video=(1, 24, 12, 8, 8), audio=(1, 32, 2, 65))
+            v_lat = torch.randn(*shapes.video)
+            a_lat = torch.randn(*shapes.audio)
+            packed = shapes.pack(v_lat, a_lat * 4.0)
+
+            eng = object.__new__(MiniMaxH3Engine)
+            eng.capture_latents = True
+            eng.better_sound = False
+            eng.steppe = None
+            video_vae_decode = MagicMock(side_effect=AssertionError("Video VAE must not be called"))
+            audio_vae_decode = MagicMock(side_effect=AssertionError("Audio VAE must not be called"))
+            eng.forge_objects = types.SimpleNamespace(
+                vae=types.SimpleNamespace(
+                    first_stage_model=types.SimpleNamespace(decode=video_vae_decode),
+                    device=torch.device("cpu"),
+                    vae_dtype=torch.float32,
+                    patcher=object(),
+                )
+            )
+            eng.audio_vae = types.SimpleNamespace(
+                first_stage_model=types.SimpleNamespace(decode=audio_vae_decode),
+                device=torch.device("cpu"),
+                patcher=object(),
+            )
+            gen = Generation(shapes=shapes, seed=7, audio_scale=4.0)
+            gen.skip_video_decode = True
+            gen.skip_audio_decode = True
+            eng.generation = gen
+
+            out = eng.decode_first_stage(packed)
+            load_calls_both_skipped = list(load_calls)
+
+            # When skip_video_decode=True and skip_audio_decode=False, only Audio VAE runs.
+            audio_ok = MagicMock(return_value=torch.zeros((1, 2, 52000), dtype=torch.float32))
+            eng.audio_vae.first_stage_model.decode = audio_ok
+            gen2 = Generation(shapes=shapes, seed=8, audio_scale=4.0)
+            gen2.skip_video_decode = True
+            gen2.skip_audio_decode = False
+            eng.generation = gen2
+
+            out2 = eng.decode_first_stage(packed)
+
+        self.assertEqual(tuple(out.shape), (1, 3, 64, 64))
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertIsNone(gen.frames)
+        self.assertIsNone(gen.waveform)
+        self.assertIsNotNone(gen.video_latent)
+        self.assertIsNotNone(gen.audio_latent)
+        torch.testing.assert_close(gen.video_latent, v_lat)
+        torch.testing.assert_close(gen.audio_latent, a_lat, rtol=1e-5, atol=1e-5)
+        video_vae_decode.assert_not_called()
+        audio_vae_decode.assert_not_called()
+        self.assertEqual(load_calls_both_skipped, [])
+        self.assertEqual(load_calls, [eng.audio_vae.patcher])
+
+        self.assertEqual(tuple(out2.shape), (1, 3, 64, 64))
+        self.assertIsNone(gen2.frames)
+        self.assertIsNotNone(gen2.waveform)
+        self.assertEqual(tuple(gen2.waveform.shape), (2, 52000))
+        video_vae_decode.assert_not_called()
+        audio_ok.assert_called_once()
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class DecoupledUpscalePipelineTests(unittest.TestCase):
+    def setUp(self):
+        from forge_h3.native import oom_recovery
+
+        oom_recovery.reset()
+        _FakeStreamingWriter.instances.clear()
+
+    def tearDown(self):
+        from forge_h3.native import oom_recovery
+
+        oom_recovery.reset()
+        _FakeStreamingWriter.instances.clear()
+
+    def _make_runtime_patches(self, sampler, *, interrupted: bool = False):
+        events: list[tuple[str, object]] = []
+        mm_unloads = []
+
+        class _RNG:
+            def __init__(self, shape, *_a, **_k):
+                self.shape = shape
+
+            def next(self):
+                return torch.zeros(self.shape)
+
+        fake_shared = types.SimpleNamespace(
+            state=types.SimpleNamespace(interrupted=interrupted, skipped=False),
+            opts=types.SimpleNamespace(h3_relative_paths=True, h3_embed_mp4_metadata=True, h3_ffmpeg_path="ffmpeg"),
+        )
+        fake_rng = types.SimpleNamespace(ImageRNG=_RNG)
+        fake_sd_samplers = types.SimpleNamespace(create_sampler=lambda _n, _e: sampler)
+        fake_modules = types.SimpleNamespace(shared=fake_shared, rng=fake_rng, sd_samplers=fake_sd_samplers)
+
+        def _begin():
+            events.append(("begin_sampling", None))
+
+        def _end(*, evict_lora: bool = True):
+            events.append(("end_sampling", evict_lora))
+
+        fake_patches = types.SimpleNamespace(begin_sampling=_begin, end_sampling=_end)
+        fake_mm = types.SimpleNamespace(
+            current_loaded_models=[],
+            load_models_gpu=lambda models, **_k: events.append(("load_models_gpu", len(models))),
+            load_model_gpu=lambda _m: events.append(("load_model_gpu", 1)),
+            unload_all_models=lambda: mm_unloads.append("unload_all") or events.append(("unload_all_models", None)),
+        )
+        fake_backend = types.ModuleType("backend")
+        fake_backend.memory_management = fake_mm
+        stubs = {
+            "modules": fake_modules,
+            "modules.shared": fake_shared,
+            "modules.rng": fake_rng,
+            "modules.sd_samplers": fake_sd_samplers,
+            "forge_h3.native.patches": fake_patches,
+            "backend": fake_backend,
+            "backend.memory_management": fake_mm,
+        }
+        return stubs, fake_shared, events, mm_unloads
+
+    def test_four_phase_decoupled_lifecycle_and_streaming_export(self):
+        from forge_h3 import detail, extend, media, video_hires
+
+        prompts = ["<lora:style:0.8> beat A", "beat B", "beat C", "beat B"]
+        wins, source = _make_windows(4, prompts=prompts)
+        engine, v_model, a_model, orig_unet, _base_unet = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+
+        seen_unets: list[object] = []
+        order_log: list[str] = []
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, _n, c, _uc, **_k):
+                seen_unets.append(engine.forge_objects.unet)
+                order_log.append(f"sample:{c}")
+                return x
+
+        stubs, _shared, events, mm_unloads = self._make_runtime_patches(_Sampler())
+        upscale_calls: list[tuple[int, ...]] = []
+        lora_patch_calls: list[tuple[object, str]] = []
+        encode_calls: list[str] = []
+
+        def fake_upscale(lat, h, w, _path):
+            upscale_calls.append(tuple(lat.shape))
+            order_log.append("upscale")
+            return torch.ones((lat.shape[0], lat.shape[1], lat.shape[2], h, w), dtype=torch.float32)
+
+        patched_regen = _FakeUnet(tag="regen2k_patched")
+
+        def fake_apply_lora_to_unet(unet, path):
+            lora_patch_calls.append((unet, path))
+            order_log.append("apply_lora")
+            return patched_regen, 364
+
+        def fake_encode(_p, _e, text, negative=False):
+            encode_calls.append(text)
+            order_log.append(f"encode:{text}")
+            return f"cond:{text}"
+
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_REGEN_2K,
+            steps=2,
+            strength=0.75,
+            keep_audio=True,
+        )
+        p = types.SimpleNamespace(
+            cfg_scale=2.0,
+            prompt=prompts[0],
+            negative_prompt="bad",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "cond:beat A", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+        first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=fake_upscale),
+            patch.object(detail, "apply_lora_to_unet", side_effect=fake_apply_lora_to_unet),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", side_effect=fake_encode),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out_mp4 = Path(tmp) / "clip.mp4"
+            ckpt = extend.continuation_path_for(out_mp4)
+            full_ckpt = extend.full_latent_path_for(out_mp4)
+            stream_res: dict = {}
+
+            res = video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=prompts,
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=first_v,
+                first_audio_latent=first_a,
+                upscaler_path="upscaler.safetensors",
+                regen_lora="regen2k.safetensors",
+                crossfade_frames=6,
+                checkpoint_path=ckpt,
+                full_checkpoint_path=full_ckpt,
+                save_latent=True,
+                save_full_latent=True,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=out_mp4,
+                stream_ffmpeg="ffmpeg",
+                stream_infotext="meta-info",
+                stream_fps=24,
+                stream_result=stream_res,
+            )
+
+            acc_frames, _acc_audio, last_v, _last_a, full_v, full_a, specs, completed, last_seed, interrupted = res
+
+            self.assertFalse(interrupted)
+            self.assertEqual(completed, 4)
+            self.assertEqual(last_seed, 103)
+            # Phase 0: unique prompts ("beat B", "beat C") encoded upfront BEFORE Phase 1 upscale & Phase 2 sampling.
+            self.assertEqual(encode_calls, ["beat B", "beat C"])
+            self.assertEqual(
+                order_log,
+                ["encode:beat B", "encode:beat C", "upscale", "apply_lora", "sample:cond:beat B", "sample:cond:beat C", "sample:cond:beat B"],
+            )
+            # Phase 1: LatentUpscaler3D ran ONCE across all remaining windows.
+            self.assertEqual(len(upscale_calls), 1)
+            self.assertEqual(upscale_calls[0][2], source.video_latent.shape[2])
+            # Phase 2: regen_unet patched ONCE from original UNet and reused identically across all 3 windows.
+            self.assertEqual(len(lora_patch_calls), 1)
+            self.assertIs(lora_patch_calls[0][0], orig_unet)
+            self.assertEqual(len(seen_unets), 3)
+            self.assertTrue(all(u is patched_regen for u in seen_unets))
+            # KModel stayed resident between windows: end_sampling(evict_lora=False) on each window, True in finally.
+            end_flags = [val for kind, val in events if kind == "end_sampling"]
+            self.assertEqual(end_flags[:3], [False, False, False])
+            self.assertTrue(end_flags[3])
+            # Zero per-window decode_first_stage calls in Phase 2!
+            self.assertEqual(engine.decode_first_stage_calls, 0)
+            # Phase 3: KModel unloaded once, Video VAE decoded stitched full_video_latent ONCE via emit_chunk, Audio VAE ONCE!
+            self.assertGreaterEqual(len(mm_unloads), 1)
+            expected_lat_t = 12 + 5 * 3  # 27 latents = 90 frames
+            expected_px = extend.pixel_frames(expected_lat_t)
+            self.assertEqual(tuple(full_v.shape), (1, 24, expected_lat_t, 8, 8))
+            self.assertEqual(tuple(last_v.shape), (1, 24, 12, 8, 8))
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0], ((1, 24, expected_lat_t, 8, 8), True))
+            self.assertEqual(len(a_model.calls), 1)
+            self.assertEqual(tuple(full_a.shape), a_model.calls[0])
+            # StreamingVideoWriter received exact 90 frames, finalized with audio and metadata.
+            self.assertEqual(len(_FakeStreamingWriter.instances), 1)
+            w = _FakeStreamingWriter.instances[0]
+            self.assertTrue(w.finalized)
+            self.assertFalse(w.aborted)
+            self.assertEqual(w.frame_count, expected_px)
+            self.assertEqual(w.finalize_args["metadata"], "meta-info")
+            self.assertIsNotNone(w.finalize_args["audio_shape"])
+            # 1-frame preview thumbnail returned; stream_result populated accurately.
+            self.assertEqual(tuple(acc_frames.shape), (1, 128, 128, 3))
+            self.assertTrue(stream_res["wrote_video"])
+            self.assertEqual(stream_res["output_path"], out_mp4)
+            self.assertEqual(stream_res["total_frames"], expected_px)
+            self.assertTrue(stream_res["wrote_final_full"])
+            self.assertEqual(len(specs), 4)
+            self.assertTrue(full_ckpt.is_file())
+            self.assertEqual(extend.inspect_checkpoint(full_ckpt).previous_video, "clip.mp4")
+
+    def test_phase3_streaming_vae_oom_retry_aborts_and_recreates_writer_without_duplicates(self):
+        from forge_h3 import detail, extend, media, video_hires
+        from forge_h3.native import oom_recovery
+
+        wins, source = _make_windows(3)
+        v_model = _FakeVideoVAEModel(fail_oom_once=True, chunk_size=10)
+        engine, _, a_model, _, _ = _build_decoupled_engine(video_vae_model=v_model)
+        engine.prepare(39, 128, 128, 100)
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+        first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out_mp4 = Path(tmp) / "retry.mp4"
+            stream_res: dict = {}
+            video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["scene 1", "scene 2", "scene 3"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=first_v,
+                first_audio_latent=first_a,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=extend.continuation_path_for(out_mp4),
+                full_checkpoint_path=extend.full_latent_path_for(out_mp4),
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=out_mp4,
+                stream_ffmpeg="ffmpeg",
+                stream_infotext="",
+                stream_fps=24,
+                stream_result=stream_res,
+            )
+
+        expected_px = extend.pixel_frames(22)  # 3 windows -> 22 lat -> 73 px frames
+        self.assertEqual(len(v_model.calls), 2)
+        self.assertEqual(len(a_model.calls), 1)
+        self.assertEqual(oom_recovery.vae_max_tile_batch(), 1)
+        # Attempt 1 writer was aborted cleanly; Attempt 2 writer wrote exact 73 frames with zero duplication.
+        self.assertEqual(len(_FakeStreamingWriter.instances), 2)
+        w1, w2 = _FakeStreamingWriter.instances
+        self.assertTrue(w1.aborted)
+        self.assertFalse(w1.finalized)
+        self.assertFalse(w2.aborted)
+        self.assertTrue(w2.finalized)
+        self.assertEqual(w2.frame_count, expected_px)
+        self.assertEqual(stream_res["total_frames"], expected_px)
+        self.assertTrue(stream_res["wrote_video"])
+
+    def test_phase3_error_aborts_writer_and_flushes_h3full_checkpoint(self):
+        from forge_h3 import detail, extend, media, video_hires
+
+        wins, source = _make_windows(3)
+        v_model = _FakeVideoVAEModel(fail_error=ValueError("boom in VAE"))
+        engine, _, _, _, _ = _build_decoupled_engine(video_vae_model=v_model)
+        engine.prepare(39, 128, 128, 100)
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out_mp4 = Path(tmp) / "err.mp4"
+            full_ckpt = extend.full_latent_path_for(out_mp4)
+            with self.assertRaisesRegex(ValueError, "boom in VAE"):
+                video_hires.run_from_latent_windows(
+                    p, req, settings, engine,
+                    source_state=source,
+                    windows=wins,
+                    prompts=["scene 1", "scene 2", "scene 3"],
+                    first_frames=None,
+                    first_audio=None,
+                    first_video_latent=first_v,
+                    first_audio_latent=None,
+                    upscaler_path="u.safetensors",
+                    regen_lora=None,
+                    crossfade_frames=6,
+                    checkpoint_path=extend.continuation_path_for(out_mp4),
+                    full_checkpoint_path=full_ckpt,
+                    save_latent=True,
+                    save_full_latent=True,
+                    setup_attention_fn=lambda _p: None,
+                    reserve_video_fn=lambda _p: None,
+                    stream_output_path=out_mp4,
+                    stream_ffmpeg="ffmpeg",
+                    stream_infotext="",
+                    stream_fps=24,
+                    stream_result={},
+                )
+            self.assertEqual(len(_FakeStreamingWriter.instances), 1)
+            self.assertTrue(_FakeStreamingWriter.instances[0].aborted)
+            # Even though Phase 3 crashed, finally: flushed the 3 refined windows to .h3full!
+            self.assertTrue(full_ckpt.is_file())
+            self.assertEqual(len(extend.inspect_checkpoint(full_ckpt).window_specs), 3)
+
+    def test_mid_loop_interrupt_after_window_2_of_5_still_decodes_exports_and_flushes_h3full(self):
+        from forge_h3 import detail, extend, media, video_hires
+
+        wins, source = _make_windows(5)
+        engine, v_model, a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+        sample_count = 0
+
+        class _InterruptingSampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                nonlocal sample_count
+                sample_count += 1
+                # Interrupt right after Window 2 finishes (so Window 3 never runs).
+                if sample_count == 1:
+                    fake_shared.state.interrupted = True
+                return x
+
+        stubs, fake_shared, _events, _unloads = self._make_runtime_patches(_InterruptingSampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55, keep_audio=True)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+        first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out_mp4 = Path(tmp) / "partial.mp4"
+            full_ckpt = extend.full_latent_path_for(out_mp4)
+            stream_res: dict = {}
+            # Note: interrupt happens DURING Window 2 sampling -> let's interrupt AFTER Window 2 completes by
+            # triggering interrupt when Window 3 starts instead!
+            fake_shared.state.interrupted = False
+
+            orig_save = extend.save_single_window_checkpoint
+            cont_saves = 0
+
+            def interrupt_after_win2(*args, **kwargs):
+                nonlocal cont_saves
+                cont_saves += 1
+                res = orig_save(*args, **kwargs)
+                if cont_saves == 2:
+                    # Window 1 + Window 2 saved -> user hits Interrupt before Window 3!
+                    fake_shared.state.interrupted = True
+                return res
+
+            # Replace sampler so it doesn't interrupt mid-Window 2.
+            stubs["modules.sd_samplers"].create_sampler = lambda _n, _e: types.SimpleNamespace(
+                sample_img2img=lambda _p, x, *_a, **_k: x
+            )
+
+            with patch.object(extend, "save_single_window_checkpoint", side_effect=interrupt_after_win2):
+                res = video_hires.run_from_latent_windows(
+                    p, req, settings, engine,
+                    source_state=source,
+                    windows=wins,
+                    prompts=[f"scene {i + 1}" for i in range(5)],
+                    first_frames=None,
+                    first_audio=None,
+                    first_video_latent=first_v,
+                    first_audio_latent=first_a,
+                    upscaler_path="u.safetensors",
+                    regen_lora=None,
+                    crossfade_frames=6,
+                    checkpoint_path=extend.continuation_path_for(out_mp4),
+                    full_checkpoint_path=full_ckpt,
+                    save_latent=True,
+                    save_full_latent=True,
+                    setup_attention_fn=lambda _p: None,
+                    reserve_video_fn=lambda _p: None,
+                    stream_output_path=out_mp4,
+                    stream_ffmpeg="ffmpeg",
+                    stream_infotext="partial-meta",
+                    stream_fps=24,
+                    stream_result=stream_res,
+                )
+
+            acc_frames, _acc_audio, _lv, _la, full_v, full_a, specs, completed, _last_seed, interrupted = res
+            self.assertTrue(interrupted)
+            self.assertEqual(completed, 2)
+            # 2 completed windows: 12 + 5 = 17 latents = 56 px frames.
+            self.assertEqual(tuple(full_v.shape), (1, 24, 17, 8, 8))
+            self.assertEqual(len(specs), 2)
+            # Pinned audio sliced to exact 56-frame duration (round(56/24*40) = 93 steps).
+            expected_audio_t = round(56 / 24.0 * 40)
+            self.assertEqual(tuple(full_a.shape), (1, 32, 2, expected_audio_t))
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0][0], (1, 24, 17, 8, 8))
+            self.assertEqual(len(a_model.calls), 1)
+            self.assertEqual(a_model.calls[0], (1, 32, 2, expected_audio_t))
+            # Partial clip still exported cleanly even though shared.state.interrupted is True!
+            self.assertTrue(stream_res["wrote_video"])
+            self.assertEqual(stream_res["total_frames"], 56)
+            self.assertTrue(stream_res["wrote_final_full"])
+            self.assertEqual(tuple(acc_frames.shape), (1, 128, 128, 3))
+            self.assertTrue(full_ckpt.is_file())
+            self.assertEqual(len(extend.inspect_checkpoint(full_ckpt).window_specs), 2)
+
+    def test_throttled_h3full_checkpoints_and_finalize_deduplication(self):
+        from forge_h3 import (
+            detail,
+            extend,
+            integration,
+            media,
+            recent_latents,
+            video_hires,
+        )
+
+        # 9 windows: .h3cont written on every window (1..9), .h3full written at windows 4, 8, and final (3 writes total).
+        wins, source = _make_windows(9)
+        engine, _, _, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+
+        cont_write_indices: list[int] = []
+        full_write_indices: list[int] = []
+        orig_save_single = extend.save_single_window_checkpoint
+        orig_save_full = extend.save_full_clip_checkpoint
+
+        def spy_single(*args, **kwargs):
+            cont_write_indices.append(kwargs.get("window_index"))
+            return orig_save_single(*args, **kwargs)
+
+        def spy_full(*args, **kwargs):
+            full_write_indices.append(kwargs.get("window_index"))
+            return orig_save_full(*args, **kwargs)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            patch.object(extend, "save_single_window_checkpoint", side_effect=spy_single),
+            patch.object(extend, "save_full_clip_checkpoint", side_effect=spy_full),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            root = Path(tmp).resolve()
+            out_mp4 = root / "long.mp4"
+            ckpt = extend.continuation_path_for(out_mp4)
+            full_ckpt = extend.full_latent_path_for(out_mp4)
+            stream_res: dict = {}
+
+            res = video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=[f"scene {i + 1}" for i in range(9)],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=first_v,
+                first_audio_latent=None,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=ckpt,
+                full_checkpoint_path=full_ckpt,
+                save_latent=True,
+                save_full_latent=True,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=out_mp4,
+                stream_ffmpeg="ffmpeg",
+                stream_infotext="",
+                stream_fps=24,
+                stream_result=stream_res,
+            )
+
+            self.assertEqual(cont_write_indices, list(range(1, 10)))
+            self.assertEqual(full_write_indices, [4, 8, 9])
+            self.assertTrue(stream_res["wrote_final_full"])
+
+            # Now verify _finalize_continuation_checkpoints deduplicates the .h3full write when wrote_final_full=True!
+            recent_latents.clear_recent()
+            processed = types.SimpleNamespace(comments="")
+            cont = extend.ContinuationSettings(save_latent=True, save_full_latent=True)
+            saved_l, saved_f = integration._finalize_continuation_checkpoints(
+                p=p,
+                processed=processed,
+                request=req,
+                generation=types.SimpleNamespace(seed=100),
+                continuation=cont,
+                cont_source=None,
+                end_source=None,
+                checkpoint_path=ckpt,
+                full_checkpoint_path=full_ckpt,
+                final_video_path=out_mp4,
+                total_frames=stream_res["total_frames"],
+                saved_window_index=9,
+                stitched_prev="",
+                stitched_end="",
+                completed_windows=9,
+                last_seed=res[8],
+                last_video_latent=res[2],
+                last_audio_latent=None,
+                full_video_latent=res[4],
+                full_audio_latent=None,
+                full_window_specs=res[6],
+                relative_paths=True,
+                video_roots=(root,),
+                wrote_final_full=True,
+            )
+            # Still exactly 3 .h3full writes — NO redundant 4th rewrite!
+            self.assertEqual(full_write_indices, [4, 8, 9])
+            self.assertTrue(saved_l)
+            self.assertEqual(saved_f, str(full_ckpt.resolve()))
+            self.assertIn("H3 full latent saved to", processed.comments)
+            self.assertEqual(recent_latents.latest_saved(prefer_full=True), str(full_ckpt.resolve()))
+
+            # When stitched_prev is non-empty, _finalize_continuation_checkpoints MUST still write the combined .h3full.
+            integration._finalize_continuation_checkpoints(
+                p=p,
+                processed=processed,
+                request=req,
+                generation=types.SimpleNamespace(seed=100),
+                continuation=cont,
+                cont_source=None,
+                end_source=None,
+                checkpoint_path=ckpt,
+                full_checkpoint_path=full_ckpt,
+                final_video_path=out_mp4,
+                total_frames=stream_res["total_frames"],
+                saved_window_index=9,
+                stitched_prev="prev.mp4",
+                stitched_end="",
+                completed_windows=9,
+                last_seed=res[8],
+                last_video_latent=res[2],
+                last_audio_latent=None,
+                full_video_latent=res[4],
+                full_audio_latent=None,
+                full_window_specs=res[6],
+                relative_paths=True,
+                video_roots=(root,),
+                wrote_final_full=True,
+            )
+            self.assertEqual(full_write_indices, [4, 8, 9, 9])
+
+    def test_fallback_to_per_window_path_when_desmear_or_better_sound_active(self):
+        from forge_h3 import detail, integration, temporal_desmear, video_hires
+
+        wins, source = _make_windows(3)
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        # 1) Better Sound active -> falls back to per-window decode_first_stage path.
+        engine_bs, v_model_bs, _, _, _ = _build_decoupled_engine(better_sound=True)
+        engine_bs.prepare(39, 128, 128, 100)
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p_bs = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_desmear=None,
+            h3_desmear_model=None,
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        self.assertFalse(integration._is_from_latent_decoupled_eligible(p_bs, req, engine_bs))
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            stream_res: dict = {}
+            res = video_hires.run_from_latent_windows(
+                p_bs, req, settings, engine_bs,
+                source_state=source,
+                windows=wins,
+                prompts=["scene 1", "scene 2", "scene 3"],
+                first_frames=np.zeros((39, 128, 128, 3), dtype=np.uint8),
+                first_audio=np.zeros((2, round(39 / 24.0 * 32000)), dtype=np.float32),
+                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
+                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=Path(tmp) / "out.mp4",
+                stream_result=stream_res,
+            )
+            self.assertEqual(res[7], 3)
+            self.assertEqual(engine_bs.decode_first_stage_calls, 2)
+            self.assertEqual(len(v_model_bs.calls), 0)
+            self.assertFalse(stream_res["wrote_video"])
+
+        # 2) De-Smear active -> _is_from_latent_decoupled_eligible returns False AND run_from_latent_windows uses per-window path.
+        engine_ds, v_model_ds, _, _, _ = _build_decoupled_engine(better_sound=False)
+        engine_ds.prepare(39, 128, 128, 100)
+        desmear_cfg = temporal_desmear.DesmearSettings(mode=temporal_desmear.MODE_AUTO, steps=2, output_48fps=False)
+        p_ds = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_desmear=desmear_cfg,
+            h3_desmear_model="desmear.safetensors",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        self.assertFalse(integration._is_from_latent_decoupled_eligible(p_ds, req, engine_ds))
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch.object(temporal_desmear, "desmear_latent", side_effect=lambda v, _a, **_k: (v, None)),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            stream_res_ds: dict = {}
+            res_ds = video_hires.run_from_latent_windows(
+                p_ds, req, settings, engine_ds,
+                source_state=source,
+                windows=wins,
+                prompts=["scene 1", "scene 2", "scene 3"],
+                first_frames=np.zeros((39, 128, 128, 3), dtype=np.uint8),
+                first_audio=np.zeros((2, round(39 / 24.0 * 32000)), dtype=np.float32),
+                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
+                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out_ds.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out_ds.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                desmear=desmear_cfg,
+                desmear_model="desmear.safetensors",
+                stream_output_path=Path(tmp) / "out_ds.mp4",
+                stream_result=stream_res_ds,
+            )
+            self.assertEqual(res_ds[7], 3)
+            self.assertEqual(engine_ds.decode_first_stage_calls, 2)
+            self.assertEqual(len(v_model_ds.calls), 0)
+            self.assertFalse(stream_res_ds["wrote_video"])
+
+    def test_end_to_end_decoupled_window1_through_postprocess_streaming_export(self):
+        from PIL import Image
+
+        from forge_h3 import detail, extend, integration, media, video_hires
+
+        prompts = ["beat A", "beat B", "beat C"]
+        wins, source = _make_windows(3, prompts=prompts)
+        engine, v_model, a_model, _orig_unet, _base_unet = _build_decoupled_engine()
+        engine.release_generation = MagicMock()
+
+        class _OuterSampler:
+            def sample(self, *args, **kwargs):
+                raise AssertionError("Outer Stage 1 sample() must not run")
+
+        class _Stage2Sampler:
+            def __init__(self):
+                self.calls = 0
+
+            def sample_img2img(self, _p, x, *_a, **_k):
+                self.calls += 1
+                return x
+
+        s2_sampler = _Stage2Sampler()
+        stubs, _shared, events, _unloads = self._make_runtime_patches(s2_sampler)
+        upscale_calls = []
+        lora_calls = []
+
+        def fake_upscale(lat, h, w, _path):
+            upscale_calls.append(tuple(lat.shape))
+            return torch.ones((1, 24, lat.shape[2], h, w), dtype=torch.float32)
+
+        def fake_apply_lora(unet, path):
+            lora_calls.append(path)
+            return _FakeUnet(tag="r2k"), 364
+
+        req = types.SimpleNamespace(
+            width=128, height=128, frames=39, include_audio=True, output="Video",
+            first_frame=False, last_frame=False, mode="fl2va", references=0,
+        )
+        vh = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_REGEN_2K,
+            steps=2,
+            strength=0.75,
+            keep_audio=True,
+        )
+        cont = extend.ContinuationSettings(save_latent=True, save_full_latent=True, windows=1)
+        p = types.SimpleNamespace(
+            sd_model=engine,
+            sampler=_OuterSampler(),
+            cfg_scale=1.0,
+            prompt=prompts[0],
+            negative_prompt="",
+            steps=2,
+            sampler_name="Euler",
+            scheduler="Simple",
+            h3_request=req,
+            h3_video_hires=vh,
+            h3_video_hires_windows=wins,
+            h3_video_hires_prompts=prompts,
+            h3_video_hires_source=source,
+            h3_video_hires_files=("u.safetensors", "regen2k.safetensors"),
+            h3_video_hires_decoupled=True,
+            h3_continuation=cont,
+            h3_continuation_source=None,
+            h3_continuation_end_source=None,
+            h3_desmear=None,
+            h3_desmear_model=None,
+            h3_upscale=None,
+            h3_controls=[],
+            h3_soundtrack=None,
+        )
+        engine.prepare(39, 128, 128, 100)
+        engine.generation.skip_video_decode = True
+        engine.generation.skip_audio_decode = True
+        engine.set_capture_latents(True)
+
+        video_hires.install_from_latent_sampler(
+            p, req, vh,
+            source_state=source,
+            win0=wins[0],
+            upscaler_path="u.safetensors",
+            regen_lora="regen2k.safetensors",
+            seed=100,
+            setup_attention_fn=lambda _p: None,
+            reserve_video_fn=lambda _p: None,
+            base_unet=engine.forge_objects.unet,
+        )
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=fake_upscale),
+            patch.object(detail, "apply_lora_to_unet", side_effect=fake_apply_lora),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", side_effect=lambda _p, _e, t, **_k: f"c:{t}"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            patch.object(integration, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
+            patch.object(integration, "_set_sparse_attention", lambda _p: None),
+            patch.object(integration, "_reserve_video", lambda _p: None),
+            patch.object(integration, "_reserve_low_rank", lambda _p: None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            target = Path(tmp).resolve() / "00001-100.mp4"
+            processed = types.SimpleNamespace(
+                infotexts=["info-text"],
+                info="info-text",
+                comments="",
+                images=[Image.new("RGB", (64, 64))],
+            )
+            with (
+                patch.object(integration, "video_target", return_value=target),
+                patch.object(integration, "allowed_video_roots", return_value=(target.parent,)),
+            ):
+                # Window 1 runs via sampler wrapper -> after_sampling -> decode_first_stage (skipped!) -> postprocess.
+                out0 = p.sampler.sample(p, torch.zeros(1, 1, 1, 1), "c:beat A", "uc")
+                integration.after_sampling(p)
+                dummy_img = engine.decode_first_stage(out0)
+                self.assertEqual(tuple(dummy_img.shape), (1, 3, 64, 64))
+                self.assertIsNone(engine.generation.frames)
+                integration.postprocess(p, processed)
+
+            # Upscaler ran ONCE across ALL 3 windows (including Window 1!).
+            self.assertEqual(len(upscale_calls), 1)
+            self.assertEqual(upscale_calls[0][2], source.video_latent.shape[2])
+            # Regen 2K LoRA applied ONCE across ALL 3 windows!
+            self.assertEqual(len(lora_calls), 1)
+            self.assertEqual(s2_sampler.calls, 3)
+            # Video VAE and Audio VAE each ran ONCE on the full stitched 22-latent (73-frame) clip!
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0], ((1, 24, 22, 8, 8), True))
+            self.assertEqual(len(a_model.calls), 1)
+            # Gallery preview replaced dummy 64x64 with real 128x128 frame 0!
+            self.assertEqual(processed.images[0].size, (128, 128))
+            # Sidecar recorded exact segment_frames == 73 (NOT 1 for thumbnail)!
+            sidecar = json.loads(target.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["frames"], 73)
+            self.assertEqual(sidecar["continuation"]["segment_frames"], 73)
+            self.assertEqual(sidecar["continuation"]["total_frames"], 73)
+            # No evict_lora=True happened between Window 1 and Window 3!
+            end_flags = [val for kind, val in events if kind == "end_sampling"]
+            # Window 1 sample, after_sampling, postprocess top, Window 2 sample, Window 3 sample -> all False; then True!
+            self.assertEqual(end_flags[:5], [False, False, False, False, False])
+            self.assertIn(True, end_flags[5:])
+
+    def test_decoupled_non_streaming_returns_full_uint8_frames_and_audio(self):
+        from forge_h3 import detail, extend, video_hires
+
+        wins, source = _make_windows(2)
+        engine, v_model, a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(
+            types.SimpleNamespace(sample_img2img=lambda _p, x, *_a, **_k: x)
+        )
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="scene 1",
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            res = video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["scene 1", "scene 2"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
+                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+            )
+            acc_frames, acc_audio, _lv, _la, full_v, _fa, specs, completed, _seed, interrupted = res
+            self.assertFalse(interrupted)
+            self.assertEqual(completed, 2)
+            self.assertEqual(tuple(acc_frames.shape), (extend.pixel_frames(17), 128, 128, 3))
+            self.assertIsNotNone(acc_audio)
+            self.assertEqual(tuple(full_v.shape), (1, 24, 17, 8, 8))
+            self.assertEqual(len(specs), 2)
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0], ((1, 24, 17, 8, 8), False))
+            self.assertEqual(len(a_model.calls), 1)
+
+    def test_reserve_low_rank_is_idempotent_across_windows(self):
+        from forge_h3 import integration
+        from forge_h3.native import lora
+
+        unet = _FakeUnet(tag="persistent")
+        p = types.SimpleNamespace(
+            sd_model=types.SimpleNamespace(forge_objects=types.SimpleNamespace(unet=unet)),
+        )
+        with patch.object(lora, "reserve_bytes", return_value=512 * 1024 * 1024):
+            integration._reserve_low_rank(p)
+            first_unet = p.sd_model.forge_objects.unet
+            self.assertEqual(first_unet.extra_preserved_memory_during_sampling, 512 * 1024 * 1024)
+            # Second call on same persistent unet must NOT re-clone or double-count!
+            integration._reserve_low_rank(p)
+            self.assertIs(p.sd_model.forge_objects.unet, first_unet)
+            self.assertEqual(first_unet.extra_preserved_memory_during_sampling, 512 * 1024 * 1024)
+
+    def test_window1_exception_cleans_up_decoupled_state_and_lora_cache(self):
+        from forge_h3 import detail, video_hires
+
+        prompts = ["beat A", "beat B"]
+        wins, source = _make_windows(2, prompts=prompts)
+        engine, _, _, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+        engine.generation.skip_video_decode = True
+        engine.generation.skip_audio_decode = True
+
+        class _BoomSampler:
+            def sample_img2img(self, *_a, **_k):
+                raise RuntimeError("Window 1 boom")
+
+        stubs, _shared, events, _unloads = self._make_runtime_patches(_BoomSampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        vh = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_REGEN_2K,
+            steps=2,
+            strength=0.75,
+        )
+        p = types.SimpleNamespace(
+            sd_model=engine,
+            sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None),
+            cfg_scale=1.0,
+            prompt=prompts[0],
+            negative_prompt="",
+            h3_video_hires_windows=wins,
+            h3_video_hires_prompts=prompts,
+            h3_video_hires_decoupled=True,
+        )
+        video_hires.install_from_latent_sampler(
+            p, req, vh,
+            source_state=source,
+            win0=wins[0],
+            upscaler_path="u.safetensors",
+            regen_lora="regen2k.safetensors",
+            seed=100,
+            setup_attention_fn=lambda _p: None,
+            reserve_video_fn=lambda _p: None,
+            base_unet=engine.forge_objects.unet,
+        )
+
+        detail._lora_patches_cache[("regen2k.safetensors", 1, 2)] = {"k": "v"}
+        try:
+            with (
+                patch.dict(sys.modules, stubs),
+                patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+                patch.object(detail, "apply_lora_to_unet", return_value=(_FakeUnet(tag="r2k"), 364)),
+                patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="cond_b"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Window 1 boom"):
+                    p.sampler.sample(p, torch.zeros(1, 1, 1, 1), "cond_a", "uc")
+
+            self.assertFalse(p.h3_video_hires_decoupled)
+            self.assertIsNone(p.h3_video_hires_upscaled_source)
+            self.assertIsNone(p.h3_video_hires_regen_unet)
+            self.assertIsNone(p.h3_video_hires_cond_cache)
+            self.assertIsNone(p.h3_video_hires_uc_cache)
+            self.assertEqual(detail._lora_patches_cache, {})
+            end_flags = [val for kind, val in events if kind == "end_sampling"]
+            self.assertIn(True, end_flags)
+        finally:
+            detail.clear_lora_cache()
+
+    def test_window1_auto_chunked_interrupt_restores_orig_generation_and_cleans_up(self):
+        from forge_h3 import detail, video_hires
+
+        prompts = ["beat A", "beat B"]
+        wins, source = _make_windows(2, prompts=prompts)
+        engine, _, _, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+        orig_gen = engine.generation
+        orig_gen.skip_video_decode = True
+        orig_gen.skip_audio_decode = True
+
+        class _ChunkInterruptSampler:
+            def sample_img2img(self, *_a, **_k):
+                # Trigger interrupt mid-chunk 0 after _refine_video_chunked replaced engine.generation with chunk 0.
+                fake_shared.state.interrupted = True
+                return torch.zeros((1, 1, 1, 1))
+
+        stubs, fake_shared, events, _unloads = self._make_runtime_patches(_ChunkInterruptSampler())
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        vh = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            sd_model=engine,
+            sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None),
+            cfg_scale=1.0,
+            prompt=prompts[0],
+            negative_prompt="",
+            h3_video_hires_windows=wins,
+            h3_video_hires_prompts=prompts,
+            h3_video_hires_decoupled=True,
+        )
+        video_hires.install_from_latent_sampler(
+            p, req, vh,
+            source_state=source,
+            win0=wins[0],
+            upscaler_path="u.safetensors",
+            regen_lora=None,
+            seed=100,
+            setup_attention_fn=lambda _p: None,
+            reserve_video_fn=lambda _p: None,
+            base_unet=engine.forge_objects.unet,
+        )
+
+        init_ref = torch.zeros(1, 1, 1, 16)
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch.object(video_hires, "max_refine_latent_frames", return_value=7),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="cond_b"),
+        ):
+            out = p.sampler.sample(p, init_ref, "cond_a", "uc")
+
+        self.assertEqual(tuple(out.shape), tuple(init_ref.shape))
+        self.assertIs(engine.generation, orig_gen)
+        self.assertTrue(engine.generation.skip_video_decode)
+        self.assertTrue(engine.generation.skip_audio_decode)
+        self.assertFalse(p.h3_video_hires_decoupled)
+        self.assertIsNone(p.h3_video_hires_upscaled_source)
+        self.assertIsNone(p.h3_video_hires_regen_unet)
+        end_flags = [val for kind, val in events if kind == "end_sampling"]
+        self.assertIn(True, end_flags)
+
+    def test_spot_repair_armed_disables_decoupled_eligibility(self):
+        from forge_h3 import integration, video_hires
+
+        wins, source = _make_windows(2)
+        engine, _, _, _, _ = _build_decoupled_engine()
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_desmear=None,
+            h3_desmear_model=None,
+            h3_spot_repair_job=None,
+        )
+        self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
+        p.h3_spot_repair_job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="repair"))
+        self.assertFalse(integration._is_from_latent_decoupled_eligible(p, req, engine))
+        p.h3_spot_repair_job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="bridge_bg_lock"))
+        self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -588,6 +588,7 @@ class StreamingVideoWriter:
         *,
         sample_rate: int = SAMPLE_RATE,
         metadata: dict[str, str] | str | None = None,
+        infotext: str | None = None,
     ) -> str:
         """Close the video pipe and perform a fast `-c:v copy` mux with optional AAC audio, `+faststart`, and metadata."""
         if self._closed or self._aborted:
@@ -644,8 +645,12 @@ class StreamingVideoWriter:
                 if isinstance(metadata, dict):
                     for key, val in metadata.items():
                         mux_cmd += ["-metadata", f"{key}={val}"]
+                    if infotext is not None and "comment" not in metadata:
+                        mux_cmd += ["-metadata", f"comment={infotext}"]
                 elif isinstance(metadata, str):
                     mux_cmd += ["-metadata", f"comment={metadata}"]
+                elif infotext is not None:
+                    mux_cmd += ["-metadata", f"comment={infotext}"]
                 mux_cmd.append(str(muxed))
 
                 try:

@@ -302,12 +302,143 @@ def extract_captured_call(call: dict):
     return is_img2img, orig_args, orig_kwargs, orig_x, orig_c, orig_uc, image_cond
 
 
-def run_continuation_windows(p, request, continuation, engine, first_frames, first_audio,
-                             first_video_latent, first_audio_latent, checkpoint_path,
-                             prev_video_path: str = "", prev_total_frames: int = 0,
-                             *, set_sparse_attention, reserve_video=None):
+FULL_CHECKPOINT_INTERVAL = 4
+
+
+def _is_valid_uint8_frames(frames) -> bool:
+    import numpy as np
+
+    return (
+        isinstance(frames, np.ndarray)
+        and frames.ndim == 4
+        and frames.shape[0] > 0
+        and frames.shape[1] > 0
+        and frames.shape[2] > 0
+        and frames.shape[1] % 2 == 0
+        and frames.shape[2] % 2 == 0
+        and frames.shape[3] == 3
+        and frames.dtype == np.uint8
+    )
+
+
+def _use_relative_paths() -> bool:
+    try:
+        from modules import shared
+
+        return bool(getattr(shared.opts, "h3_relative_paths", True))
+    except Exception:
+        return True
+
+
+def _append_window_audio(acc_audio, win_audio, overlap_frames: int, crossfade_frames: int):
+    if acc_audio is None or win_audio is None:
+        return None
+    overlap_samples, blend_samples = extend._audio_blend_counts(overlap_frames, crossfade_frames)
+    return extend.blend_audio_append(acc_audio, win_audio, overlap_samples, blend_samples)
+
+
+class _ForwardFrameBlender:
+    """Incrementally blend forward continuation windows with O(seam_keep) RAM, bit-exact with extend.blend_video_append."""
+
+    def __init__(self, emit_fn, *, overlap_frames: int, crossfade_frames: int):
+        self._emit_fn = emit_fn
+        self._overlap_frames = int(overlap_frames)
+        self._crossfade_frames = max(0, int(crossfade_frames))
+        self._seam_keep = max(0, min(self._crossfade_frames, self._overlap_frames))
+        self._pending_tail = None
+        self.frame_shape: tuple[int, ...] | None = None
+        self.preview_frame = None
+        self.total_frames: int = 0
+        self.emitted_frames: int = 0
+
+    def _emit(self, chunk) -> None:
+        if len(chunk) > 0:
+            self._emit_fn(chunk)
+            self.emitted_frames += len(chunk)
+
+    def push_first(self, first_frames) -> None:
+        if first_frames.ndim != 4:
+            raise H3Error("Cannot stitch H3 continuation windows with mismatched frame shapes.")
+        self.frame_shape = tuple(first_frames.shape[1:])
+        self.preview_frame = first_frames[:1].copy()
+        self.total_frames = len(first_frames)
+        if self._seam_keep == 0:
+            self._emit(first_frames)
+            self._pending_tail = None
+        else:
+            emit_n = max(0, len(first_frames) - self._seam_keep)
+            if emit_n > 0:
+                self._emit(first_frames[:emit_n])
+            self._pending_tail = first_frames[emit_n:].copy()
+
+    def push_next(self, next_frames) -> None:
+        if next_frames.ndim != 4 or tuple(next_frames.shape[1:]) != self.frame_shape:
+            raise H3Error("Cannot stitch H3 continuation windows with mismatched frame shapes.")
+        ov = self._overlap_frames
+        if ov < 0 or ov >= len(next_frames):
+            raise H3Error(f"Invalid overlap ({ov}) for window with {len(next_frames)} frames.")
+        tail_new = next_frames[ov:]
+        seam_keep = self._seam_keep
+        blend = len(self._pending_tail) if self._pending_tail is not None else 0
+
+        blended_seam = (
+            extend._mix_video_seam(self._pending_tail, next_frames[ov - blend : ov])
+            if blend > 0
+            else None
+        )
+        if seam_keep == 0:
+            self._emit(tail_new)
+            self._pending_tail = None
+        elif len(tail_new) >= seam_keep:
+            if blended_seam is not None:
+                self._emit(blended_seam)
+            body_end = len(tail_new) - seam_keep
+            if body_end > 0:
+                self._emit(tail_new[:body_end])
+            self._pending_tail = tail_new[body_end:].copy()
+        else:
+            import numpy as np
+
+            combined = (
+                np.concatenate([blended_seam, tail_new], axis=0)
+                if blended_seam is not None
+                else tail_new
+            )
+            emit_n = max(0, len(combined) - seam_keep)
+            if emit_n > 0:
+                self._emit(combined[:emit_n])
+            self._pending_tail = combined[emit_n:].copy()
+        self.total_frames += len(tail_new)
+
+    def flush(self) -> None:
+        if self._pending_tail is not None and len(self._pending_tail) > 0:
+            self._emit(self._pending_tail)
+        self._pending_tail = None
+
+
+def run_continuation_windows(
+    p,
+    request,
+    continuation,
+    engine,
+    first_frames,
+    first_audio,
+    first_video_latent,
+    first_audio_latent,
+    checkpoint_path,
+    prev_video_path: str = "",
+    prev_total_frames: int = 0,
+    *,
+    set_sparse_attention,
+    reserve_video=None,
+    stream_output_path: Path | str | None = None,
+    stream_ffmpeg: str = "",
+    stream_infotext: str = "",
+    stream_fps: int = FPS,
+    stream_result: dict | None = None,
+):
     """Chain Windows 2..N in-memory using clean-latent tails, saving a checkpoint after every window."""
-    from . import video_hires
+    from . import media, video_hires
     from .native import patches
 
     call = getattr(p, "h3_continuation_sample_call", None)
@@ -316,6 +447,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
     prompts = extend.parse_window_prompts(p.prompt, continuation.window_prompts, continuation.windows)
     base_seed = int(engine.generation.seed)
     acc_frames, acc_audio = first_frames, first_audio
+    acc_frame_count = len(first_frames) if first_frames is not None else 0
     last_video_latent, last_audio_latent = first_video_latent, first_audio_latent
     full_video_latent = (
         first_video_latent.detach().cpu().float().contiguous() if first_video_latent is not None else None
@@ -419,18 +551,70 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
         if (desmear_cfg is not None and desmear_cfg.active and desmear_model_path)
         else 1
     )
-    # Save Window 1 immediately so progress survives any interruption or OOM in later windows.
-    if last_video_latent is not None:
-        extend.save_single_window_checkpoint(
-            checkpoint_path, last_video_latent, last_audio_latent,
-            width=request.width, height=request.height,
-            prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
-            frames=request.frames, previous_video=prev_video_path, window_index=base_window_index + 1,
-            total_frames=prev_total_frames + max(0, len(acc_frames) // fps_mult - (continuation.overlap_frames if cont_source else 0)),
-            direction=continuation.direction,
+
+    can_stream = bool(
+        stream_output_path is not None
+        and str(stream_output_path).strip()
+        and cont_source is None
+        and not continuation.is_backward
+        and not continuation.is_bridge
+        and not getattr(p, "h3_upscale", None)
+        and _is_valid_uint8_frames(first_frames)
+    )
+    out_fps = max(1, int(stream_fps or FPS))
+    save_full_enabled = bool(getattr(continuation, "save_full_latent", True))
+    stream_target: Path | None = Path(stream_output_path) if can_stream else None
+    writer: media.StreamingVideoWriter | None = None
+    stream_blender: _ForwardFrameBlender | None = None
+    non_stream_blender: _ForwardFrameBlender | None = None
+    non_stream_chunks: list = []
+    stream_wrote_video = False
+    stream_written_frames = 0
+    wrote_final_full = False
+    last_full_saved_completed = 0
+    last_full_saved_prev_video: str | None = None
+    last_running_total = prev_total_frames + max(
+        0, acc_frame_count // fps_mult - (continuation.overlap_frames if cont_source else 0)
+    )
+    p.h3_continuation_wrote_final_full = False
+    stream_full_prev_video = (
+        extend.portable_video_path(
+            stream_target,
+            base_dir=Path(full_checkpoint_path).parent,
+            relative=_use_relative_paths(),
         )
+        if stream_target is not None
+        else prev_video_path
+    )
 
     try:
+        if can_stream and stream_target is not None:
+            writer = media.StreamingVideoWriter(
+                fps=out_fps,
+                ffmpeg=stream_ffmpeg,
+                scratch_parent=stream_target.resolve().parent,
+            )
+            stream_blender = _ForwardFrameBlender(
+                writer.write_frames,
+                overlap_frames=continuation.overlap_frames * fps_mult,
+                crossfade_frames=continuation.crossfade_frames * fps_mult,
+            )
+            stream_blender.push_first(first_frames)
+            acc_frames = stream_blender.preview_frame
+            acc_frame_count = stream_blender.total_frames
+            first_frames = None
+
+        # Save Window 1 immediately so progress survives any interruption or OOM in later windows.
+        if last_video_latent is not None:
+            extend.save_single_window_checkpoint(
+                checkpoint_path, last_video_latent, last_audio_latent,
+                width=request.width, height=request.height,
+                prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
+                frames=request.frames, previous_video=prev_video_path, window_index=base_window_index + 1,
+                total_frames=last_running_total,
+                direction=continuation.direction,
+            )
+
         for idx in range(1, continuation.windows):
             if is_interrupted():
                 was_interrupted = True
@@ -596,13 +780,39 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                 break
             win_frames = frames_to_uint8(gen.frames)
             win_audio = waveform_to_numpy(gen.waveform) if request.include_audio else None
-            blend_fn = extend.prepend_window if is_backward else extend.append_window
-            acc_frames, acc_audio = blend_fn(
-                acc_frames, acc_audio, win_frames, win_audio,
-                overlap_frames=continuation.overlap_frames,
-                crossfade_frames=continuation.crossfade_frames,
-                fps_multiplier=fps_mult,
-            )
+            gen.frames = None
+            gen.waveform = None
+            gen.pinned_audio = None
+            if stream_blender is not None:
+                stream_blender.push_next(win_frames)
+                acc_frame_count = stream_blender.total_frames
+                acc_audio = _append_window_audio(
+                    acc_audio, win_audio, continuation.overlap_frames, continuation.crossfade_frames
+                )
+            elif not is_backward and (non_stream_blender is not None or _is_valid_uint8_frames(acc_frames)):
+                if non_stream_blender is None:
+                    non_stream_blender = _ForwardFrameBlender(
+                        lambda chunk: non_stream_chunks.append(chunk.copy()),
+                        overlap_frames=continuation.overlap_frames * fps_mult,
+                        crossfade_frames=continuation.crossfade_frames * fps_mult,
+                    )
+                    non_stream_blender.push_first(acc_frames)
+                    acc_frames = None
+                    first_frames = None
+                non_stream_blender.push_next(win_frames)
+                acc_frame_count = non_stream_blender.total_frames
+                acc_audio = _append_window_audio(
+                    acc_audio, win_audio, continuation.overlap_frames, continuation.crossfade_frames
+                )
+            else:
+                blend_fn = extend.prepend_window if is_backward else extend.append_window
+                acc_frames, acc_audio = blend_fn(
+                    acc_frames, acc_audio, win_frames, win_audio,
+                    overlap_frames=continuation.overlap_frames,
+                    crossfade_frames=continuation.crossfade_frames,
+                    fps_multiplier=fps_mult,
+                )
+                acc_frame_count = len(acc_frames)
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             completed += 1
             # Release per-window intermediates before the next window loads models.
@@ -613,9 +823,6 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             p_win = None
             win_frames = None
             win_audio = None
-            gen.frames = None
-            gen.waveform = None
-            gen.pinned_audio = None
             try:
                 import torch as _torch
 
@@ -642,24 +849,89 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
                     if (continuation.is_bridge and is_last and deferred_end_head is not None)
                     else 0
                 )
-                running_total = prev_total_frames + max(
-                    0, len(acc_frames) // fps_mult - (continuation.overlap_frames if cont_source else 0) - trailing_ov
+                last_running_total = prev_total_frames + max(
+                    0, acc_frame_count // fps_mult - (continuation.overlap_frames if cont_source else 0) - trailing_ov
                 )
                 extend.save_single_window_checkpoint(
                     checkpoint_path, last_video_latent, last_audio_latent,
                     width=request.width, height=request.height,
                     prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
                     frames=request.frames, previous_video=prev_video_path,
-                    window_index=base_window_index + completed, total_frames=running_total,
+                    window_index=base_window_index + completed, total_frames=last_running_total,
                     direction=continuation.direction,
                 )
-                if getattr(continuation, "save_full_latent", True) and full_video_latent is not None and completed > 1:
+                if (
+                    save_full_enabled
+                    and full_video_latent is not None
+                    and completed > 1
+                    and not is_last
+                    and completed % FULL_CHECKPOINT_INTERVAL == 0
+                ):
                     extend.save_full_clip_checkpoint(
                         full_checkpoint_path, full_video_latent, full_audio_latent,
                         width=request.width, height=request.height, seed=win_seed,
-                        window_specs=window_specs, previous_video=prev_video_path,
-                        window_index=base_window_index + completed, total_frames=running_total,
+                        window_specs=window_specs, previous_video=stream_full_prev_video,
+                        window_index=base_window_index + completed, total_frames=last_running_total,
                     )
+                    last_full_saved_completed = completed
+                    last_full_saved_prev_video = stream_full_prev_video
+
+        if non_stream_blender is not None:
+            import numpy as np
+
+            non_stream_blender.flush()
+            acc_frames = (
+                non_stream_chunks[0]
+                if len(non_stream_chunks) == 1
+                else np.concatenate(non_stream_chunks, axis=0)
+            )
+            non_stream_chunks.clear()
+
+        if stream_blender is not None and writer is not None and stream_target is not None:
+            stream_blender.flush()
+            writer.finalize(
+                stream_target,
+                audio=acc_audio,
+                sample_rate=SAMPLE_RATE,
+                metadata=stream_infotext,
+            )
+            stream_wrote_video = True
+            stream_written_frames = int(getattr(writer, "frame_count", 0) or stream_blender.emitted_frames)
+
+        if save_full_enabled and full_video_latent is not None and completed > 1:
+            desired_full_prev_video = stream_full_prev_video if stream_wrote_video else prev_video_path
+            if (
+                last_full_saved_completed != completed
+                or last_full_saved_prev_video != desired_full_prev_video
+            ):
+                extend.save_full_clip_checkpoint(
+                    full_checkpoint_path, full_video_latent, full_audio_latent,
+                    width=request.width, height=request.height, seed=base_seed + completed - 1,
+                    window_specs=window_specs, previous_video=desired_full_prev_video,
+                    window_index=base_window_index + completed, total_frames=last_running_total,
+                )
+                last_full_saved_completed = completed
+                last_full_saved_prev_video = desired_full_prev_video
+            wrote_final_full = bool(stream_wrote_video and last_full_saved_completed == completed)
+    except BaseException:
+        if writer is not None and not stream_wrote_video:
+            writer.abort()
+        if (
+            save_full_enabled
+            and full_video_latent is not None
+            and completed > 1
+            and last_full_saved_completed != completed
+        ):
+            try:
+                extend.save_full_clip_checkpoint(
+                    full_checkpoint_path, full_video_latent, full_audio_latent,
+                    width=request.width, height=request.height, seed=base_seed + completed - 1,
+                    window_specs=window_specs, previous_video=prev_video_path,
+                    window_index=base_window_index + completed, total_frames=last_running_total,
+                )
+            except Exception:
+                pass
+        raise
     finally:
         p.prompt = orig_prompt
         p.seeds = orig_seeds
@@ -681,6 +953,16 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             pass
 
     p.h3_continuation_full_result = (full_video_latent, full_audio_latent, window_specs)
+    p.h3_continuation_wrote_final_full = wrote_final_full
+    if stream_result is not None:
+        if stream_wrote_video and stream_target is not None:
+            stream_result["wrote_video"] = True
+            stream_result["output_path"] = stream_target
+            stream_result["total_frames"] = int(stream_written_frames)
+            stream_result["wrote_final_full"] = bool(wrote_final_full)
+        else:
+            stream_result["wrote_video"] = False
+            stream_result["wrote_final_full"] = False
     return (acc_frames, acc_audio, last_video_latent, last_audio_latent,
             completed, base_seed + completed - 1, was_interrupted)
 

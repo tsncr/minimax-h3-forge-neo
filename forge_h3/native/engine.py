@@ -712,6 +712,38 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     generation.video_latent = video.detach().cpu().float()
                 generation.audio_latent = None
 
+            if getattr(generation, "skip_video_decode", False):
+                generation.frames = None
+                has_audio_stream = (
+                    generation.shapes.video[2] > 1
+                    and len(generation.shapes.audio) >= 4
+                    and generation.shapes.audio[-1] > 0
+                )
+                if has_audio_stream:
+                    if capture and not skip_capture:
+                        generation.audio_latent = audio.detach().cpu().float()
+                    if getattr(generation, "skip_audio_decode", False) or self.audio_vae is None:
+                        generation.waveform = None
+                    else:
+                        def _decode_audio_only():
+                            with oom_diag.phase("audio_vae_decode"):
+                                return self.audio_vae.first_stage_model.decode(
+                                    audio.to(self.audio_vae.device, torch.float32)
+                                )
+
+                        waveform = oom_recovery.run_vae_decode(
+                            "audio_vae_decode",
+                            self.audio_vae.patcher,
+                            AUDIO_DECODE_MEMORY,
+                            _decode_audio_only,
+                            allow_tile_cap=False,
+                            mm=memory_management,
+                        )
+                        generation.waveform = waveform[0].float().cpu()
+                elif getattr(generation, "skip_audio_decode", False):
+                    generation.waveform = None
+                return torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+
             hold_map = getattr(generation, "hold_map", None)
             fps_mult = max(1, int(getattr(generation, "output_fps_multiplier", 1) or 1))
             starts = None

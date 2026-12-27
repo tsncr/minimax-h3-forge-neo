@@ -537,6 +537,11 @@ def _reset_h3_processing_state(p, attention_mode, veda_options) -> None:
     p.h3_video_hires_source = None
     p.h3_video_hires_windows = None
     p.h3_video_hires_prompts = None
+    p.h3_video_hires_decoupled = False
+    p.h3_video_hires_upscaled_source = None
+    p.h3_video_hires_regen_unet = None
+    p.h3_video_hires_cond_cache = None
+    p.h3_video_hires_uc_cache = None
     p.h3_desmear = None
     p.h3_desmear_model = None
     p.h3_spot_repair_job = None
@@ -1210,6 +1215,11 @@ def before_sampling(p, noise):
     _use_pi_h3(p, request)
     _use_better_sound(p, request)
     _note_pdd(p)
+    vh_decoupled = _is_from_latent_decoupled_eligible(p, request, engine)
+    p.h3_video_hires_decoupled = vh_decoupled
+    if vh_decoupled and getattr(engine, "generation", None) is not None:
+        engine.generation.skip_video_decode = True
+        engine.generation.skip_audio_decode = True
     # Forge made p.rng for an image latent; the samplers that add noise on the way (ancestral, SDE, res_multistep)
     # draw from it too, so it has to give the packed shape
     p.rng = rng.ImageRNG(shape, p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength,
@@ -1225,6 +1235,33 @@ def before_sampling(p, noise):
         # img2img samples from init_latent at full denoise; the packed start is pure noise
         p.init_latent = torch.zeros_like(p.modified_noise)
     patches.begin_sampling()
+
+
+def _is_from_latent_decoupled_eligible(p, request, engine) -> bool:
+    """Return True when multi-window `From latent` can run the 4-phase decoupled pipeline (skipping Window 1 VAE)."""
+    sr_job = getattr(p, "h3_spot_repair_job", None)
+    if getattr(getattr(sr_job, "spec", None), "mode", None) == "repair":
+        return False
+    vh = getattr(p, "h3_video_hires", None)
+    vh_windows = getattr(p, "h3_video_hires_windows", None) or ()
+    if vh is None or not vh.is_from_latent or len(vh_windows) <= 1:
+        return False
+    if request.output != "Video":
+        return False
+    desmear = getattr(p, "h3_desmear", None)
+    desmear_model = getattr(p, "h3_desmear_model", None)
+    if desmear is not None and desmear.active and desmear_model:
+        return False
+    if getattr(engine, "better_sound", False) or getattr(vh, "better_sound", False):
+        return False
+    source_state = getattr(p, "h3_video_hires_source", None)
+    if source_state is None or getattr(source_state, "video_latent", None) is None:
+        return False
+    video_vae = getattr(getattr(engine, "forge_objects", None), "vae", None)
+    return bool(
+        video_vae is not None
+        and callable(getattr(getattr(video_vae, "first_stage_model", None), "decode", None))
+    )
 
 
 PDMD_SAMPLERS = ("Euler", "LCM", "H3-Image LCM")
@@ -1432,15 +1469,18 @@ def _reserve_low_rank(p):
     The update goes in pieces of a fixed size, which is reserved here with Forge's own estimate."""
     from .native import lora
     engine = p.sd_model
-    reserved = lora.reserve_bytes(engine.forge_objects.unet)
-    if not reserved:
-        return
     orig_unet = engine.forge_objects.unet
+    reserved = int(lora.reserve_bytes(orig_unet) or 0)
+    prev_lr = int(getattr(orig_unet, "_h3_low_rank_reserve", 0) or 0)
+    delta = reserved - prev_lr
+    if delta <= 0:
+        return
     unet = orig_unet.clone()
     prev_video = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
     if prev_video:
         unet._h3_video_reserve = prev_video
-    unet.add_extra_preserved_memory_during_sampling(reserved)
+    unet._h3_low_rank_reserve = reserved
+    unet.add_extra_preserved_memory_during_sampling(delta)
     engine.forge_objects.unet = unet
 
 
@@ -1499,6 +1539,9 @@ def _reserve_video(p):
         unet = orig_unet.clone()
         unet.add_extra_preserved_memory_during_sampling(delta)
         unet._h3_video_reserve = extra
+        prev_lr = int(getattr(orig_unet, "_h3_low_rank_reserve", 0) or 0)
+        if prev_lr:
+            unet._h3_low_rank_reserve = prev_lr
         forge_objects.unet = unet
 
 
@@ -1551,14 +1594,29 @@ def _set_sparse_attention(p):
 
 def _run_continuation_windows(p, request, continuation, engine, first_frames, first_audio,
                               first_video_latent, first_audio_latent, checkpoint_path,
-                              prev_video_path: str = "", prev_total_frames: int = 0):
+                              prev_video_path: str = "", prev_total_frames: int = 0,
+                              *, stream_output_path: Path | None = None,
+                              stream_ffmpeg: str = "", stream_infotext: str = "",
+                              stream_fps: int = FPS, stream_result: dict | None = None):
     """Chain Windows 2..N in-memory using clean-latent tails, saving a checkpoint after every window."""
+    extra_kw = {}
+    if stream_output_path is not None and video_hires._accepts_kwarg(
+        continuation_runner.run_continuation_windows, "stream_output_path"
+    ):
+        extra_kw.update(
+            stream_output_path=stream_output_path,
+            stream_ffmpeg=stream_ffmpeg,
+            stream_infotext=stream_infotext,
+            stream_fps=stream_fps,
+            stream_result=stream_result,
+        )
     return continuation_runner.run_continuation_windows(
         p, request, continuation, engine, first_frames, first_audio,
         first_video_latent, first_audio_latent, checkpoint_path,
         prev_video_path=prev_video_path, prev_total_frames=prev_total_frames,
         set_sparse_attention=_set_sparse_attention,
         reserve_video=_reserve_video,
+        **extra_kw,
     )
 
 
@@ -1572,7 +1630,7 @@ def after_sampling(p):
     if getattr(p, "h3_request", None) is not None:
         _clear_bridge_bg_lock(p)
         _finish_veda(p)
-        patches.end_sampling()
+        video_hires._end_sampling(patches, evict_lora=not getattr(p, "h3_video_hires_decoupled", False))
 
 
 def _h3_video_currently_active() -> bool:
@@ -1666,20 +1724,28 @@ def postprocess(p, processed):
     if request is None:
         return
     from .native import patches
-    patches.end_sampling()
+    decoupled = bool(getattr(p, "h3_video_hires_decoupled", False))
+    video_hires._end_sampling(patches, evict_lora=not decoupled)
     _restore_continuation_sampler(p)
     p.h3_draft = None
     engine = p.sd_model
     generation = getattr(engine, "generation", None)
     from modules import shared
     try:
-        if request.output != "Video" or generation is None or generation.frames is None:
+        decoupled_ready = bool(
+            generation is not None
+            and getattr(generation, "skip_video_decode", False)
+            and getattr(generation, "video_latent", None) is not None
+        )
+        if request.output != "Video" or generation is None or (generation.frames is None and not decoupled_ready):
             return
         if shared.state.interrupted or shared.state.skipped:
             processed.comments += "H3 video not written: the generation was interrupted\n"
             return
         _write_video(p, processed, request, generation)
     finally:
+        if decoupled:
+            video_hires._end_sampling(patches, evict_lora=True)
         _clear_bridge_bg_lock(p)
         _finish_veda(p)
         _restore_continuation_sampler(p)
@@ -1698,6 +1764,11 @@ def postprocess(p, processed):
         p.h3_video_hires_source = None
         p.h3_video_hires_windows = None
         p.h3_video_hires_prompts = None
+        p.h3_video_hires_decoupled = False
+        p.h3_video_hires_upscaled_source = None
+        p.h3_video_hires_regen_unet = None
+        p.h3_video_hires_cond_cache = None
+        p.h3_video_hires_uc_cache = None
         p.h3_desmear = None
         p.h3_desmear_model = None
         p.h3_spot_repair_job = None
@@ -1753,6 +1824,7 @@ def _finalize_continuation_checkpoints(
     full_window_specs,
     relative_paths: bool = True,
     video_roots=(),
+    wrote_final_full: bool = False,
 ) -> tuple[str, str]:
     """Save the trailing .h3cont checkpoint and optional combined .h3full checkpoint."""
     ckpt_prev_video = extend.portable_video_path(
@@ -1804,56 +1876,67 @@ def _finalize_continuation_checkpoints(
 
     saved_full_latent = ""
     if continuation is not None and continuation.save_latent and continuation.save_full_latent:
-        if full_video_latent is not None and full_window_specs:
-            combined_v = full_video_latent
-            combined_a = full_audio_latent
-            combined_specs = [dict(item) for item in full_window_specs]
-        elif last_video_latent is not None:
-            combined_v = last_video_latent
-            combined_a = last_audio_latent
-            combined_specs = [
-                extend.window_spec_entry(
-                    0, int(last_video_latent.shape[2]),
-                    overlap_frames=0, prompt=p.prompt, seed=generation.seed,
-                )
-            ]
+        can_skip_full = (
+            wrote_final_full
+            and cont_source is None
+            and not stitched_prev
+            and not stitched_end
+            and Path(full_checkpoint_path).is_file()
+        )
+        if can_skip_full:
+            saved_full_latent = str(Path(full_checkpoint_path).resolve())
+            processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
         else:
-            combined_v = combined_a = None
-            combined_specs = []
-        if combined_v is not None:
-            if (
-                cont_source is not None
-                and continuation.stitch_previous
-                and (cont_source.width, cont_source.height) == (request.width, request.height)
-            ):
-                src_specs = extend.source_window_specs(cont_source)
-                combined_v, combined_a, combined_specs = extend.stitch_latent_and_specs(
-                    combined_v, combined_a, combined_specs,
-                    cont_source.video_latent, cont_source.audio_latent, src_specs,
-                    overlap_frames=continuation.overlap_frames,
-                    prepend=not continuation.is_backward,
-                )
-            if (
-                stitched_end
-                and end_source is not None
-                and (end_source.width, end_source.height) == (request.width, request.height)
-            ):
-                end_specs = extend.source_window_specs(end_source)
-                combined_v, combined_a, combined_specs = extend.stitch_latent_and_specs(
-                    combined_v, combined_a, combined_specs,
-                    end_source.video_latent, end_source.audio_latent, end_specs,
-                    overlap_frames=continuation.overlap_frames,
-                    prepend=False,
-                )
-            if len(combined_specs) > 1 or completed_windows > 1 or bool(stitched_prev) or bool(stitched_end):
-                saved_full_latent = extend.save_full_clip_checkpoint(
-                    full_checkpoint_path, combined_v, combined_a,
-                    width=request.width, height=request.height,
-                    seed=last_seed, window_specs=combined_specs,
-                    previous_video=full_prev_video,
-                    window_index=saved_window_index, total_frames=total_frames,
-                )
-                processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
+            if full_video_latent is not None and full_window_specs:
+                combined_v = full_video_latent
+                combined_a = full_audio_latent
+                combined_specs = [dict(item) for item in full_window_specs]
+            elif last_video_latent is not None:
+                combined_v = last_video_latent
+                combined_a = last_audio_latent
+                combined_specs = [
+                    extend.window_spec_entry(
+                        0, int(last_video_latent.shape[2]),
+                        overlap_frames=0, prompt=p.prompt, seed=generation.seed,
+                    )
+                ]
+            else:
+                combined_v = combined_a = None
+                combined_specs = []
+            if combined_v is not None:
+                if (
+                    cont_source is not None
+                    and continuation.stitch_previous
+                    and (cont_source.width, cont_source.height) == (request.width, request.height)
+                ):
+                    src_specs = extend.source_window_specs(cont_source)
+                    combined_v, combined_a, combined_specs = extend.stitch_latent_and_specs(
+                        combined_v, combined_a, combined_specs,
+                        cont_source.video_latent, cont_source.audio_latent, src_specs,
+                        overlap_frames=continuation.overlap_frames,
+                        prepend=not continuation.is_backward,
+                    )
+                if (
+                    stitched_end
+                    and end_source is not None
+                    and (end_source.width, end_source.height) == (request.width, request.height)
+                ):
+                    end_specs = extend.source_window_specs(end_source)
+                    combined_v, combined_a, combined_specs = extend.stitch_latent_and_specs(
+                        combined_v, combined_a, combined_specs,
+                        end_source.video_latent, end_source.audio_latent, end_specs,
+                        overlap_frames=continuation.overlap_frames,
+                        prepend=False,
+                    )
+                if len(combined_specs) > 1 or completed_windows > 1 or bool(stitched_prev) or bool(stitched_end):
+                    saved_full_latent = extend.save_full_clip_checkpoint(
+                        full_checkpoint_path, combined_v, combined_a,
+                        width=request.width, height=request.height,
+                        seed=last_seed, window_specs=combined_specs,
+                        previous_video=full_prev_video,
+                        window_index=saved_window_index, total_frames=total_frames,
+                    )
+                    processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
 
     if saved_latent:
         recent_latents.record_saved(saved_latent, is_full=False)
@@ -1884,6 +1967,7 @@ def _write_video_sidecar(
     export_fps: int = FPS,
     relative_paths: bool = True,
     video_roots=(),
+    segment_frames: int | None = None,
 ) -> Path:
     """Write the JSON metadata sidecar next to an exported H3 MP4."""
     sidecar_path = Path(output).with_suffix(".json")
@@ -1914,7 +1998,12 @@ def _write_video_sidecar(
             allowed_roots=video_roots,
             relative=relative_paths,
         )
-        sidecar.update(extend.metadata_sidecar_text(stored_prev, len(export_frames) // fps_mult, total_frames,
+        eff_seg_frames = (
+            int(segment_frames)
+            if segment_frames is not None
+            else (len(export_frames) // fps_mult if export_frames is not None else int(total_frames))
+        )
+        sidecar.update(extend.metadata_sidecar_text(stored_prev, eff_seg_frames, total_frames,
                                                     saved_window_index, direction=side_dir, end_video=stored_end))
     if getattr(p, "h3_frame_instruction", False):
         sidecar["frame_instruction"] = frame_line.line(p.prompt, request.first_frame, request.last_frame, request.frames)
@@ -1939,8 +2028,8 @@ def _write_video(p, processed, request, generation):
     ffmpeg = getattr(shared.opts, "h3_ffmpeg_path", "")
     embed_meta = embed_mp4_metadata(shared.opts)
     relative_paths = use_relative_paths(shared.opts)
-    # [T, H, W, 3] uint8, the form FFmpeg reads
-    frames = _frames_to_uint8(generation.frames)
+    # [T, H, W, 3] uint8, the form FFmpeg reads (None when Window 1 skipped VAE decode in decoupled mode).
+    frames = _frames_to_uint8(generation.frames) if generation.frames is not None else None
     generation.frames = None
     soundtrack = getattr(p, "h3_soundtrack", None)
     audio = None
@@ -1982,8 +2071,11 @@ def _write_video(p, processed, request, generation):
     desmear_model = getattr(p, "h3_desmear_model", None)
     export_fps = desmear.output_fps if (desmear is not None and desmear.active and desmear_model) else FPS
     fps_mult = max(1, export_fps // FPS)
+    has_post_upscale = bool(getattr(p, "h3_upscale", None))
+    stream_result: dict = {}
     if vh is not None and vh.is_from_latent and len(vh_windows) > 1:
         upscaler_path, regen_lora = p.h3_video_hires_files
+        can_stream_vh = cont_source is None and not has_post_upscale
         (frames, audio, last_video_latent, last_audio_latent,
          full_video_latent, full_audio_latent, full_window_specs,
          completed_windows, last_seed, was_interrupted) = video_hires.run_from_latent_windows(
@@ -2009,16 +2101,53 @@ def _write_video(p, processed, request, generation):
             reserve_low_rank_fn=_reserve_low_rank,
             desmear=(desmear if (desmear is not None and desmear.active and desmear_model) else None),
             desmear_model=(desmear_model if (desmear is not None and desmear.active and desmear_model) else None),
+            stream_output_path=(target if can_stream_vh else None),
+            stream_ffmpeg=ffmpeg,
+            stream_infotext=mp4_infotext,
+            stream_fps=export_fps,
+            stream_result=stream_result,
         )
     elif continuation is not None and continuation.windows > 1:
+        can_stream_cont = (
+            cont_source is None
+            and not continuation.is_backward
+            and not continuation.is_bridge
+            and not has_post_upscale
+        )
+        cont_stream_kw = (
+            dict(
+                stream_output_path=target,
+                stream_ffmpeg=ffmpeg,
+                stream_infotext=mp4_infotext,
+                stream_fps=export_fps,
+                stream_result=stream_result,
+            )
+            if can_stream_cont
+            else {}
+        )
         (frames, audio, last_video_latent, last_audio_latent,
          completed_windows, last_seed, was_interrupted) = _run_continuation_windows(
             p, request, continuation, p.sd_model, frames, audio, last_video_latent, last_audio_latent,
             checkpoint_path, prev_video_path=stored_prev_video, prev_total_frames=prev_total_frames,
+            **cont_stream_kw,
         )
         full_res = getattr(p, "h3_continuation_full_result", None)
         if full_res is not None:
             full_video_latent, full_audio_latent, full_window_specs = full_res
+
+    # Replace the 64x64 dummy placeholder in Forge's gallery preview when decoupled mode skipped Window 1 VAE decode.
+    if (
+        getattr(p, "h3_video_hires_decoupled", False)
+        and frames is not None
+        and len(frames) > 0
+        and getattr(processed, "images", None)
+    ):
+        try:
+            from PIL import Image
+
+            processed.images[0] = Image.fromarray(frames[0])
+        except Exception:
+            pass
 
     expected_windows = (
         len(vh_windows)
@@ -2037,6 +2166,7 @@ def _write_video(p, processed, request, generation):
     # When stopped cleanly between windows, finish exporting the already-completed windows instead of discarding them.
     export_cancelled = (lambda: False) if was_interrupted else (lambda: shared.state.interrupted)
     stitched_prev = ""
+    streamed_video = bool(stream_result.get("wrote_video"))
     if continuation is not None and cont_source is not None:
         output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
             _export_and_stitch_continuation(
@@ -2047,6 +2177,12 @@ def _write_video(p, processed, request, generation):
                 fps=export_fps,
             )
         )
+    elif streamed_video:
+        export_frames = frames
+        export_audio = audio
+        output = str(stream_result["output_path"])
+        final_video_path = output
+        total_frames = int(stream_result["total_frames"]) // fps_mult
     else:
         export_frames = frames
         export_audio = audio
@@ -2091,6 +2227,7 @@ def _write_video(p, processed, request, generation):
         full_window_specs=full_window_specs,
         relative_paths=relative_paths,
         video_roots=video_roots,
+        wrote_final_full=bool(stream_result.get("wrote_final_full")),
     )
     sidecar_path = _write_video_sidecar(
         output,
@@ -2112,6 +2249,7 @@ def _write_video(p, processed, request, generation):
         export_fps=export_fps,
         relative_paths=relative_paths,
         video_roots=video_roots,
+        segment_frames=(total_frames if streamed_video else None),
     )
     processed.video_path = final_video_path
     h3_files = [final_video_path, str(sidecar_path)]
