@@ -1541,6 +1541,228 @@ class FromLatentTests(unittest.TestCase):
         self.assertEqual(len(planned_gap), 1)
         self.assertEqual((planned_gap[0].start_lat, planned_gap[0].end_lat), (0, 52))
 
+    def test_resident_token_budget_and_overlap_aware_subchunking(self):
+        from pathlib import Path
+
+        gib = 1024 ** 3
+        kmodel_bytes = 15326 * 1024 * 1024  # ~15.0 GiB W6A8
+        b_veda = video_hires.resident_video_token_budget(24 * gib, attention_mode="Veda", model_bytes=kmodel_bytes)
+        b_dense = video_hires.resident_video_token_budget(24 * gib, attention_mode="Default", model_bytes=kmodel_bytes)
+        self.assertGreater(b_veda, b_dense)
+
+        # On 12 GiB running a 15 GiB model (must offload regardless), falls back gracefully to refine_token_budget.
+        self.assertEqual(
+            video_hires.resident_video_token_budget(12 * gib, attention_mode="Veda", model_bytes=kmodel_bytes),
+            video_hires.refine_token_budget(12 * gib),
+        )
+
+        # Helper to assert H3 phase & strict overlap invariants.
+        def _assert_aligned(wins, total_lat):
+            self.assertEqual(wins[0].start_lat, 0)
+            self.assertEqual(wins[-1].end_lat, total_lat)
+            for idx, w in enumerate(wins):
+                length = w.end_lat - w.start_lat
+                self.assertEqual(w.start_lat % 5, 0)
+                self.assertEqual((length - 2) % 5, 0)
+                if idx > 0:
+                    ov = wins[idx - 1].end_lat - w.start_lat
+                    self.assertGreaterEqual(ov, 2)
+                    self.assertLess(ov, length)
+                    self.assertEqual((ov - 2) % 5, 0)
+
+        long_state = extend.ContinuationState(
+            path=Path("long.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 62, 36, 64),
+            audio_latent=None,
+            frames=extend.pixel_frames(62),
+            width=1024,
+            height=576,
+            seed=1,
+            is_full=True,
+        )
+        with patch.object(video_hires, "detect_total_vram_bytes", return_value=24 * gib):
+            # 2048x1152 Veda + 22f overlap: Win 1 = 22 lat (73f), overlap sub-windows = 17 lat (56f).
+            p_2k_veda = video_hires.plan_latent_upscale_windows(
+                long_state, 2048, 1152, overlap_frames=22, attention_mode="Veda", model_bytes=kmodel_bytes
+            )
+            _assert_aligned(p_2k_veda, 62)
+            self.assertEqual(p_2k_veda[0].frames, 73)
+            self.assertEqual(p_2k_veda[1].frames, 56)
+
+            # 1920x1088 Dense + 22f overlap: Win 1 = 17 lat (56f), overlap floor prevents shredding below 56f.
+            p_1088_dense = video_hires.plan_latent_upscale_windows(
+                long_state, 1920, 1088, overlap_frames=22, attention_mode="Default", model_bytes=kmodel_bytes
+            )
+            _assert_aligned(p_1088_dense, 62)
+            self.assertEqual(p_1088_dense[0].frames, 56)
+            self.assertEqual(p_1088_dense[1].frames, 56)
+
+            # 1536x864 Dense + 22f overlap: Win 1 = 27 lat (90f), overlap sub-windows = 22 lat (73f).
+            p_864_dense = video_hires.plan_latent_upscale_windows(
+                long_state, 1536, 864, overlap_frames=22, attention_mode="Default", model_bytes=kmodel_bytes
+            )
+            _assert_aligned(p_864_dense, 62)
+            self.assertEqual(p_864_dense[0].frames, 90)
+            self.assertEqual(p_864_dense[1].frames, 73)
+
+    def test_run_from_latent_windows_batch_encodes_unique_prompts_and_caches_repeats(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        wins = [
+            video_hires.LatentUpscaleWindow(0, 12, 39, 0, "A", 1),
+            video_hires.LatentUpscaleWindow(5, 17, 39, 22, "B", 2),
+            video_hires.LatentUpscaleWindow(10, 22, 39, 22, "C", 3),
+            video_hires.LatentUpscaleWindow(15, 27, 39, 22, "B", 4),
+        ]
+        prompts = ["A", "B", "C", "B"]
+
+        class _Engine:
+            def __init__(self):
+                self.first_frame = None
+                self.last_frame = None
+                self.guide = None
+                self.guide_latents = None
+                self.capture_latents = False
+                self.video_shift = 12.0
+                self.audio_shift = 3.0
+                self.forge_objects = types.SimpleNamespace(unet=object())
+                self.generation = types.SimpleNamespace(
+                    seed=1,
+                    shapes=types.SimpleNamespace(
+                        video=(1, 24, 12, 16, 16),
+                        video_size=24 * 12 * 16 * 16,
+                        audio=(1, 32, 2, 65),
+                        pack=lambda _v, _a: torch.zeros(1, 1, 1, 1),
+                    ),
+                    video_latent=torch.zeros(1, 24, 12, 16, 16),
+                    audio_latent=torch.zeros(1, 32, 2, 65),
+                    frames=torch.zeros(39, 3, 256, 256),
+                    waveform=torch.zeros(2, round(39 / 24 * 32000)),
+                    pinned_audio=None,
+                    audio_scale=1.0,
+                    veda=None,
+                )
+
+            def set_guide(self, g):
+                self.guide = g
+
+            def set_guide_latents(self, gl):
+                self.guide_latents = gl
+
+            def set_capture_latents(self, flag):
+                self.capture_latents = flag
+
+            def set_flow_shifts(self, v, a):
+                self.video_shift, self.audio_shift = v, a
+
+            def prepare(self, _f, _w, _h, seed):
+                self.generation.seed = seed
+                return (1, 1, 1, 1)
+
+            def decode_first_stage(self, _x):
+                self.generation.video_latent = torch.zeros(1, 24, 12, 16, 16)
+                self.generation.audio_latent = torch.zeros(1, 32, 2, 65)
+                self.generation.frames = torch.zeros(39, 3, 256, 256)
+                self.generation.waveform = torch.zeros(2, round(39 / 24 * 32000))
+
+        events: list[str] = []
+
+        class _Sampler:
+            def sample_img2img(self, _p, x, _n, cur_c, *_a, **_k):
+                events.append(f"sample:{cur_c}")
+                return x
+
+        class _RNG:
+            def __init__(self, shape, *_a, **_k):
+                self.shape = shape
+
+            def next(self):
+                return torch.zeros(self.shape)
+
+        fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
+        fake_rng = types.SimpleNamespace(ImageRNG=_RNG)
+        fake_sd_samplers = types.SimpleNamespace(create_sampler=lambda _n, _e: _Sampler())
+        fake_modules = types.SimpleNamespace(shared=fake_shared, rng=fake_rng, sd_samplers=fake_sd_samplers)
+        fake_patches = types.SimpleNamespace(begin_sampling=lambda: None, end_sampling=lambda: None)
+
+        src_state = extend.ContinuationState(
+            path=Path("full.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 27, 8, 8),
+            audio_latent=torch.zeros(1, 32, 2, 140),
+            frames=extend.pixel_frames(27),
+            width=128,
+            height=128,
+            seed=1,
+            is_full=True,
+        )
+        req = types.SimpleNamespace(width=256, height=256, frames=39, include_audio=True)
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
+        )
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt=prompts[0],
+            negative_prompt="",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 1), "cond_A", "uc"),
+                "kwargs": {},
+            },
+        )
+
+        def fake_encode(_p, _e, prompt, **_k):
+            events.append(f"encode:{prompt}")
+            return f"cond_{prompt}"
+
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "modules": fake_modules,
+                    "modules.shared": fake_shared,
+                    "modules.rng": fake_rng,
+                    "modules.sd_samplers": fake_sd_samplers,
+                    "forge_h3.native.patches": fake_patches,
+                },
+            ),
+            patch.object(
+                video_hires.detail,
+                "upscale_latent",
+                side_effect=lambda lat, h, w, _p: torch.full((lat.shape[0], lat.shape[1], lat.shape[2], h, w), 1.0),
+            ),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", side_effect=fake_encode),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            res = video_hires.run_from_latent_windows(
+                p,
+                req,
+                settings,
+                _Engine(),
+                source_state=src_state,
+                windows=wins,
+                prompts=prompts,
+                first_frames=np.zeros((39, 256, 256, 3), dtype=np.uint8),
+                first_audio=np.zeros((2, round(39 / 24 * 32000)), dtype=np.float32),
+                first_video_latent=torch.zeros(1, 24, 12, 16, 16),
+                first_audio_latent=torch.zeros(1, 32, 2, 65),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / f"out{extend.SUFFIX}",
+                full_checkpoint_path=Path(tmp) / f"out{extend.FULL_SUFFIX}",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+            )
+
+        self.assertEqual(res[7], 4)
+        # B and C encoded ONCE in a single batch before Window 2's sample; Window 4 reuses cached cond_B.
+        self.assertEqual(events, ["encode:B", "encode:C", "sample:cond_B", "sample:cond_C", "sample:cond_B"])
+
 
 if __name__ == "__main__":
     unittest.main()

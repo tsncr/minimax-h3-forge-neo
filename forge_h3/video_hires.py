@@ -72,6 +72,68 @@ def refine_token_budget(vram_bytes: int | None = None) -> int:
     return max(MIN_REFINE_VIDEO_TOKENS, min(MAX_ADAPTIVE_REFINE_VIDEO_TOKENS, tokens))
 
 
+# Empirically measured non-DiT VRAM on Forge Neo + Windows (~1.75 GiB OS/DWM/CUDA + ~2.65 GiB Forge base/reserve).
+RESIDENT_OVERHEAD_BYTES = int(4.4 * 1024 ** 3)
+NON_VIDEO_SEQUENCE_TOKENS = 1300
+_SPARSE_BYTES_PER_TOKEN = 64 * 1024
+_SPARSE_FIXED_BYTES = 1024 * 1024 * 1024
+_DENSE_BYTES_PER_TOKEN = 88 * 1024
+_DENSE_FIXED_BYTES = 1280 * 1024 * 1024
+_ASSUMED_DIT_BYTES = 15 * 1024 ** 3
+
+
+def detect_loaded_dit_bytes(engine=None) -> int | None:
+    """Return the loaded H3 DiT weight size in bytes, or None if unavailable."""
+    if engine is None:
+        try:
+            from modules import shared
+
+            engine = getattr(shared, "sd_model", None)
+        except Exception:
+            return None
+    unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
+    size_fn = getattr(unet, "model_size", None)
+    if not callable(size_fn):
+        return None
+    try:
+        size = int(size_fn())
+    except Exception:
+        return None
+    return size if size > 0 else None
+
+
+def resident_video_token_budget(
+    vram_bytes: int | None = None,
+    *,
+    attention_mode: str | None = None,
+    model_bytes: int | None = None,
+) -> int:
+    """Compute the largest video-token budget that keeps the loaded DiT resident in VRAM."""
+    vram = detect_total_vram_bytes() if vram_bytes is None else vram_bytes
+    mbytes = detect_loaded_dit_bytes() if model_bytes is None else model_bytes
+    if vram is None or vram <= 0:
+        return refine_token_budget(vram)
+    if mbytes is None or mbytes <= 0:
+        if vram >= 20 * 1024 ** 3 and attention_mode is not None:
+            mbytes = _ASSUMED_DIT_BYTES
+        else:
+            return refine_token_budget(vram)
+    overhead = min(RESIDENT_OVERHEAD_BYTES, int(vram * 0.22))
+    avail_for_sampling = int(vram) - int(mbytes) - overhead
+    mode = (attention_mode or "default").lower()
+    if "sparse" in mode or "veda" in mode:
+        bytes_per_tok = _SPARSE_BYTES_PER_TOKEN
+        fixed_bytes = _SPARSE_FIXED_BYTES
+    else:
+        bytes_per_tok = _DENSE_BYTES_PER_TOKEN
+        fixed_bytes = _DENSE_FIXED_BYTES
+    if avail_for_sampling <= fixed_bytes + 512 * 1024 * 1024:
+        return refine_token_budget(vram)
+    max_total_tok = (avail_for_sampling - fixed_bytes) // bytes_per_tok
+    video_tok = max_total_tok - NON_VIDEO_SEQUENCE_TOKENS
+    return max(MIN_REFINE_VIDEO_TOKENS, min(MAX_ADAPTIVE_REFINE_VIDEO_TOKENS, int(video_tok)))
+
+
 FROM_LATENT_FACTOR_MIN = 1.0
 FROM_LATENT_FACTOR_MAX = 4.0
 FROM_LATENT_FACTOR_STEP = 0.05
@@ -337,23 +399,34 @@ class LatentUpscaleWindow:
     source_window_index: int = 0
 
 
-def max_refine_latent_frames(target_w: int, target_h: int, token_budget: int | None = None) -> int:
-    """Maximum 5k + 2 latent frame length fitting within token_budget at target_w x target_h."""
+def max_refine_latent_frames(
+    target_w: int,
+    target_h: int,
+    token_budget: int | None = None,
+    *,
+    overlap_frames: int = 0,
+    min_latent_frames: int = 12,
+) -> int:
+    """Maximum 5k + 2 latent frame length fitting within token_budget (including overlap guide tokens)."""
     budget = refine_token_budget() if token_budget is None else int(token_budget)
     w = max(32, int(target_w or 0))
     h = max(32, int(target_h or 0))
     tokens_per_lat = max(1, (h // 32) * (w // 32))
-    raw_t = max(12, budget // tokens_per_lat)
+    ov_lat = extend.overlap_latent_t(overlap_frames) if overlap_frames > 0 else 0
+    floor_lat = max(int(min_latent_frames), ov_lat + 10) if ov_lat > 0 else int(min_latent_frames)
+    raw_t = max(floor_lat, budget // tokens_per_lat - ov_lat)
     k = max(2, (raw_t - 2) // 5)
     return 5 * k + 2
 
 
 def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frames: int, *,
-                       first_overlap_frames: int = 0, prompt: str = "", seed: int = 0,
+                       first_overlap_frames: int = 0, first_max_lat: int | None = None,
+                       prompt: str = "", seed: int = 0,
                        source_window_index: int = 0) -> list[LatentUpscaleWindow]:
-    """Split [start_lat, end_lat) into phase-aligned 5k + 2 windows each <= max_lat."""
+    """Split [start_lat, end_lat) into phase-aligned 5k + 2 windows (chunk 0 <= first_max_lat, rest <= max_lat)."""
+    eff_first_max = int(first_max_lat) if first_max_lat is not None else int(max_lat)
     span = end_lat - start_lat
-    if span <= max_lat:
+    if span <= eff_first_max:
         return [
             LatentUpscaleWindow(
                 start_lat=start_lat,
@@ -372,7 +445,8 @@ def _chunk_latent_span(start_lat: int, end_lat: int, max_lat: int, overlap_frame
     pos = start_lat
     chunk_idx = 0
     while True:
-        chunk_end = min(end_lat, pos + max_lat)
+        cap = eff_first_max if chunk_idx == 0 else max_lat
+        chunk_end = min(end_lat, pos + cap)
         length = chunk_end - pos
         if length < 2 or (length - 2) % 5 != 0:
             # Clamp back onto 5k + 2 boundary.
@@ -464,6 +538,8 @@ def plan_latent_upscale_windows(
     *,
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
     token_budget: int | None = None,
+    attention_mode: str | None = None,
+    model_bytes: int | None = None,
 ) -> list[LatentUpscaleWindow]:
     """Plan phase-aligned Stage-2 refine windows for a ContinuationState or CheckpointSummary."""
     if hasattr(source, "video_latent"):
@@ -477,7 +553,16 @@ def plan_latent_upscale_windows(
     if not _valid_stored_specs(raw_specs, total_lat):
         raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
 
-    max_lat = max_refine_latent_frames(target_w, target_h, token_budget)
+    use_resident = token_budget is None and (attention_mode is not None or model_bytes is not None)
+    if use_resident:
+        eff_budget = resident_video_token_budget(attention_mode=attention_mode, model_bytes=model_bytes)
+        sub_max_lat = max_refine_latent_frames(
+            target_w, target_h, eff_budget, overlap_frames=overlap_frames
+        )
+    else:
+        eff_budget = token_budget
+        sub_max_lat = max_refine_latent_frames(target_w, target_h, token_budget)
+
     planned: list[LatentUpscaleWindow] = []
     for idx, spec in enumerate(raw_specs):
         s_lat = int(spec["start_lat"])
@@ -490,18 +575,25 @@ def plan_latent_upscale_windows(
             if e_lat <= prev_end:
                 continue
             raw_ov_lat = prev_end - s_lat
-            max_ov_lat = min(max_lat, prev_len) - 5
+            max_ov_lat = min(sub_max_lat, prev_len) - 5
             max_ov_lat = max(2, ((max_ov_lat - 2) // 5) * 5 + 2)
             if raw_ov_lat > max_ov_lat:
                 s_lat = prev_end - max_ov_lat
             first_ov = extend.pixel_frames(prev_end - s_lat)
+        if use_resident:
+            spec_first_max_lat = max_refine_latent_frames(
+                target_w, target_h, eff_budget, overlap_frames=first_ov
+            )
+        else:
+            spec_first_max_lat = sub_max_lat
         planned.extend(
             _chunk_latent_span(
                 s_lat,
                 e_lat,
-                max_lat,
+                sub_max_lat,
                 overlap_frames,
                 first_overlap_frames=first_ov,
+                first_max_lat=spec_first_max_lat,
                 prompt=str(spec.get("prompt") or ""),
                 seed=int(spec.get("seed", source.seed)),
                 source_window_index=idx,
@@ -657,6 +749,8 @@ def format_status_line(
     start_latent_path: str = "",
     end_latent_path: str = "",
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
+    attention_mode: str | None = None,
+    model_bytes: int | None = None,
 ) -> tuple[str, list[str]]:
     """Build compact status summary and warnings for the prompt bar."""
     parts: list[str] = []
@@ -675,7 +769,14 @@ def format_status_line(
         else:
             try:
                 summary = extend.inspect_checkpoint(settings.source_latent)
-                planned = plan_latent_upscale_windows(summary, w, h, overlap_frames=overlap_frames)
+                planned = plan_latent_upscale_windows(
+                    summary,
+                    w,
+                    h,
+                    overlap_frames=overlap_frames,
+                    attention_mode=attention_mode,
+                    model_bytes=model_bytes,
+                )
                 audio_label = "audio" if summary.has_audio else "silent"
                 win_label = "1 window" if len(planned) == 1 else f"{len(planned)} windows"
                 parts.append(
@@ -749,6 +850,8 @@ def validate_from_latent_request(
     has_control: bool,
     has_guide: bool,
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
+    attention_mode: str | None = None,
+    model_bytes: int | None = None,
 ) -> tuple[extend.ContinuationState, list[LatentUpscaleWindow]]:
     """Validate `2-Stage: From latent`, load source checkpoint, and plan refine windows."""
     if has_control:
@@ -759,7 +862,12 @@ def validate_from_latent_request(
         raise H3Error("2-Stage From latent requires a .h3full.safetensors or .h3cont.safetensors file.")
     source = extend.load_checkpoint(settings.source_latent)
     planned = plan_latent_upscale_windows(
-        source, request.width, request.height, overlap_frames=overlap_frames
+        source,
+        request.width,
+        request.height,
+        overlap_frames=overlap_frames,
+        attention_mode=attention_mode,
+        model_bytes=model_bytes,
     )
     return source, planned
 
@@ -1401,6 +1509,60 @@ def run_from_latent_windows(
     prev_prompt_text = extend.strip_lora_tags(prompts[0])
     prev_has_first = engine.first_frame is not None
     prev_has_last = engine.last_frame is not None
+    neg_prompt_text = getattr(p, "negative_prompt", "")
+    cond_cache: dict[tuple[str, bool, bool], object] = {(prev_prompt_text, prev_has_first, prev_has_last): cur_c}
+    uc_cache: dict[tuple[str, bool, bool], object] = {(neg_prompt_text, prev_has_first, prev_has_last): cur_uc}
+
+    def _preencode_remaining_prompts(start_idx: int) -> None:
+        from .native import oom_recovery
+
+        missing_cond: list[tuple[str, bool, bool]] = []
+        seen_c = set(cond_cache)
+        missing_uc: list[tuple[str, bool, bool]] = []
+        seen_uc = set(uc_cache)
+        use_cfg = getattr(p, "cfg_scale", 1.0) != 1.0
+        for j in range(start_idx, len(windows)):
+            j_is_last = j == len(windows) - 1
+            j_prompt_text = extend.strip_lora_tags(prompts[j])
+            j_has_first = False
+            j_has_last = deferred_last is not None if j_is_last else False
+            ck = (j_prompt_text, j_has_first, j_has_last)
+            if ck not in seen_c:
+                seen_c.add(ck)
+                missing_cond.append(ck)
+            if use_cfg:
+                uk = (neg_prompt_text, j_has_first, j_has_last)
+                if uk not in seen_uc:
+                    seen_uc.add(uk)
+                    missing_uc.append(uk)
+        if not missing_cond and not missing_uc:
+            return
+        saved_first = engine.first_frame
+        saved_last = engine.last_frame
+        try:
+            for p_text, _w_first, w_last in missing_cond:
+                engine.first_frame = None
+                engine.last_frame = deferred_last if w_last else None
+                cond_cache[(p_text, _w_first, w_last)] = oom_recovery.run_window_stage(
+                    "text_encode",
+                    lambda pt=p_text: continuation_runner.encode_window_conditioning(p, engine, pt, negative=False),
+                )
+            for n_text, _w_first, w_last in missing_uc:
+                engine.first_frame = None
+                engine.last_frame = deferred_last if w_last else None
+                uc_cache[(n_text, _w_first, w_last)] = oom_recovery.run_window_stage(
+                    "text_encode",
+                    lambda nt=n_text: continuation_runner.encode_window_conditioning(p, engine, nt, negative=True),
+                )
+        finally:
+            engine.first_frame = saved_first
+            engine.last_frame = saved_last
+        if len(missing_cond) > 1:
+            print(
+                f"[MiniMax H3] Pre-encoded {len(missing_cond)} unique prompt(s) for remaining windows "
+                "(avoids reloading text encoder)"
+            )
+
     orig_guide = getattr(engine, "guide", None)
     base_unet = (
         engine.forge_objects.unet
@@ -1449,21 +1611,15 @@ def run_from_latent_windows(
 
             has_first = engine.first_frame is not None
             has_last = engine.last_frame is not None
-            images_changed = has_first != prev_has_first or has_last != prev_has_last
-            if win_prompt_text != prev_prompt_text or images_changed:
-                from .native import oom_recovery
-
-                cur_c = oom_recovery.run_window_stage(
-                    "text_encode",
-                    lambda: continuation_runner.encode_window_conditioning(p, engine, win_prompt_text, negative=False),
-                )
-                if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
-                    neg_text = getattr(p, "negative_prompt", "")
-                    cur_uc = oom_recovery.run_window_stage(
-                        "text_encode",
-                        lambda: continuation_runner.encode_window_conditioning(p, engine, neg_text, negative=True),
-                    )
-                prev_prompt_text, prev_has_first, prev_has_last = win_prompt_text, has_first, has_last
+            c_key = (win_prompt_text, has_first, has_last)
+            if c_key not in cond_cache:
+                _preencode_remaining_prompts(idx)
+            cur_c = cond_cache[c_key]
+            if getattr(p, "cfg_scale", 1.0) != 1.0:
+                uc_key = (neg_prompt_text, has_first, has_last)
+                if uc_key not in uc_cache:
+                    _preencode_remaining_prompts(idx)
+                cur_uc = uc_cache.get(uc_key, cur_uc)
 
             win_video = source_state.video_latent[:, :, win.start_lat:win.end_lat]
             win_audio = slice_source_audio_latent(source_state.audio_latent, win.start_lat, win.frames)

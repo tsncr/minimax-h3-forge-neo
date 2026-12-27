@@ -337,6 +337,7 @@ class AccelFields:
                 start_latent_path=extend.extract_file_path(cont_from) if has_start_latent else "",
                 end_latent_path=extend.extract_file_path(cont_to) if has_end_latent else "",
                 overlap_frames=ov_frames,
+                attention_mode=str(attention_mode or veda_bridge.ATTN_DEFAULT),
             )
             if desmear.active:
                 if desmear_found:

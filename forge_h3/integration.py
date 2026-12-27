@@ -564,6 +564,8 @@ def _prepare_from_latent(p, request, video_hires_settings, continuation, control
         has_control=bool(control),
         has_guide=p.h3_guide is not None,
         overlap_frames=(continuation.overlap_frames if continuation is not None else extend.DEFAULT_OVERLAP_FRAMES),
+        attention_mode=getattr(p, "h3_attention_mode", None),
+        model_bytes=video_hires.detect_loaded_dit_bytes(getattr(p, "sd_model", None)),
     )
     request = dc_replace(request, frames=vh_windows[0].frames)
     if continuation is not None and continuation.windows > 1:
