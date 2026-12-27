@@ -1505,10 +1505,12 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
                 panel.trim_play_around_btn,
                 panel.trim_video_preview,
                 panel.trim_audio_repair_btn,
+                panel.trim_clear_repair_btn,
             ):
                 self.assertTrue(comp.do_not_save_to_config)
             self.assertEqual(panel.trim_video_preview.elem_id, "txt2img_h3_trim_video_preview")
             self.assertEqual(panel.trim_audio_repair_btn.elem_id, "txt2img_h3_trim_audio_repair")
+            self.assertEqual(panel.trim_clear_repair_btn.elem_id, "txt2img_h3_trim_clear_repair")
 
             panel.bind_continuation(_FakeComp(value=73), {}, lambda _p: True)
             on_src_reset = panel.trim_source.change_fns[-1][0]
@@ -1518,6 +1520,7 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
             on_play_next = panel.trim_play_next_btn.click_fns[0][0]
             on_play_around = panel.trim_play_around_btn.click_fns[0][0]
             on_arm_audio = panel.trim_audio_repair_btn.click_fns[0][0]
+            on_clear_repair = panel.trim_clear_repair_btn.click_fns[0][0]
 
             # Reset & mode label updates
             self.assertFalse(on_src_reset()["visible"])
@@ -1565,6 +1568,12 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
                         self.assertIsNotNone(armed)
                         self.assertEqual(armed.spec.mode, "audio_repair")
                         self.assertEqual((armed.spec.in_frame, armed.spec.out_frame), (exp_in, exp_out))
+
+                    cleared_msg = on_clear_repair()
+                    self.assertIn("Cleared armed repair", cleared_msg["value"])
+                    self.assertIsNone(spot_repair.get_armed_job("txt2img"))
+                    noop_msg = on_clear_repair()
+                    self.assertIn("No armed repair", noop_msg["value"])
                 finally:
                     spot_repair.clear_all_jobs()
         finally:

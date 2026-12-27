@@ -922,3 +922,124 @@ def test_mask_noise_for_pin_and_audio_denoise_mask_integration():
     torch.testing.assert_close(ma[..., :10], torch.full_like(ma[..., :10], 12.0))
     torch.testing.assert_close(ma[..., 10:20], raw_a[..., 10:20])
     torch.testing.assert_close(ma[..., 20:], torch.full_like(ma[..., 20:], 12.0))
+
+
+def test_generation_request_allow_long_frames():
+    from forge_h3.contracts import GenerationRequest, H3Error
+
+    # 515 = 17*30 + 5 > 362
+    with pytest.raises(H3Error):
+        GenerationRequest(width=256, height=256, frames=515, output="Video", include_audio=True)
+    req = GenerationRequest(
+        width=256, height=256, frames=515, output="Video", include_audio=True, allow_long_frames=True
+    )
+    assert req.frames == 515
+    # Non-grid length is still rejected even when allow_long_frames=True
+    with pytest.raises(H3Error):
+        GenerationRequest(
+            width=256, height=256, frames=500, output="Video", include_audio=True, allow_long_frames=True
+        )
+
+
+def test_media_remux_video_with_audio_flags_and_real_ffmpeg_smoke(tmp_path):
+    import shutil
+    import subprocess
+    from unittest.mock import patch
+
+    from forge_h3 import media
+
+    src = tmp_path / "src.mp4"
+    dst = tmp_path / "out.mp4"
+    src.write_bytes(b"fake")
+    audio = np.zeros((2, 32000), dtype=np.float32)
+    recorded = []
+
+    def _fake_run(cmd, **_kw):
+        recorded.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"muxed")
+        return types.SimpleNamespace(returncode=0, stderr=b"")
+
+    with (
+        patch.object(media, "find_ffmpeg", return_value="ffmpeg"),
+        patch.object(subprocess, "run", side_effect=_fake_run),
+    ):
+        out = media.remux_video_with_audio(src, audio, dst, infotext="H3 Audio Repair")
+    assert out == str(dst.resolve())
+    cmd = recorded[0]
+    assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "copy"
+    assert "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "aac"
+    assert "-shortest" in cmd
+    assert "comment=H3 Audio Repair" in cmd
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe:
+        real_src = tmp_path / "real.mp4"
+        real_dst = tmp_path / "real_out.mp4"
+        gen = subprocess.run(
+            [
+                ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=128x96:rate=24",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(real_src),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert gen.returncode == 0, gen.stderr.decode("utf-8", "replace")
+        res = media.remux_video_with_audio(real_src, audio, real_dst, ffmpeg=ffmpeg_exe, infotext="smoke")
+        assert Path(res).is_file() and Path(res).stat().st_size > 500
+
+
+def test_install_repair_sampler_sets_remux_flags_for_long_audio_repair(tmp_path):
+    from unittest.mock import patch
+
+    from forge_h3.native.streams import StreamShapes
+    from forge_h3.run_state import H3RunState
+
+    frames, width, height = 413, 64, 64  # 17*24 + 5 > 362
+    lat_t = extend.latent_frames(frames)
+    at = round(frames / 24.0 * extend.AUDIO_LATENTS_PER_SECOND)
+    ckpt = tmp_path / "long.h3full.safetensors"
+    mp4 = tmp_path / "long.mp4"
+    mp4.write_bytes(b"mp4")
+    extend.save_checkpoint(
+        ckpt,
+        torch.zeros(1, 24, lat_t, height // 16, width // 16),
+        torch.zeros(1, 32, 2, at),
+        frames=frames, width=width, height=height, is_full=True, total_frames=frames,
+        previous_video=mp4.name,
+    )
+    job = spot_repair.prepare_audio_repair_job(
+        ckpt,
+        spot_repair.SpotRepairSpec(mode="audio_repair", in_frame=100, out_frame=200, strength=1.0, steps=8),
+        tab="txt2img",
+    )
+    shapes = StreamShapes(video=(1, 24, lat_t, height // 16, width // 16), audio=(1, 32, 2, at))
+
+    class _Eng:
+        generation = None
+
+        def prepare(self, *_a, **_k):
+            self.generation = types.SimpleNamespace(
+                shapes=shapes, audio_scale=4.0, pinned_audio=None,
+                skip_video_decode=False, skip_audio_decode=True,
+            )
+
+    class _Sampler:
+        def sample(self, *_a, **_k):
+            return None
+
+    eng = _Eng()
+    p = types.SimpleNamespace(sampler=_Sampler(), seeds=[42], extra_generation_params={}, h3_state=H3RunState())
+    spot_repair.install_repair_sampler(
+        p, types.SimpleNamespace(), job, eng,
+        setup_attention_fn=lambda _p: None, reserve_video_fn=lambda _p: None,
+        allowed_roots=(tmp_path,),
+    )
+    fake_out = (torch.zeros(1, 24, lat_t, 4, 4), torch.zeros(1, 32, 2, at), str(tmp_path / "saved.h3full.safetensors"), str(mp4))
+    with patch.object(spot_repair, "run_spot_repair", return_value=fake_out):
+        packed = p.sampler.sample(p, torch.zeros(1, 1, 1, 8), "c", "uc")
+    assert packed is not None
+    assert p.h3_state.spot_repair.remux_source_mp4 == str(mp4.resolve())
+    assert eng.generation.skip_video_decode is True
+    assert eng.generation.skip_audio_decode is False
+    spot_repair.clear_all_jobs()

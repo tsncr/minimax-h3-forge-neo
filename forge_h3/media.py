@@ -1147,6 +1147,51 @@ def export_preview_frames(
     return target
 
 
+def remux_video_with_audio(
+    src_video,
+    audio,
+    output,
+    *,
+    ffmpeg: str = "",
+    infotext: str = "",
+    sample_rate: int = SAMPLE_RATE,
+) -> str:
+    """Losslessly copy the video stream of `src_video` and mux a new AAC track from `audio`."""
+    source = Path(src_video).resolve()
+    if not source.is_file():
+        raise H3Error(f"Source video not found: {source.name}")
+    target = Path(output).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    samples = int(audio.shape[-1])
+    with _scratch_folder(target.parent, ".h3-remux-") as scratch:
+        wav_path = scratch / "audio.wav"
+        _write_wave(audio, wav_path, samples, sample_rate=sample_rate)
+        encoded = scratch / "remuxed.mp4"
+        command = [
+            executable, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source), "-i", str(wav_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", "-movflags", "+faststart",
+        ]
+        if infotext:
+            command += ["-metadata", f"comment={infotext}"]
+        command.append(str(encoded))
+        try:
+            result = subprocess.run(
+                command, capture_output=True, check=False, timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 audio remux failed: {exc}") from exc
+        if result.returncode != 0 or not encoded.is_file():
+            detail = result.stderr.decode("utf-8", "replace")[-2000:]
+            raise H3Error("H3 audio remux failed: " + detail)
+        os.replace(encoded, target)
+    return str(target)
+
+
 def strip_metadata(src_path, dst_path, *, ffmpeg: str = "") -> Path:
     """Losslessly copy an MP4 with all container metadata stripped for share-safe exports."""
     source = Path(src_path).resolve()

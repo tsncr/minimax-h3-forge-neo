@@ -110,6 +110,8 @@ class GenerationRequest:
     # a Fun ControlNet with a control video and/or an inpainting mask (control.py)
     control: bool = False
     variant: str = H3
+    # Internal opt-in for >362f in-place Spot-Repair / Audio Repair jobs on stitched .h3full chains.
+    allow_long_frames: bool = False
 
     def __post_init__(self):
         if self.output not in ("Video", "Still image"):
@@ -161,7 +163,10 @@ class GenerationRequest:
             self.include_audio = False
         else:
             self.frames = integer(self.frames, "Frames")
-            if not MIN_FRAMES <= self.frames <= MAX_FRAMES or (self.frames - MIN_FRAMES) % FRAME_STEP:
+            if self.allow_long_frames:
+                if self.frames < MIN_FRAMES or (self.frames - MIN_FRAMES) % FRAME_STEP:
+                    raise H3Error("H3 Frames must follow 17n + 5, at least 5 (for example 22 or 124).")
+            elif not MIN_FRAMES <= self.frames <= MAX_FRAMES or (self.frames - MIN_FRAMES) % FRAME_STEP:
                 raise H3Error("H3 Frames must follow 17n + 5, from 5 to 362 (for example 22 or 124).")
         if self.guide_frame is not None:
             self.guide_frame = integer(self.guide_frame, "Guide frame")

@@ -1538,6 +1538,15 @@
         }
     }
 
+    async function refreshStatus(tab) {
+        try {
+            const data = await fetchJson(`${API_BASE}/status?tab=${encodeURIComponent(tab)}`);
+            renderArmedBadge(tab, data);
+        } catch {
+            // Silently ignore if backend routes are not mounted yet.
+        }
+    }
+
     function onGlobalKeyDown(e) {
         if (!state.open) return;
 
@@ -3110,6 +3119,15 @@
         bindQuickRouteDropTargets();
         for (const tab of TABS) {
             hydrateStatus(tab);
+            for (const suffix of ["h3_trim_audio_repair", "h3_trim_clear_repair"]) {
+                const btn = document.getElementById(`${tab}_${suffix}`);
+                if (btn && !btn.dataset.h3SrWired) {
+                    btn.dataset.h3SrWired = "1";
+                    btn.addEventListener("click", () => {
+                        window.setTimeout(() => refreshStatus(tab), 350);
+                    });
+                }
+            }
             const container = document.getElementById(`${tab}_h3_spot_repair_badge`);
             if (container && armedBadges[tab] && !container.firstChild) {
                 renderArmedBadge(tab, armedBadges[tab]);

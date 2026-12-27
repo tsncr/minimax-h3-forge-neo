@@ -86,6 +86,7 @@ class SpotRepairRunState:
     saved_checkpoint: Any = None
     bridge_bg_pinned: bool = False
     sampler_restore: Callable[[], None] | None = None
+    remux_source_mp4: str | None = None
 
 
 @dataclass

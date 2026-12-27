@@ -1507,6 +1507,20 @@ def install_repair_sampler(
             repaired_v.dtype,
             keep_audio=(True if job.spec.mode == "audio_repair" else job.spec.pin_audio),
         )
+        if job.spec.mode == "audio_repair":
+            summary = extend.inspect_checkpoint(job.source_path)
+            video_path, _note = extend.resolve_previous_video(summary, allowed_roots=allowed_roots)
+            if video_path is None:
+                video_path = extend.sibling_video_for(Path(job.source_path))
+            if (
+                video_path is not None
+                and video_path.is_file()
+                and extend._video_prefix_frames(summary) == 0
+                and (summary.is_full or summary.total_frames == summary.frames)
+            ):
+                sr_state.remux_source_mp4 = str(video_path)
+                engine.generation.skip_video_decode = True
+                engine.generation.skip_audio_decode = False
         return engine.generation.shapes.pack(repaired_v, audio_scaled).to(device=init_dev, dtype=init_dtype)
 
     restore_all, originals = sampler_hooks.wrap_samplers(p, _handler, attrs=("sample", "sample_img2img"))

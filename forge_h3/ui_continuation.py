@@ -298,6 +298,10 @@ class ContinuationFields:
                         "Arm audio repair", variant="secondary", elem_id=f"{self.tab}_h3_trim_audio_repair"
                     )
                     self.trim_audio_repair_btn.do_not_save_to_config = True
+                    self.trim_clear_repair_btn = gr.Button(
+                        "Clear armed repair", variant="secondary", elem_id=f"{self.tab}_h3_trim_clear_repair"
+                    )
+                    self.trim_clear_repair_btn.do_not_save_to_config = True
                     self.trim_save_btn = gr.Button(
                         "Trim & Save", variant="secondary", elem_id=f"{self.tab}_h3_trim_save"
                     )
@@ -1172,6 +1176,20 @@ class ContinuationFields:
         self.trim_audio_repair_btn.click(
             on_trim_arm_audio_repair,
             inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+            outputs=[self.trim_status],
+            queue=False,
+        )
+
+        def on_trim_clear_armed_repair():
+            from . import spot_repair
+
+            if spot_repair.clear_job(self.tab):
+                return gr.update(value="✅ Cleared armed repair job.", visible=True)
+            return gr.update(value="ℹ️ No armed repair job to clear.", visible=True)
+
+        self.trim_clear_repair_btn.click(
+            on_trim_clear_armed_repair,
+            inputs=[],
             outputs=[self.trim_status],
             queue=False,
         )

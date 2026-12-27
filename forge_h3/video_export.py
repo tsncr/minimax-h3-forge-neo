@@ -8,6 +8,7 @@ from . import (
     continuation_runner,
     extend,
     frame_line,
+    media,
     recent_latents,
     spot_repair,
     video_hires,
@@ -511,6 +512,24 @@ def _write_video(p, processed, request, generation):
     export_cancelled = (lambda: False) if was_interrupted else (lambda: bool(shared.state.interrupted or shared.state.skipped))
     stitched_prev = ""
     streamed_video = bool(stream_result.get("wrote_video"))
+    if state.spot_repair.remux_source_mp4 and frames is None and audio is not None:
+        sr_job = state.spot_repair.job
+        remuxed = media.remux_video_with_audio(
+            state.spot_repair.remux_source_mp4,
+            audio,
+            target,
+            ffmpeg=ffmpeg,
+            infotext=mp4_infotext,
+        )
+        remux_frames = int(sr_job.frames) * fps_mult if sr_job is not None else int(request.frames) * fps_mult
+        stream_result = {"wrote_video": True, "output_path": str(remuxed), "total_frames": remux_frames}
+        streamed_video = True
+        try:
+            thumb = media.read_frame(remuxed, which="first", ffmpeg=ffmpeg)
+            if thumb is not None and getattr(processed, "images", None):
+                processed.images[0] = thumb
+        except Exception:
+            pass
     if continuation is not None and cont_source is not None:
         output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
             _export_and_stitch_continuation(

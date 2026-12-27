@@ -486,7 +486,8 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
         keyframes.settle_preserved_aspect(p)
     sr_tab = "img2img" if is_img2img else "txt2img"
     sr_job = spot_repair.get_armed_job(sr_tab) if (not still and not image_model) else None
-    if sr_job is not None and spot_repair.is_in_place_repair_mode(sr_job.spec.mode):
+    sr_in_place = bool(sr_job is not None and spot_repair.is_in_place_repair_mode(sr_job.spec.mode))
+    if sr_in_place:
         # Decision #6: armed Spot-Repair runs exclusively using its own dimensions and ignores leftover UI state.
         ensure_run_state(p).spot_repair.job = sr_job
         video_hires_settings = None
@@ -500,6 +501,8 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
         p.width = sr_job.width
         p.height = sr_job.height
         p.batch_size = sr_job.frames
+        if sr_job.spec.mode == "audio_repair":
+            include_audio = True
     ensure_run_state(p).fast = components.dit.variant == "fast"
     ensure_run_state(p).experimental = components.experimental
     if components.experimental:
@@ -544,7 +547,7 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
                                 audio_shift=audio_shift, mode=mode, references=len(refs),
                                 reference_audios=len(ref_audios), reference_videos=len(ref_videos),
                                 guide_frame=guide["frame"] if guide else None, control=bool(control),
-                                variant=variant)
+                                variant=variant, allow_long_frames=sr_in_place)
     if mode == "ref2va":
         # decoded only once the request is valid; a reference video keeps at most the clip's own length
         audios = references.collect_audios(ref_audios, ffmpeg)
@@ -1091,6 +1094,7 @@ def postprocess(p, processed):
                 getattr(generation, "video_latent", None) is not None
                 or (_st.video_hires.cache.desmear_only_latent if (_st := get_run_state(p)) is not None else None) is not None
                 or (_st.video_hires.cache.multidiffusion_pending if (_st := get_run_state(p)) is not None else False)
+                or (_st.spot_repair.remux_source_mp4 if (_st := get_run_state(p)) is not None else None) is not None
             )
         )
         if request.output != "Video" or generation is None or (generation.frames is None and not decoupled_ready):
