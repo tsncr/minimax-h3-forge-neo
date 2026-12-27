@@ -1225,6 +1225,174 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertTrue(stream_res["wrote_video"])
             self.assertIsNone(res[4])
 
+    def test_end_to_end_decoupled_desmear_only_restores_generation_and_completes_postprocess(self):
+        import forge_stubs
+        from PIL import Image
+
+        from forge_h3 import (
+            detail,
+            extend,
+            integration,
+            media,
+            temporal_desmear,
+            video_hires,
+        )
+        from forge_h3.native import progress as h3_progress
+
+        forge_stubs.install_comfy_kitchen_shim()
+        engine_stubs = forge_stubs.engine_modules()
+        with patch.dict(sys.modules, engine_stubs):
+            from forge_h3.native.engine import MiniMaxH3Engine
+
+        prompts = ["snake", "snake", "snake"]
+        wins, source = _make_windows(3, prompts=prompts)
+        engine, v_model, a_model, _orig_unet, _base_unet = _build_decoupled_engine()
+        engine.release_generation = MagicMock()
+        engine.stage2_hook = None
+        engine.capture_latents = True
+        engine.forge_objects.vae.device = torch.device("cpu")
+
+        class _OuterSampler:
+            def sample(self, *args, **kwargs):
+                raise AssertionError("Outer Stage 1 sample() must not run")
+
+        class _NoSampleAllowed:
+            def sample_img2img(self, *_a, **_k):
+                raise AssertionError("1.0x De-Smear-only must skip redundant spatial refine!")
+
+        stubs, fake_shared, _events, _unloads = self._make_runtime_patches(_NoSampleAllowed())
+        fake_shared.state.job_count = len(wins) + 1
+        fake_shared.state.job_no = 0
+        fake_shared.state.sampling_step = 0
+        fake_shared.state.sampling_steps = 2
+
+        full_src_frames = extend.pixel_frames(int(source.video_latent.shape[2]))
+        full_holds = temporal_desmear.build_block_holds(full_src_frames, [2] * 10)
+        dil_lat_t = extend.latent_frames(sum(full_holds))
+        desmear_cfg = temporal_desmear.DesmearSettings(mode=temporal_desmear.MODE_FULL_2X, steps=2, output_48fps=False)
+        req = types.SimpleNamespace(
+            width=64, height=64, frames=39, include_audio=True, output="Video",
+            first_frame=False, last_frame=False, mode="fl2va", references=0,
+        )
+        vh = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_CURRENT,
+            steps=3,
+            strength=0.88,
+            keep_audio=True,
+        )
+        cont = extend.ContinuationSettings(save_latent=False, save_full_latent=False, windows=1)
+        p = types.SimpleNamespace(
+            sd_model=engine,
+            sampler=_OuterSampler(),
+            cfg_scale=1.0,
+            n_iter=1,
+            prompt=prompts[0],
+            negative_prompt="",
+            steps=2,
+            sampler_name="Euler",
+            scheduler="Simple",
+            h3_request=req,
+            h3_video_hires=vh,
+            h3_video_hires_windows=wins,
+            h3_video_hires_prompts=prompts,
+            h3_video_hires_source=source,
+            h3_video_hires_files=("u.safetensors", None),
+            h3_video_hires_decoupled=True,
+            h3_continuation=cont,
+            h3_continuation_source=None,
+            h3_continuation_end_source=None,
+            h3_desmear=desmear_cfg,
+            h3_desmear_model="desmear.safetensors",
+            h3_upscale=None,
+            h3_controls=[],
+            h3_soundtrack=None,
+        )
+        init_shape = engine.prepare(39, 64, 64, 100)
+        orig_gen = engine.generation
+        orig_gen.skip_video_decode = True
+        orig_gen.skip_audio_decode = True
+
+        # Simulate a clobbered engine.generation from internal repair segment to verify Window 1 defense-in-depth too.
+        def _clobbering_desmear(_v, _a, **_k):
+            engine.prepare(73, 64, 64, 999)
+            return torch.full((1, 24, dil_lat_t, 4, 4), 0.25), full_holds
+
+        observed_phase3_jobs: list[tuple[int, int]] = []
+        orig_update_phase = h3_progress.update_phase_progress
+
+        def _spy_update_phase(*args, **kwargs):
+            observed_phase3_jobs.append((fake_shared.state.job_no, fake_shared.state.job_count))
+            return orig_update_phase(*args, **kwargs)
+
+        video_hires.install_from_latent_sampler(
+            p, req, vh,
+            source_state=source,
+            win0=wins[0],
+            upscaler_path="u.safetensors",
+            regen_lora=None,
+            seed=100,
+            setup_attention_fn=lambda _p: None,
+            reserve_video_fn=lambda _p: None,
+            base_unet=engine.forge_objects.unet,
+            desmear=desmear_cfg,
+            desmear_model="desmear.safetensors",
+        )
+
+        with (
+            patch.dict(sys.modules, {**engine_stubs, **stubs}),
+            patch.object(detail, "upscale_latent", side_effect=AssertionError("1.0x must not invoke upscaler")),
+            patch.object(temporal_desmear, "desmear_latent", side_effect=_clobbering_desmear),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            patch.object(integration, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
+            patch.object(integration, "_set_sparse_attention", lambda _p: None),
+            patch.object(integration, "_reserve_video", lambda _p: None),
+            patch.object(integration, "_reserve_low_rank", lambda _p: None),
+            patch.object(h3_progress, "update_phase_progress", side_effect=_spy_update_phase),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            target = Path(tmp).resolve() / "00001-100.mp4"
+            processed = types.SimpleNamespace(
+                infotexts=["info-text"],
+                info="info-text",
+                comments="",
+                images=[Image.new("RGB", (64, 64))],
+            )
+            with (
+                patch.object(integration, "video_target", return_value=target),
+                patch.object(integration, "allowed_video_roots", return_value=(target.parent,)),
+            ):
+                out0 = p.sampler.sample(p, torch.zeros((1, 1, init_shape[-1])), "c", "uc")
+                self.assertIs(engine.generation, orig_gen)
+                self.assertIs(engine.forge_objects.unet.model.diffusion_model.generation, orig_gen)
+                self.assertEqual(fake_shared.state.job_count, 2)
+                self.assertTrue(orig_gen.skip_video_decode)
+                self.assertTrue(orig_gen.skip_audio_decode)
+                self.assertTrue(orig_gen.skip_latent_capture)
+
+                integration.after_sampling(p)
+                dummy_img = MiniMaxH3Engine.decode_first_stage(engine, out0)
+                self.assertEqual(tuple(dummy_img.shape), (1, 3, 64, 64))
+                self.assertIsNone(orig_gen.video_latent)
+                self.assertIsNone(orig_gen.frames)
+
+                integration.postprocess(p, processed)
+
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0][0][2], dil_lat_t)
+            self.assertEqual(
+                v_model.keep_calls[0],
+                temporal_desmear.hold_map_frame_indices(full_holds, multiplier=1),
+            )
+            self.assertEqual(len(a_model.calls), 1)
+            self.assertTrue(observed_phase3_jobs)
+            self.assertEqual(observed_phase3_jobs[0], (1, 2))
+            self.assertIsNone(p.h3_video_hires_desmear_holds)
+            self.assertIsNone(p.h3_video_hires_desmear_only_latent)
+            self.assertIsNone(p.h3_video_hires_desmear_orig_audio)
+            self.assertIsNone(p.h3_video_hires_desmear_stretched_audio)
+
     def test_truncate_holds_and_desmear_interrupt_sync(self):
         from forge_h3 import extend, media, video_hires
 

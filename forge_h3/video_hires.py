@@ -2129,11 +2129,14 @@ def install_from_latent_sampler(
                                 "skipping redundant same-size spatial refine"
                             )
                             p.h3_video_hires_desmear_only_latent = src_span.detach().cpu().float().contiguous()
+                            if orig_gen is not None and getattr(engine, "generation", None) is not orig_gen:
+                                temporal_desmear.restore_engine_generation(engine, orig_gen)
                             if getattr(engine, "generation", None) is not None:
-                                if prev_skip_v:
-                                    engine.generation.skip_video_decode = True
-                                if prev_skip_a:
-                                    engine.generation.skip_audio_decode = True
+                                engine.generation.skip_video_decode = True
+                                engine.generation.skip_audio_decode = True
+                                engine.generation.skip_latent_capture = True
+                            if int(getattr(p, "n_iter", 1) or 1) == 1:
+                                h3_progress.configure_jobs(2)
                             return torch.zeros_like(init_ref)
                         if full_holds is not None:
                             dilated_replanned = True
@@ -2239,7 +2242,7 @@ def install_from_latent_sampler(
 
             if refined is None:
                 if orig_gen is not None and getattr(engine, "generation", None) is not orig_gen:
-                    engine.generation = orig_gen
+                    temporal_desmear.restore_engine_generation(engine, orig_gen)
                 if getattr(engine, "generation", None) is not None:
                     if prev_skip_v:
                         engine.generation.skip_video_decode = True
@@ -2504,6 +2507,8 @@ def run_from_latent_windows(
                         completed = len(windows)
                         can_save_latents = False
                         full_ckpt_dirty = False
+                        if int(getattr(p, "n_iter", 1) or 1) == 1:
+                            _h3_progress.configure_jobs(2)
                     elif full_holds is not None:
                         can_save_latents = False
                         standalone_desmear_src = repaired_v
@@ -2779,7 +2784,12 @@ def run_from_latent_windows(
                     full_audio_latent = slice_source_audio_latent(
                         source_state.audio_latent, windows[0].start_lat, completed_px
                     )
-                _h3_progress.advance_job(len(windows))
+                phase3_job = (
+                    1
+                    if (desmear_only_latent is not None and int(getattr(p, "n_iter", 1) or 1) == 1)
+                    else len(windows)
+                )
+                _h3_progress.advance_job(phase3_job)
                 acc_frames, acc_audio, out_path, written_frames, wrote_video = _decode_decoupled_phase3(
                     p, request, engine, full_video_latent, full_audio_latent,
                     stream_output_path=stream_output_path,

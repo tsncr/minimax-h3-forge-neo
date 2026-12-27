@@ -934,6 +934,7 @@ def desmear_latent(
 
     from . import continuation_runner, video_hires
 
+    saved_gen = getattr(engine, "generation", None)
     saved_first = engine.first_frame
     saved_last = engine.last_frame
     saved_guide = engine.guide_latents
@@ -999,6 +1000,7 @@ def desmear_latent(
                     acc, _ = extend.append_latent_window(acc, None, rep, None, overlap_frames=ch.overlap_frames)
             repaired_crop = acc if acc is not None else crop_v
     finally:
+        restore_engine_generation(engine, saved_gen)
         engine.first_frame = saved_first
         engine.last_frame = saved_last
         engine.guide_latents = saved_guide
@@ -1009,6 +1011,14 @@ def desmear_latent(
 
     merged = merge_motion_window(dilated_v, video_mask, repaired_crop, plan)
     return merged, holds
+
+
+def restore_engine_generation(engine, generation) -> None:
+    """Restore `engine.generation` and its UNet `diffusion_model.generation` reference."""
+    engine.generation = generation
+    dm = getattr(getattr(getattr(getattr(engine, "forge_objects", None), "unet", None), "model", None), "diffusion_model", None)
+    if dm is not None:
+        dm.generation = generation
 
 
 def prepare_hold_decode(
@@ -1036,11 +1046,7 @@ def prepare_hold_decode(
         pinned_audio=(orig_audio_latent if include_audio else None),
         captured_video_latent=orig_video_latent,
     )
-    engine.generation = generation
-    dm = getattr(getattr(getattr(engine, "forge_objects", None), "unet", None), "model", None)
-    dm = getattr(dm, "diffusion_model", None)
-    if dm is not None:
-        dm.generation = generation
+    restore_engine_generation(engine, generation)
     return generation
 
 

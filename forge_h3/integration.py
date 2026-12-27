@@ -1777,7 +1777,10 @@ def postprocess(p, processed):
         decoupled_ready = bool(
             generation is not None
             and getattr(generation, "skip_video_decode", False)
-            and getattr(generation, "video_latent", None) is not None
+            and (
+                getattr(generation, "video_latent", None) is not None
+                or getattr(p, "h3_video_hires_desmear_only_latent", None) is not None
+            )
         )
         if request.output != "Video" or generation is None or (generation.frames is None and not decoupled_ready):
             return
@@ -1811,6 +1814,10 @@ def postprocess(p, processed):
         p.h3_video_hires_regen_unet = None
         p.h3_video_hires_cond_cache = None
         p.h3_video_hires_uc_cache = None
+        p.h3_video_hires_desmear_holds = None
+        p.h3_video_hires_desmear_only_latent = None
+        p.h3_video_hires_desmear_orig_audio = None
+        p.h3_video_hires_desmear_stretched_audio = None
         p.h3_desmear = None
         p.h3_desmear_model = None
         p.h3_spot_repair_job = None

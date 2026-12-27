@@ -269,16 +269,28 @@ class TemporalDesmearPipelineTests(unittest.TestCase):
                 self.guide_latents = orig_guide
                 self.video_shift = 12.0
                 self.audio_shift = 12.0
-                self.generation = types.SimpleNamespace(
-                    seed=1, shapes=FakeShapes(12), pinned_audio=None, pinned_video=None, video_denoise_mask=None,
+                self.orig_shapes = FakeShapes(12)
+                self.orig_generation = types.SimpleNamespace(
+                    seed=1, shapes=self.orig_shapes, pinned_audio=None, pinned_video=None, video_denoise_mask=None,
                     audio_scale=1.0, veda=None,
+                )
+                self.generation = self.orig_generation
+                self.last_repair_generation = None
+                self.dm = types.SimpleNamespace(generation=self.orig_generation)
+                self.forge_objects = types.SimpleNamespace(
+                    unet=types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=self.dm))
                 )
 
             def prepare(self, frames, _w, _h, seed):
                 t_lat = (frames - 5) // 17 * 5 + 2
-                self.generation.seed = seed
-                self.generation.shapes = FakeShapes(t_lat)
-                return (1, 1, 1, self.generation.shapes.video_size + 32 * 2 * 10)
+                gen = types.SimpleNamespace(
+                    seed=seed, shapes=FakeShapes(t_lat), pinned_audio=None, pinned_video=None, video_denoise_mask=None,
+                    audio_scale=1.0, veda=None,
+                )
+                self.generation = gen
+                self.dm.generation = gen
+                self.last_repair_generation = gen
+                return (1, 1, 1, gen.shapes.video_size + 32 * 2 * 10)
 
         class DummySampler:
             def sample_img2img(self, _p, x, *_a, **_k):
@@ -323,8 +335,13 @@ class TemporalDesmearPipelineTests(unittest.TestCase):
         self.assertIs(eng.first_frame, orig_first)
         self.assertIs(eng.last_frame, orig_last)
         self.assertIs(eng.guide_latents, orig_guide)
-        self.assertIsNone(eng.generation.pinned_video)
-        self.assertIsNone(eng.generation.video_denoise_mask)
+        self.assertIs(eng.generation, eng.orig_generation)
+        self.assertIs(eng.dm.generation, eng.orig_generation)
+        self.assertIs(eng.generation.shapes, eng.orig_shapes)
+        self.assertIsNotNone(eng.last_repair_generation)
+        self.assertIsNot(eng.last_repair_generation, eng.orig_generation)
+        self.assertIsNone(eng.last_repair_generation.pinned_video)
+        self.assertIsNone(eng.last_repair_generation.video_denoise_mask)
         # Active dilated tokens received 7.0 from FakeSampler.
         self.assertEqual(float(merged[0, 0, 2, 0, 0]), 7.0)
 
