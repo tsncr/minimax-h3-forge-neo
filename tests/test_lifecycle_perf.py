@@ -18,6 +18,9 @@ try:
 except ImportError:
     torch = None
 
+from forge_h3 import video_export
+from forge_h3.run_state import H3RunState
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -607,10 +610,7 @@ class ReserveAndLifecycleTests(unittest.TestCase):
             release_generation=MagicMock(),
             stage2_hook=object(),
         )
-        p = types.SimpleNamespace(
-            h3_request=types.SimpleNamespace(output="Video"),
-            sd_model=engine,
-        )
+        p = types.SimpleNamespace(sd_model=engine, h3_state=H3RunState(request=types.SimpleNamespace(output="Video")))
         processed = types.SimpleNamespace(comments="")
 
         with patch.dict(
@@ -652,12 +652,12 @@ class ReserveAndLifecycleTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(sys.modules, {"modules": fake_modules, "modules.shared": fake_shared}),
-            patch.object(integration, "video_target", return_value=Path(tmp) / "out.mp4"),
-            patch.object(integration, "embed_mp4_metadata", return_value=False),
-            patch.object(integration, "use_relative_paths", return_value=False),
-            patch.object(integration, "allowed_video_roots", return_value=(Path(tmp),)),
-            patch.object(integration, "export_video", side_effect=fake_export),
-            patch.object(integration, "_write_video_sidecar", return_value=Path(tmp) / "out.json"),
+            patch.object(video_export, "video_target", return_value=Path(tmp) / "out.mp4"),
+            patch.object(video_export, "embed_mp4_metadata", return_value=False),
+            patch.object(video_export, "use_relative_paths", return_value=False),
+            patch.object(video_export, "allowed_video_roots", return_value=(Path(tmp),)),
+            patch.object(video_export, "export_video", side_effect=fake_export),
+            patch.object(video_export, "_write_video_sidecar", return_value=Path(tmp) / "out.json"),
         ):
             integration._write_video(p, processed, req, gen)
 

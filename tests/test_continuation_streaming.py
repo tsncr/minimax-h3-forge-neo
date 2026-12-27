@@ -16,6 +16,7 @@ import torch
 
 from forge_h3 import continuation_runner, extend, media
 from forge_h3.contracts import FPS, SAMPLE_RATE, GenerationRequest
+from forge_h3.run_state import ContinuationRunState, H3RunState, MediaRunState
 
 
 @contextmanager
@@ -310,20 +311,11 @@ def test_run_continuation_windows_streaming_bit_exact_and_bounded_ram(tmp_path, 
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=True)
     stream_result: dict = {}
 
-    fake_p = SimpleNamespace(
-        prompt="Scene 1",
-        negative_prompt="",
-        seeds=[200],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_deferred_last=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Scene 1", negative_prompt="", seeds=[200], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }, continuation=ContinuationRunState(deferred_last=None)))
 
     first_vid_lat = torch.randn(*engine.shapes.video)
     first_aud_lat = torch.randn(*engine.shapes.audio)
@@ -409,19 +401,11 @@ def test_run_continuation_windows_streaming_real_ffmpeg_e2e(tmp_path):
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=True)
-    fake_p = SimpleNamespace(
-        prompt="A bright sunrise",
-        negative_prompt="",
-        seeds=[42],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="A bright sunrise", negative_prompt="", seeds=[42], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     stream_result: dict = {}
 
     with _patch_loop_env():
@@ -522,19 +506,11 @@ def test_run_continuation_windows_streaming_interrupt_flushes_tail_and_full_ckpt
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=True)
-    fake_p = SimpleNamespace(
-        prompt="Interrupt test",
-        negative_prompt="",
-        seeds=[300],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Interrupt test", negative_prompt="", seeds=[300], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": sample_interrupt_on_win3,
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     stream_result: dict = {}
 
     with (
@@ -627,19 +603,11 @@ def test_run_continuation_windows_streaming_exception_aborts_and_cleans_temp(tmp
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=False)
-    fake_p = SimpleNamespace(
-        prompt="Crash test",
-        negative_prompt="",
-        seeds=[400],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Crash test", negative_prompt="", seeds=[400], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": sample_boom,
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     stream_result: dict = {}
 
     abort_called = False
@@ -728,20 +696,11 @@ def test_run_continuation_windows_backward_prepend_falls_back_non_streaming(tmp_
         direction=extend.DIRECTION_BACKWARD,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=False)
-    fake_p = SimpleNamespace(
-        prompt="Backward test",
-        negative_prompt="",
-        seeds=[500],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_source=cont_src,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Backward test", negative_prompt="", seeds=[500], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }, continuation=ContinuationRunState(source=cont_src)))
     stream_result: dict = {}
 
     with (
@@ -801,20 +760,11 @@ def test_run_continuation_windows_h3_upscale_falls_back_non_streaming(tmp_path):
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=False)
-    fake_p = SimpleNamespace(
-        prompt="Upscale test",
-        negative_prompt="",
-        seeds=[600],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_upscale={"upscaler": "4x-UltraSharp", "scale": 2.0},
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Upscale test", negative_prompt="", seeds=[600], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }, media=MediaRunState(upscale={"upscaler": "4x-UltraSharp", "scale": 2.0})))
     stream_result: dict = {}
 
     with (
@@ -878,19 +828,11 @@ def test_h3full_checkpoint_throttling_6_windows(tmp_path, use_streaming):
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=False)
-    fake_p = SimpleNamespace(
-        prompt="Six windows",
-        negative_prompt="",
-        seeds=[700],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Six windows", negative_prompt="", seeds=[700], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
 
     single_windows: list[int] = []
     full_windows: list[int] = []
@@ -972,19 +914,11 @@ def test_h3full_checkpoint_4_windows_writes_exactly_once_and_respects_disabled_f
         overlap_frames=overlap,
         crossfade_frames=crossfade,
     )
-    fake_p = SimpleNamespace(
-        prompt="Four windows",
-        negative_prompt="",
-        seeds=[800],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Four windows", negative_prompt="", seeds=[800], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     full_windows: list[int] = []
     real_full = extend.save_full_clip_checkpoint
 
@@ -1088,19 +1022,11 @@ def test_run_continuation_windows_streaming_interrupt_before_win2_flushes_win1(t
         crossfade_frames=crossfade,
     )
     request = GenerationRequest(width=width, height=height, frames=win_frames, mode="fl2va", include_audio=False)
-    fake_p = SimpleNamespace(
-        prompt="Win1 interrupt",
-        negative_prompt="",
-        seeds=[900],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Win1 interrupt", negative_prompt="", seeds=[900], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     stream_result: dict = {}
 
     with (
@@ -1197,19 +1123,11 @@ def test_mid_loop_exception_after_interval_flushes_throttled_h3full_best_effort(
         overlap_frames=overlap,
         crossfade_frames=crossfade,
     )
-    fake_p = SimpleNamespace(
-        prompt="Win6 crash",
-        negative_prompt="",
-        seeds=[950],
-        steps=4,
-        cfg_scale=1.0,
-        rng=None,
-        h3_continuation_sample_call={
+    fake_p = SimpleNamespace(prompt="Win6 crash", negative_prompt="", seeds=[950], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
             "fn": sample_boom_on_win6,
             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
             "kwargs": {},
-        },
-    )
+        }))
     full_saves: list[tuple[int, str]] = []
     real_full = extend.save_full_clip_checkpoint
 
@@ -1266,7 +1184,7 @@ def test_mid_loop_exception_after_interval_flushes_throttled_h3full_best_effort(
             raise RuntimeError("primary win3 error")
         return torch.zeros_like(x)
 
-    fake_p.h3_continuation_sample_call["fn"] = sample_boom_on_win3
+    fake_p.h3_state.captured_sample_call["fn"] = sample_boom_on_win3
     with (
         _patch_loop_env(),
         mock.patch.object(media, "StreamingVideoWriter", _SpyStreamingWriter),

@@ -27,9 +27,10 @@ def unlink_quiet(*paths: Path | None) -> None:
 
 
 def is_img2img(p) -> bool:
-    cached = getattr(p, "h3_is_img2img", None)
-    if cached is not None:
-        return bool(cached)
+    from .run_state import get_run_state
+    state = get_run_state(p)
+    if state is not None and (state.is_img2img or state.request is not None):
+        return bool(state.is_img2img)
     try:
         from modules import processing
         cls = getattr(processing, "StableDiffusionProcessingImg2Img", None)

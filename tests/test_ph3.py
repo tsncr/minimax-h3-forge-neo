@@ -438,7 +438,7 @@ class PH3FlowTests(unittest.TestCase):
         p = Txt2Img()
         p.distilled_cfg_scale = 12.0
         cond = self.run_still(p)
-        request = p.h3_request
+        request = p.h3_state.request
         self.assertEqual((request.variant, request.mode, request.frames, request.audio_shift), (PH3_IMAGE, "fl2va", 1, 1.0))
         self.assertEqual(p.distilled_cfg_scale, 1.0)
         self.assertEqual(p.sampler_noise_scheduler_override(8).tolist(), list(torch.tensor(SIGMAS)))
@@ -460,7 +460,7 @@ class PH3FlowTests(unittest.TestCase):
         from test_flow import Img2Img
         p = Img2Img(gallery=Image.new("RGB", (300, 100), "blue"))
         self.run_still(p)
-        self.assertEqual((p.h3_request.mode, p.h3_request.references), ("ref2va", 2))
+        self.assertEqual((p.h3_state.request.mode, p.h3_state.request.references), ("ref2va", 2))
         self.assertEqual(len(self.engine.text_processing_engine_h3.images), 2)
         refs = self.engine.generation.refs
         self.assertEqual([r["kind"] for r in refs], ["image", "image"])
@@ -471,7 +471,7 @@ class PH3FlowTests(unittest.TestCase):
         # Video (the default Output of an API call without the H3 arguments) renders a still, as the panel does
         p = Txt2Img()
         integration.before_process(p, "Video", True)
-        self.assertEqual((p.h3_request.output, p.h3_request.frames, p.h3_request.include_audio), ("Still image", 1, False))
+        self.assertEqual((p.h3_state.request.output, p.h3_state.request.frames, p.h3_state.request.include_audio), ("Still image", 1, False))
         with self.assertRaisesRegex(H3Error, "pictures only"):
             integration.before_process(Txt2Img(), "Still image", True, ref_audios=("voice.wav",))
 
@@ -508,7 +508,7 @@ class H3VideoWithPH3TextEncoderFlowTests(unittest.TestCase):
         from forge_h3.native.ph3 import HIDDEN_STATES, TextConnector, hidden_states
         p = Txt2Img()
         self.flow.run_until_sampling(self, p)
-        request = p.h3_request
+        request = p.h3_state.request
         self.assertEqual((request.variant, request.output, request.include_audio), (H3, "Video", True))
         self.assertGreater(request.frames, 1)
         self.assertEqual(p.extra_generation_params["H3 Experimental"], "P-H3-Image text encoder")

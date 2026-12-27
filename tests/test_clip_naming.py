@@ -486,8 +486,10 @@ class NamingIntegrationTests(unittest.TestCase):
         self.assertEqual(t2.name, "00001-rooftop_v1-202.mp4")
 
         # img2img tab isolation
+        from forge_h3.run_state import ensure_run_state
+
         p_i2i = Proc()
-        p_i2i.h3_is_img2img = True
+        ensure_run_state(p_i2i).is_img2img = True
         self.assertEqual(integration.video_target(p_i2i, 303).name, "00000-303-neon rain.mp4")
         clip_naming.set_clip_name("img2img", "i2i_take")
         self.assertEqual(integration.video_target(p_i2i, 303).name, "00000-i2i_take-303.mp4")

@@ -17,6 +17,8 @@ try:
 except ImportError:
     torch = None
 
+from forge_h3.run_state import H3RunState
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -606,16 +608,11 @@ class Layer4MultiWindowTests(unittest.TestCase):
         settings = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
         )
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt=prompts[0], negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 1), "cond", "uc"),
                 "kwargs": {},
-            },
-        )
+            }))
 
         def record_reserve(p_s2):
             seed = p_s2.seeds[0] if hasattr(p_s2, "seeds") else -1

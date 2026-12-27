@@ -12,9 +12,10 @@ from unittest import mock
 import numpy as np
 import torch
 
-from forge_h3 import extend, integration, media
+from forge_h3 import extend, integration, media, video_export
 from forge_h3.contracts import GenerationCancelled, GenerationRequest, H3Error
 from forge_h3.native.layout import PackedLayout
+from forge_h3.run_state import ContinuationRunState, H3RunState, MediaRunState
 
 
 @contextmanager
@@ -39,7 +40,7 @@ def _patch_loop_env(fake_shared=None, *, rng_fill: float = 0.0, extra_modules=No
         sys_mods[f"modules.{name}"] = mod
     sparse_kwargs = {"side_effect": sparse_side_effect} if sparse_side_effect is not None else {}
     with mock.patch.dict("sys.modules", sys_mods), mock.patch(
-        "forge_h3.integration._set_sparse_attention", **sparse_kwargs
+        "forge_h3.video_export._set_sparse_attention", **sparse_kwargs
     ):
         yield fake_shared
 
@@ -216,7 +217,7 @@ class ExtendCheckpointAndBlendingTests(unittest.TestCase):
 
         self.assertIsNone(
             continuation_runner.prepare_continuation_request(
-                types.SimpleNamespace(h3_guide=None), req_still, save_only, is_img2img=False, soundtrack=None
+                types.SimpleNamespace(h3_state=H3RunState(media=MediaRunState(guide=None))), req_still, save_only, is_img2img=False, soundtrack=None
             )
         )
         with self.assertRaises(H3Error):
@@ -283,11 +284,7 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                 seen_prompts.append(p_arg.prompt)
                 return torch.zeros_like(x)
 
-            fake_p = SimpleNamespace(
-                prompt="Beat one", negative_prompt="", seeds=[100], steps=4, cfg_scale=1.0, rng=None,
-                h3_continuation_deferred_last=deferred_last,
-                h3_continuation_sample_call={"fn": fake_sample, "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}},
-            )
+            fake_p = SimpleNamespace(prompt="Beat one", negative_prompt="", seeds=[100], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={"fn": fake_sample, "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}}, continuation=ContinuationRunState(deferred_last=deferred_last)))
             with _patch_loop_env():
                 frames, audio, vid_lat, aud_lat, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
@@ -442,12 +439,8 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
             engine = FakeEngine()
             settings = extend.ContinuationSettings(save_latent=True, windows=2, overlap_frames=5, crossfade_frames=2)
             request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va", first_frame=True)
-            fake_p = SimpleNamespace(
-                prompt="Same prompt", negative_prompt="neg", seeds=[10], steps=4, cfg_scale=2.0, rng=None,
-                h3_continuation_deferred_last=None,
-                h3_continuation_sample_call={"fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
-                                             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}},
-            )
+            fake_p = SimpleNamespace(prompt="Same prompt", negative_prompt="neg", seeds=[10], steps=4, cfg_scale=2.0, rng=None, h3_state=H3RunState(captured_sample_call={"fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
+                                             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}}, continuation=ContinuationRunState(deferred_last=None)))
             class FakeSdCond(list):
                 def __init__(self, items, is_negative_prompt=False):
                     super().__init__(items)
@@ -520,12 +513,8 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
             engine = FakeEngine()
             settings = extend.ContinuationSettings(save_latent=True, windows=2, overlap_frames=5, crossfade_frames=2)
             request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va")
-            fake_p = SimpleNamespace(
-                prompt="One", negative_prompt="", seeds=[7], steps=4, cfg_scale=1.0, rng=None,
-                h3_continuation_deferred_last=None,
-                h3_continuation_sample_call={"fn": interrupt_mid_sample,
-                                             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}},
-            )
+            fake_p = SimpleNamespace(prompt="One", negative_prompt="", seeds=[7], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={"fn": interrupt_mid_sample,
+                                             "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"), "kwargs": {}}, continuation=ContinuationRunState(deferred_last=None)))
             with _patch_loop_env(fake_shared=fake_shared):
                 frames, _, vid_lat, _, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
@@ -798,8 +787,8 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
 
             fake_shared = types.SimpleNamespace(opts=types.SimpleNamespace(h3_ffmpeg_path=""))
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 output_path, final_path, exp_f, exp_a, total_f, stitched_prev = (
                     integration._export_and_stitch_continuation(
                         out_target, frames, audio, settings, str(later_clip), 124, "", lambda: False, processed
@@ -840,7 +829,7 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
         sampler = FakeSampler()
         orig_sample = sampler.sample
         orig_i2i = sampler.sample_img2img
-        p = SimpleNamespace(sampler=sampler, h3_continuation_sample_call=None)
+        p = SimpleNamespace(sampler=sampler, h3_state=H3RunState(captured_sample_call=None))
 
         integration._capture_continuation_sample(p)
         self.assertNotEqual(sampler.sample, orig_sample)
@@ -857,8 +846,8 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
         self.assertEqual(res, ("img2img", "init0", "noise0"))
         self.assertEqual(sampler.sample, orig_sample)
         self.assertEqual(sampler.sample_img2img, orig_i2i)
-        self.assertEqual(p.h3_continuation_sample_call["kind"], "sample_img2img")
-        self.assertEqual(p.h3_continuation_sample_call["kwargs"], {"image_conditioning": "ic0"})
+        self.assertEqual(p.h3_state.captured_sample_call["kind"], "sample_img2img")
+        self.assertEqual(p.h3_state.captured_sample_call["kwargs"], {"image_conditioning": "ic0"})
 
     def test_img2img_continuation_replays_shifted_args_and_clears_first_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -915,19 +904,12 @@ class ExtendLoopAndStitchTests(unittest.TestCase):
                 save_latent=True, windows=2, overlap_frames=5, crossfade_frames=2, window_prompts="Second beat"
             )
             request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va", first_frame=True)
-            fake_p = SimpleNamespace(
-                prompt="First beat", negative_prompt="neg",
-                seeds=[42], steps=8, cfg_scale=1.0, rng=None,
-                init_latent=torch.ones(1, 1, 1, 10),
-                h3_continuation_deferred_last=None,
-                h3_continuation_deferred_first=None,
-                h3_continuation_sample_call={
+            fake_p = SimpleNamespace(prompt="First beat", negative_prompt="neg", seeds=[42], steps=8, cfg_scale=1.0, rng=None, init_latent=torch.ones(1, 1, 1, 10), h3_state=H3RunState(captured_sample_call={
                     "kind": "sample_img2img",
                     "fn": fake_i2i,
                     "args": (None, torch.zeros(1, 1, 1, 10), torch.full((1, 1, 1, 10), 2.0), "c1", "uc1"),
                     "kwargs": {"image_conditioning": "ic1"},
-                },
-            )
+                }, continuation=ContinuationRunState(deferred_last=None, deferred_first=None)))
             with _patch_loop_env(rng_fill=3.0):
                 _, _, _, _, completed, last_seed, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
@@ -1158,8 +1140,8 @@ class BridgeModeTests(unittest.TestCase):
             processed = SimpleNamespace(comments="")
 
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 output_path, final_path, exp_f, exp_a, total_f, stitched_prev = (
                     integration._export_and_stitch_continuation(
                         out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False, processed,
@@ -1200,8 +1182,8 @@ class BridgeModeTests(unittest.TestCase):
             exported_calls.clear()
             stitched_calls.clear()
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 _, _, _, _, total_end_only, prev_end_only = integration._export_and_stitch_continuation(
                     out_target, frames, audio, settings, "", 0, "", lambda: False, SimpleNamespace(comments=""),
                     end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
@@ -1217,8 +1199,8 @@ class BridgeModeTests(unittest.TestCase):
             exported_calls.clear()
             stitched_calls.clear()
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 _, _, exp_part, _, total_part, _ = integration._export_and_stitch_continuation(
                     out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False,
                     SimpleNamespace(comments=""),
@@ -1275,17 +1257,11 @@ class BridgeModeTests(unittest.TestCase):
                 window_prompts="Mid 2\n---\nMid 3",
             )
             request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va")
-            fake_p = SimpleNamespace(
-                prompt="Mid 1", negative_prompt="", seeds=[50], steps=4, cfg_scale=1.0, rng=None,
-                h3_continuation_deferred_last=None,
-                h3_continuation_deferred_first=None,
-                h3_continuation_end_head=end_head,
-                h3_continuation_sample_call={
+            fake_p = SimpleNamespace(prompt="Mid 1", negative_prompt="", seeds=[50], steps=4, cfg_scale=1.0, rng=None, h3_state=H3RunState(captured_sample_call={
                     "fn": lambda p_arg, x, c, uc: torch.zeros_like(x),
                     "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
                     "kwargs": {},
-                },
-            )
+                }, continuation=ContinuationRunState(deferred_last=None, deferred_first=None, end_head=end_head)))
             with _patch_loop_env():
                 _, _, _, _, completed, _, was_interrupted = integration._run_continuation_windows(
                     fake_p, request, settings, engine,
@@ -1301,7 +1277,7 @@ class BridgeModeTests(unittest.TestCase):
             self.assertEqual(seen_guides[0]["resolved_frame_index"], 0)
             self.assertIsInstance(seen_guides[1], list)
             self.assertEqual([g["resolved_frame_index"] for g in seen_guides[1]], [0, 17])
-            self.assertIsNone(fake_p.h3_continuation_end_head)
+            self.assertIsNone(fake_p.h3_state.continuation.end_head)
 
     def test_audit_fixes_overlap_error_cleanup_and_asymmetric_xfade(self):
         # Exact summed overlap frame count (22 + 22 = 44, not 39)
@@ -1355,8 +1331,8 @@ class BridgeModeTests(unittest.TestCase):
             fake_shared = types.SimpleNamespace(opts=types.SimpleNamespace(h3_ffmpeg_path=""))
             proc = SimpleNamespace(comments="")
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 integration._export_and_stitch_continuation(
                     out_target, frames, audio, settings, str(clip_a), 4, "", lambda: False, proc,
                     end_video_path=str(clip_b), end_total_frames=124, bridge_completed=True,
@@ -1382,8 +1358,8 @@ class BridgeModeTests(unittest.TestCase):
                 raise H3Error("simulated ffmpeg failure")
 
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=boom_on_second):
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=boom_on_second):
                 with self.assertRaises(H3Error):
                     integration._export_and_stitch_continuation(
                         out_target, frames, audio, settings, str(clip_a), 124, "", lambda: False,
@@ -1428,11 +1404,7 @@ class BridgeModeTests(unittest.TestCase):
             gen.waveform = torch.zeros((2, round(124 / 24 * 32000)))
             gen.video_latent = torch.full((1, 24, 37, 8, 8), 0.5)
             gen.audio_latent = torch.full((1, 32, 2, 207), 0.5)
-            fake_p = SimpleNamespace(
-                prompt="bridge", negative_prompt="", h3_continuation=settings,
-                h3_continuation_source=src_a, h3_continuation_end_source=src_b,
-                steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0,
-            )
+            fake_p = SimpleNamespace(prompt="bridge", negative_prompt="", steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0, h3_state=H3RunState(continuation=ContinuationRunState(settings=settings, source=src_a, end_source=src_b)))
             processed = SimpleNamespace(infotexts=[""], info="", comments="", video_path="")
             fake_shared = types.SimpleNamespace(
                 opts=types.SimpleNamespace(h3_ffmpeg_path=""),
@@ -1448,9 +1420,9 @@ class BridgeModeTests(unittest.TestCase):
                 return str(out)
 
             with mock.patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared)}), \
-                    mock.patch.object(integration, "video_target", return_value=target), \
-                    mock.patch.object(integration, "export_video", side_effect=fake_export), \
-                    mock.patch.object(integration, "stitch_videos", side_effect=fake_stitch):
+                    mock.patch.object(video_export, "video_target", return_value=target), \
+                    mock.patch.object(video_export, "export_video", side_effect=fake_export), \
+                    mock.patch.object(video_export, "stitch_videos", side_effect=fake_stitch):
                 integration._write_video(fake_p, processed, request, gen)
 
             ckpt = extend.load_checkpoint(extend.continuation_path_for(target))
@@ -2106,20 +2078,11 @@ class FullLatentTests(unittest.TestCase):
                 timeline.append(("sample", p_arg.seeds[0], c, uc))
                 return torch.zeros_like(x)
 
-            fake_p = SimpleNamespace(
-                prompt="Beat A",
-                negative_prompt="bad",
-                seeds=[10],
-                steps=4,
-                cfg_scale=2.0,
-                rng=None,
-                h3_continuation_deferred_last=deferred_last,
-                h3_continuation_sample_call={
+            fake_p = SimpleNamespace(prompt="Beat A", negative_prompt="bad", seeds=[10], steps=4, cfg_scale=2.0, rng=None, h3_state=H3RunState(captured_sample_call={
                     "fn": fake_sample,
                     "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
                     "kwargs": {},
-                },
-            )
+                }, continuation=ContinuationRunState(deferred_last=deferred_last)))
             clear_calls = []
             with (
                 _patch_loop_env(extra_modules={"prompt_parser": fake_parser}),

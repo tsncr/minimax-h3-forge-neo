@@ -73,8 +73,10 @@ class VideoTargetTests(unittest.TestCase):
         self.assertEqual(integration.video_target(P(), 7).name, "00001-7-a bird takes off.mp4")
 
     def test_img2img_uses_img2img_videos_folder(self):
+        from forge_h3.run_state import ensure_run_state
+
         p = P()
-        p.h3_is_img2img = True
+        ensure_run_state(p).is_img2img = True
         target = integration.video_target(p, 99)
         self.assertEqual(target, (self.root / "img2img-videos" / "00000-99-a bird takes off.mp4").resolve())
 
@@ -84,10 +86,12 @@ class VideoTargetTests(unittest.TestCase):
         self.assertEqual(integration.video_target(p2, 100).parent, (self.root / "img2img-videos").resolve())
 
     def test_custom_non_videos_outdir_nests_tab_folders(self):
+        from forge_h3.run_state import ensure_run_state
+
         self.opts.outdir_videos = str(self.root / "clips")
         t2i = integration.video_target(P(), 1)
         p_i2i = P()
-        p_i2i.h3_is_img2img = True
+        ensure_run_state(p_i2i).is_img2img = True
         i2i = integration.video_target(p_i2i, 2)
         self.assertEqual(t2i.parent, (self.root / "clips" / "txt2img-videos").resolve())
         self.assertEqual(i2i.parent, (self.root / "clips" / "img2img-videos").resolve())

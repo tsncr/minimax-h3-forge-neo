@@ -38,6 +38,9 @@ try:
 except ImportError:
     save_file = None
 
+from forge_h3 import video_export
+from forge_h3.run_state import DesmearRunState, H3RunState, MediaRunState
+
 
 class _FakeInterruptedException(BaseException):
     pass
@@ -445,16 +448,11 @@ class FromLatentMultiWindowInteractionTests(unittest.TestCase):
                 self.generation.audio_latent = torch.randn(1, 32, 2, round(56 / 24.0 * 40))
 
         engine = FakeEngine()
-        p = types.SimpleNamespace(
-            steps=4,
-            cfg_scale=1.0,
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(steps=4, cfg_scale=1.0, negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         request = types.SimpleNamespace(width=64, height=64, frames=56, include_audio=True)
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT)
 
@@ -468,10 +466,9 @@ class FromLatentMultiWindowInteractionTests(unittest.TestCase):
                     "encode_window_conditioning",
                     side_effect=lambda _p, _e, text, negative=False: encoded_prompts.append(text) or f"cond:{text}",
                 ),
-                patch.object(video_hires, "_upscale_or_copy", side_effect=lambda v, *_a, **_k: v.clone()),
-                patch.object(
-                    video_hires,
-                    "_refine_video_chunked",
+                patch("forge_h3.video_hires_decoupled._upscale_or_copy", side_effect=lambda v, *_a, **_k: v.clone()),
+                patch(
+                    "forge_h3.video_hires_decoupled._refine_video_chunked",
                     side_effect=lambda *_a, upscaled_video, **_k: upscaled_video.clone(),
                 ),
             ):
@@ -640,6 +637,11 @@ class TrimToStartAnchorContinuationTests(unittest.TestCase):
 @unittest.skipIf(torch is None, "needs torch")
 class MidStepInterruptAndDecodeFastExitTests(unittest.TestCase):
     """Mid-step interrupt during step 0 & step 1+ + decode_first_stage video fast-exit vs still preservation."""
+
+    def setUp(self):
+        from tests import forge_stubs
+
+        forge_stubs.install_comfy_kitchen_shim()
 
     def _fake_forge_state_modules(self, state):
         modules_pkg = types.ModuleType("modules")
@@ -921,21 +923,9 @@ class Upscale48FpsExportRegressionTests(unittest.TestCase):
                 last_frame=False,
                 references=0,
             )
-            p = types.SimpleNamespace(
-                prompt="fast runner",
-                negative_prompt="",
-                steps=8,
-                sampler_name="Euler",
-                scheduler="Simple",
-                cfg_scale=1.0,
-                sd_model=types.SimpleNamespace(generation=generation),
-                h3_desmear=temporal_desmear.DesmearSettings(
+            p = types.SimpleNamespace(prompt="fast runner", negative_prompt="", steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0, sd_model=types.SimpleNamespace(generation=generation), h3_state=H3RunState(media=MediaRunState(upscale=("FakeUpscaler", 2.0), controls=[]), desmear=DesmearRunState(settings=temporal_desmear.DesmearSettings(
                     mode=temporal_desmear.MODE_FULL_2X, steps=2, output_48fps=True
-                ),
-                h3_desmear_model="minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors",
-                h3_upscale=("FakeUpscaler", 2.0),
-                h3_controls=[],
-            )
+                ), model_path="minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors")))
             processed = types.SimpleNamespace(
                 infotexts=["fast runner\nSteps: 8"],
                 comments="",
@@ -946,8 +936,8 @@ class Upscale48FpsExportRegressionTests(unittest.TestCase):
 
             with (
                 patch.dict(sys.modules, {"modules": fake_modules, "modules.shared": fake_shared}),
-                patch.object(integration, "video_target", return_value=target_mp4),
-                patch.object(integration, "export_video", side_effect=fake_export_video),
+                patch.object(video_export, "video_target", return_value=target_mp4),
+                patch.object(video_export, "export_video", side_effect=fake_export_video),
                 patch.object(upscale_module, "free_vram", lambda: None),
                 patch.object(upscale_module, "frame_function", return_value=lambda frame: frame),
             ):

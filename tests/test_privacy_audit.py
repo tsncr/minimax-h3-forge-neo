@@ -18,9 +18,22 @@ import forge_stubs
 import numpy as np
 import torch
 
-from forge_h3 import extend, integration, media, temporal_desmear, video_save
+from forge_h3 import (
+    extend,
+    integration,
+    media,
+    temporal_desmear,
+    video_export,
+    video_save,
+)
 from forge_h3.contracts import FPS, SAMPLE_RATE, GenerationRequest, H3Error
 from forge_h3.native import oom_diag
+from forge_h3.run_state import (
+    ContinuationRunState,
+    DesmearRunState,
+    H3RunState,
+    MediaRunState,
+)
 
 
 class PortablePathAndResolutionTests(unittest.TestCase):
@@ -339,18 +352,7 @@ class MP4MetadataAndSidecarPrivacyTests(unittest.TestCase):
             if desmear_48fps
             else None
         )
-        fake_p = types.SimpleNamespace(
-            prompt="PRIVATE_PROMPT_XYZ <lora:secret_lora:0.85>",
-            negative_prompt="PRIVATE_NEG",
-            steps=8,
-            sampler_name="Euler",
-            scheduler="Simple",
-            cfg_scale=1.0,
-            h3_continuation=extend.ContinuationSettings(save_latent=True),
-            h3_upscale=({"upscaler": "4x-UltraSharp", "scale": 2.0} if with_upscale else None),
-            h3_desmear=desmear_cfg,
-            h3_desmear_model=("fake_temporal.safetensors" if desmear_48fps else None),
-        )
+        fake_p = types.SimpleNamespace(prompt="PRIVATE_PROMPT_XYZ <lora:secret_lora:0.85>", negative_prompt="PRIVATE_NEG", steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0, h3_state=H3RunState(media=MediaRunState(upscale={"upscaler": "4x-UltraSharp", "scale": 2.0} if with_upscale else None), continuation=ContinuationRunState(settings=extend.ContinuationSettings(save_latent=True)), desmear=DesmearRunState(settings=desmear_cfg, model_path="fake_temporal.safetensors" if desmear_48fps else None)))
         processed = types.SimpleNamespace(infotexts=[secret_infotext], info=secret_infotext, comments="", video_path="")
         opts = types.SimpleNamespace(
             h3_ffmpeg_path="",
@@ -369,8 +371,8 @@ class MP4MetadataAndSidecarPrivacyTests(unittest.TestCase):
 
         with (
             patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared), "modules.shared": fake_shared}),
-            patch.object(integration, "video_target", return_value=target),
-            patch.object(integration, "export_video", side_effect=fake_export),
+            patch.object(video_export, "video_target", return_value=target),
+            patch.object(video_export, "export_video", side_effect=fake_export),
             patch.object(integration.upscale_module, "free_vram", lambda: None),
             patch.object(integration.upscale_module, "frame_function", lambda _chosen: (lambda frame: frame)),
         ):
@@ -419,22 +421,13 @@ class MP4MetadataAndSidecarPrivacyTests(unittest.TestCase):
             )
             req = GenerationRequest(width=64, height=64, frames=39, mode="fl2va", include_audio=False)
             secret = "TOP_SECRET_PROMPT <lora:hidden_lora:1.0>"
-            fake_p = types.SimpleNamespace(
-                prompt=secret,
-                negative_prompt="",
-                steps=8,
-                sampler_name="Euler",
-                scheduler="Simple",
-                cfg_scale=1.0,
-                h3_continuation=extend.ContinuationSettings(
+            fake_p = types.SimpleNamespace(prompt=secret, negative_prompt="", steps=8, sampler_name="Euler", scheduler="Simple", cfg_scale=1.0, h3_state=H3RunState(continuation=ContinuationRunState(settings=extend.ContinuationSettings(
                     save_latent=True,
                     continue_from=str(cont_src.path),
                     overlap_frames=22,
                     crossfade_frames=0,
                     stitch_previous=True,
-                ),
-                h3_continuation_source=cont_src,
-            )
+                ), source=cont_src)))
             processed = types.SimpleNamespace(infotexts=[secret], info=secret, comments="", video_path="")
             opts = types.SimpleNamespace(
                 h3_ffmpeg_path="",
@@ -458,9 +451,9 @@ class MP4MetadataAndSidecarPrivacyTests(unittest.TestCase):
 
             with (
                 patch.dict(sys.modules, {"modules": types.SimpleNamespace(shared=fake_shared), "modules.shared": fake_shared}),
-                patch.object(integration, "video_target", return_value=target),
-                patch.object(integration, "export_video", side_effect=fake_export),
-                patch.object(integration, "stitch_videos", side_effect=fake_stitch),
+                patch.object(video_export, "video_target", return_value=target),
+                patch.object(video_export, "export_video", side_effect=fake_export),
+                patch.object(video_export, "stitch_videos", side_effect=fake_stitch),
             ):
                 integration._write_video(fake_p, processed, req, gen)
 

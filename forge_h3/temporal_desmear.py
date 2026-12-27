@@ -12,7 +12,6 @@ Targets fast-motion smearing, ghosting, and roping caused by H3's 4x temporal VA
 from __future__ import annotations
 
 import bisect
-import copy
 import os
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -812,76 +811,46 @@ def _run_masked_repair_segment(
     init_dtype,
 ) -> torch.Tensor:
     """Run one masked Pass-2 Euler repair pass with frozen video tokens and audio pinned bit-exact."""
-    from modules import sd_samplers
-
-    from . import continuation_runner, video_hires
-    from .native import patches
-    from .native.veda import bridge as veda_bridge
+    from . import continuation_runner, sampler_hooks, video_hires
 
     seg_frames = extend.pixel_frames(int(seg_v.shape[2]))
     shape = engine.prepare(seg_frames, width, height, seed)
     generation = engine.generation
-    p_s2 = copy.copy(p)
-
-    # Pin sliced audio (scaled to match sampler carry when audio is present).
     audio_scaled = video_hires._prepare_refine_audio(engine, seg_a, seg_v.dtype, keep_audio=True)
-    # Pin frozen video tokens so transformer.forward clamps their timestep and zeroes their velocity.
-    generation.pinned_video = seg_v.to(device=init_dev, dtype=init_dtype)
-    generation.video_denoise_mask = seg_m.to(device=init_dev, dtype=torch.float32)
-
-    try:
-        setup_attention_fn(p)
-        if reserve_low_rank_fn is not None:
-            reserve_low_rank_fn(p_s2)
-        reserve_video_fn(p_s2)
-
-        packed_init = generation.shapes.pack(seg_v, audio_scaled)
-        pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
-        sigmas = build_desmear_sigmas(settings.steps, engine.video_shift, pdd_heads=pdd_heads)
-        s2_steps = len(sigmas)
-
-        p_s2.width = width
-        p_s2.height = height
-        p_s2.steps = s2_steps
-        p_s2.denoising_strength = 0.99
-        p_s2.sampler_name = "Euler"
-        p_s2.sampler_noise_scheduler_override = video_hires.stage2_schedule_override(sigmas)
-        p_s2.seeds = [seed]
-        p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
-        raw_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
-        # Keep frozen positions bit-exact under Flow Matching CONST.noise_scaling.
-        noise_v, noise_a = generation.shapes.unpack(raw_noise[:1])
-        mask_dev = seg_m.to(device=init_dev, dtype=init_dtype)
-        pin_dev = seg_v.to(device=init_dev, dtype=init_dtype)
-        masked_noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
-        stage2_noise = generation.shapes.pack(masked_noise_v, noise_a).to(device=init_dev, dtype=init_dtype)
-        packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
-        p_s2.init_latent = packed_dev
-
-        sampler = sd_samplers.create_sampler("Euler", engine)
-        print(
-            f"[MiniMax H3] De-Smear repair: {seg_frames}f at {width}x{height}, {s2_steps} Euler steps, "
-            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
-        )
-        from .native import oom_diag
-
-        patches.begin_sampling()
-        try:
-            with oom_diag.phase("desmear_repair"):
-                refined = sampler.sample_img2img(
-                    p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                    steps=s2_steps, image_conditioning=image_cond,
-                )
-        finally:
-            patches.end_sampling()
-            veda_bridge.finish_if_active(generation)
-        if refined is None or continuation_runner.is_interrupted():
-            return seg_v
-        refined_v, _ = generation.shapes.unpack(refined[:1].float())
-        return torch.where(seg_m > 0, refined_v.detach().cpu().float(), seg_v.detach().cpu().float())
-    finally:
-        generation.pinned_video = None
-        generation.video_denoise_mask = None
+    pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+    sigmas = build_desmear_sigmas(settings.steps, engine.video_shift, pdd_heads=pdd_heads)
+    log_line = (
+        f"[MiniMax H3] De-Smear repair: {seg_frames}f at {width}x{height}, {len(sigmas)} Euler steps, "
+        f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
+    )
+    refined = sampler_hooks.run_masked_euler_pass(
+        p,
+        engine,
+        video_latent=seg_v,
+        audio_scaled=audio_scaled,
+        video_mask=seg_m,
+        width=width,
+        height=height,
+        seed=seed,
+        shape=shape,
+        sigmas=sigmas,
+        cur_c=cur_c,
+        cur_uc=cur_uc,
+        image_cond=image_cond,
+        setup_attention_fn=setup_attention_fn,
+        reserve_video_fn=reserve_video_fn,
+        reserve_low_rank_fn=reserve_low_rank_fn,
+        init_dev=init_dev,
+        init_dtype=init_dtype,
+        phase_name="desmear_repair",
+        stage_name="desmear_repair",
+        log_line=log_line,
+        schedule_override_fn=video_hires.stage2_schedule_override,
+    )
+    if refined is None or continuation_runner.is_interrupted():
+        return seg_v
+    refined_v, _ = generation.shapes.unpack(refined[:1].float())
+    return torch.where(seg_m > 0, refined_v.detach().cpu().float(), seg_v.detach().cpu().float())
 
 
 def desmear_latent(
@@ -1045,7 +1014,10 @@ def prepare_hold_decode(
         pinned_audio=(orig_audio_latent if include_audio else None),
         captured_video_latent=orig_video_latent,
     )
-    restore_engine_generation(engine, generation)
+    if hasattr(engine, "set_generation"):
+        engine.set_generation(generation)
+    else:
+        restore_engine_generation(engine, generation)
     return generation
 
 
@@ -1064,7 +1036,9 @@ def install_desmear_hook(
     from . import continuation_runner
 
     def _hook(eng, x):
-        call = getattr(p, "h3_continuation_sample_call", None)
+        from .run_state import get_run_state
+        state = get_run_state(p)
+        call = state.captured_sample_call if state is not None else None
         if not call:
             print("[MiniMax H3] De-Smear skipped: could not capture sampler conditioning.")
             return x

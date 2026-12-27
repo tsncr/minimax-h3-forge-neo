@@ -104,12 +104,12 @@ class LastFrameFlowTests(unittest.TestCase):
         return seen[0]
 
     def color(self, p):
-        return p.h3_last_frame.getpixel((0, 0))
+        return p.h3_state.media.last_frame.getpixel((0, 0))
 
     def test_the_panels_last_frame_alone(self):
         p = Txt2Img()
         text = self.generate(p, Image.new("RGB", (300, 100), "blue"))
-        self.assertEqual(p.h3_last_frame.size, (WIDTH, HEIGHT))
+        self.assertEqual(p.h3_state.media.last_frame.size, (WIDTH, HEIGHT))
         self.assertEqual([kf["resolved_frame_index"] for kf in self.engine.generation.keyframes], [FRAMES - 1])
         self.assertEqual(text, frame_line.LAST.format(shot=1, seconds=FRAMES / 24) + "\n\na bird takes off")
         # the prompt itself, and so the infotext, stay as written
@@ -143,8 +143,8 @@ class LastFrameFlowTests(unittest.TestCase):
         self.assertEqual(integration.panel_frames(("Video", True, 3.0)), {"last_frame": None, "frame_instruction": False})
         p = Txt2Img(gallery=Image.new("RGB", (64, 64), "green"))
         integration.script_before_process(p, "Video", True, 3.0)
-        self.assertTrue(p.h3_request.last_frame)
-        self.assertFalse(p.h3_frame_instruction)
+        self.assertTrue(p.h3_state.request.last_frame)
+        self.assertFalse(p.h3_state.media.frame_instruction)
 
     def test_the_last_frame_of_an_api_call(self):
         picture = Image.new("RGB", (8, 8), "blue")
@@ -163,8 +163,8 @@ class LastFrameFlowTests(unittest.TestCase):
         self.use_ref2va()
         p = Txt2Img(references=[Image.new("RGB", (64, 64), "green")])
         self.assertEqual(self.generate(p, picture), "a bird takes off")
-        self.assertIsNone(p.h3_last_frame)
-        self.assertEqual(p.h3_request.references, 1)
+        self.assertIsNone(p.h3_state.media.last_frame)
+        self.assertEqual(p.h3_state.request.references, 1)
 
 
 if __name__ == "__main__":

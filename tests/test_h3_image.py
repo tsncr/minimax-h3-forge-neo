@@ -686,7 +686,7 @@ class H3ImageFlowTests(unittest.TestCase):
         p = Txt2Img()
         p.distilled_cfg_scale, p.steps, p.sampler_name, p.cfg_scale, p.scheduler = 12.0, 6, "Euler", 1.0, "Simple"
         cond = self.run_still(p)
-        request = p.h3_request
+        request = p.h3_state.request
         self.assertEqual((request.variant, request.mode, request.frames, request.audio_shift), (H3_IMAGE, "fl2va", 1, 1.0))
         self.assertEqual(p.distilled_cfg_scale, 1.0)
         # MiniMax's reference recipe: Simple at 6 steps lands on the grid the file declares
@@ -768,9 +768,9 @@ class H3ImageFlowTests(unittest.TestCase):
                 stack.enter_context(patch.object(module, "REF_SHORT_EDGE", 64))
                 stack.enter_context(patch.object(module, "REF_VAE_MAX_SHORT_EDGE", 128))
             self.run_still(p)
-            self.assertEqual((p.h3_request.mode, p.h3_request.references), ("ref2va", 2))
+            self.assertEqual((p.h3_state.request.mode, p.h3_state.request.references), ("ref2va", 2))
             # the img2img input (50x50) and the gallery picture (100x50), each to a 64 short edge for the VAE
-            self.assertEqual([tuple(image.shape[1:3]) for image in p.h3_references], [(64, 64), (64, 128)])
+            self.assertEqual([tuple(image.shape[1:3]) for image in p.h3_state.media.references], [(64, 64), (64, 128)])
             self.assertEqual([tuple(image.shape[1:3]) for image in self.engine.text_processing_engine_h3.images],
                              [(64, 64), (64, 128)])
             self.assertEqual(self.engine.text_processing_engine_h3.reserved_for, ([(64, 64), (64, 128)], []))
@@ -810,7 +810,7 @@ class H3ImageFlowTests(unittest.TestCase):
             self.assertEqual(len(text.images), 1)
             self.assertEqual(float(text.images[0].max()), 0.0)
             self.assertEqual(len(self.engine.generation.refs), 1)
-            self.assertEqual(p.h3_request.mode, "fl2va")
+            self.assertEqual(p.h3_state.request.mode, "fl2va")
             self.assertEqual(p.extra_generation_params["H3 Blank reference"], "33-100%")
             self.assertNotIn("H3 References", p.extra_generation_params)
             p.clear_prompt_cache.assert_called()
@@ -883,7 +883,7 @@ class H3ImageFlowTests(unittest.TestCase):
                 runs[name] = p
         self.assertEqual([type(runs[name].rng).__name__ for name in runs], ["ImageRNG", "ImageRNG", "ShuffledRNG"])
         torch.testing.assert_close(runs["blank"].modified_noise, runs["text"].modified_noise, rtol=0, atol=0)
-        key, shape = edit_noise.pictures_key(runs["edit"].h3_references), self.engine.generation.shapes.video
+        key, shape = edit_noise.pictures_key(runs["edit"].h3_state.media.references), self.engine.generation.shapes.video
         self.assertGreater(key, 0)
         torch.testing.assert_close(runs["edit"].modified_noise, edit_noise.shuffle(runs["text"].modified_noise, key, shape),
                                    rtol=0, atol=0)
@@ -894,7 +894,7 @@ class H3ImageFlowTests(unittest.TestCase):
             self.small_pictures(stack)
             p = Img2Img()
             self.run_still(p, True, 33, 100)
-        self.assertEqual((p.h3_request.mode, p.h3_request.references), ("ref2va", 1))
+        self.assertEqual((p.h3_state.request.mode, p.h3_state.request.references), ("ref2va", 1))
         self.assertIsNone(self.engine.generation.blank)
         self.assertFalse(self.engine.text_processing_engine_h3.plain_too)
         self.assertNotIn("H3 Blank reference", p.extra_generation_params)
@@ -911,7 +911,7 @@ class H3ImageFlowTests(unittest.TestCase):
             result = Image.new("RGB", (p.width, p.height), "blue")
             info = self.engine.snapback_info(p, result)
             self.assertEqual({k: v for k, v in info.items() if k != "reference"},
-                             {"version": 1, "seen_size": (int(p.h3_references[0].shape[2]), int(p.h3_references[0].shape[1])),
+                             {"version": 1, "seen_size": (int(p.h3_state.media.references[0].shape[2]), int(p.h3_state.media.references[0].shape[1])),
                               "preset": "h3image", "align": "affine"})
             self.assertEqual((info["reference"].mode, info["reference"].size), ("RGB", result.size))
             self.assertEqual(info["reference"].getpixel((0, 0)), (255, 0, 0))
@@ -937,7 +937,7 @@ class H3ImageFlowTests(unittest.TestCase):
         from test_flow import Txt2Img
         p = Txt2Img()
         integration.before_process(p, "Video", True)
-        self.assertEqual((p.h3_request.output, p.h3_request.variant), ("Still image", H3_IMAGE))
+        self.assertEqual((p.h3_state.request.output, p.h3_state.request.variant), ("Still image", H3_IMAGE))
         with self.assertRaisesRegex(H3Error, "pictures only"):
             integration.before_process(Txt2Img(), "Still image", True, ref_audios=("voice.wav",))
 

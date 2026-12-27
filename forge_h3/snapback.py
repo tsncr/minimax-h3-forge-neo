@@ -43,10 +43,13 @@ def edit_info(p, image: Image.Image):
     """None, or for an edit of <Picture 1>: that picture at the size of `image` ("reference"), the size the VAE saw it
     at ("seen_size"), Snapback's preset for the variant ("preset"), the alignment Snapback applies first ("align") and
     the layout version ("version")."""
-    request = getattr(p, "h3_request", None)
+    from .run_state import get_run_state
+
+    state = get_run_state(p)
+    request = state.request if state is not None else getattr(p, "h3_request", None)
     if request is None or request.output != "Still image" or request.mode != "ref2va":
         return None
-    references = getattr(p, "h3_references", None)
+    references = state.media.references if state is not None else getattr(p, "h3_references", None)
     if not references or getattr(p, "image_mask", None) is not None:
         return None
     pictures = getattr(p, "init_images", None)

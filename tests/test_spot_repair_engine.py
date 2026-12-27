@@ -16,6 +16,7 @@ from PIL import Image
 
 from forge_h3 import extend, integration, recent_latents, spot_repair, temporal_desmear
 from forge_h3.contracts import H3Error
+from forge_h3.run_state import ContinuationRunState, H3RunState, SpotRepairRunState
 
 
 def _make_mask_b64(mask_hw: np.ndarray, *, data_url: bool = False) -> str:
@@ -634,13 +635,7 @@ def test_integration_bridge_bg_lock_and_clear():
         video_denoise_mask=None,
     )
     engine = types.SimpleNamespace(generation=gen)
-    p = types.SimpleNamespace(
-        sd_model=engine,
-        h3_continuation_source=types.SimpleNamespace(video_latent=left_v),
-        h3_continuation_end_source=types.SimpleNamespace(video_latent=right_v),
-        extra_generation_params={},
-        h3_sr_bridge_pinned=False,
-    )
+    p = types.SimpleNamespace(sd_model=engine, extra_generation_params={}, h3_state=H3RunState(continuation=ContinuationRunState(source=types.SimpleNamespace(video_latent=left_v), end_source=types.SimpleNamespace(video_latent=right_v)), spot_repair=SpotRepairRunState(bridge_bg_pinned=False)))
     job = spot_repair.ArmedSpotRepairJob(
         tab="txt2img",
         source_path="/tmp/clip.h3full.safetensors",
@@ -661,12 +656,12 @@ def test_integration_bridge_bg_lock_and_clear():
     cont = types.SimpleNamespace(overlap_frames=22)
 
     integration._apply_bridge_bg_lock(p, engine, job, cont)
-    assert p.h3_sr_bridge_pinned is True
+    assert p.h3_state.spot_repair.bridge_bg_pinned is True
     assert gen.pinned_video is not None and gen.video_denoise_mask is not None
     assert spot_repair.INFOTEXT in p.extra_generation_params
 
     integration._clear_bridge_bg_lock(p)
-    assert p.h3_sr_bridge_pinned is False
+    assert p.h3_state.spot_repair.bridge_bg_pinned is False
     assert gen.pinned_video is None and gen.video_denoise_mask is None
 
 

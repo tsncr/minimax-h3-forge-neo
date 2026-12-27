@@ -200,7 +200,7 @@ class FlowTests(unittest.TestCase):
         p = Img2Img(gallery=Image.new("RGB", (300, 100), "blue"))
         cond = self.run_until_sampling(p)
         self.assertEqual((p.batch_size, p.denoising_strength), (1, 1.0))
-        self.assertTrue(p.h3_request.first_frame and p.h3_request.last_frame)
+        self.assertTrue(p.h3_state.request.first_frame and p.h3_state.request.last_frame)
         self.assertEqual(p.extra_generation_params["H3 First frame"], True)
         self.assertEqual(p.extra_generation_params["H3 Last frame"], True)
         p.clear_prompt_cache.assert_called()
@@ -339,7 +339,7 @@ class FlowTests(unittest.TestCase):
         out = dit(p.modified_noise, torch.tensor([900.0]), cond[0].unsqueeze(0))
         self.assertTrue(torch.isfinite(out).all())
         # a FastH3 checkpoint (recognized in before_process) takes the VSA tiling it was trained with
-        p.h3_fast = True
+        p.h3_state.fast = True
         integration._set_sparse_attention(p)
         attention = self.engine.generation.sparse
         self.assertEqual((attention.vsa, attention.topk_ratio), (True, sparse.VSA_KEEP_RATIO))
@@ -351,13 +351,13 @@ class FlowTests(unittest.TestCase):
         self.run_until_sampling(p)
         # a square picture in the 96x64 box: both keyframes and the request agree on the settled size
         self.assertEqual((p.width, p.height, p.resize_mode), (64, 64, keyframes.RESIZE_AND_FILL))
-        self.assertEqual((p.h3_request.width, p.h3_request.height), (64, 64))
+        self.assertEqual((p.h3_state.request.width, p.h3_state.request.height), (64, 64))
         self.assertEqual({tuple(kf["latent"].shape) for kf in self.engine.generation.keyframes}, {(1, 24, 1, 4, 4)})
 
     def test_txt2img_gallery_is_the_last_frame_only(self):
         p = Txt2Img(gallery=Image.new("RGB", (64, 64), "green"))
         self.run_until_sampling(p)
-        self.assertFalse(p.h3_request.first_frame)
+        self.assertFalse(p.h3_state.request.first_frame)
         self.assertEqual(len(self.engine.text_processing_engine_h3.images), 1)
         self.assertEqual([kf["resolved_frame_index"] for kf in self.engine.generation.keyframes], [FRAMES - 1])
         self.assertFalse(hasattr(p, "init_latent"))
@@ -389,8 +389,8 @@ class FlowTests(unittest.TestCase):
         self.use_ref2va()
         p = Txt2Img(references=[Image.new("RGB", (300, 100), "blue"), Image.new("RGB", (40, 80), "green")])
         cond = self.run_until_sampling(p)
-        self.assertEqual((p.h3_request.mode, p.h3_request.references), ("ref2va", 2))
-        self.assertFalse(p.h3_request.keyframes)
+        self.assertEqual((p.h3_state.request.mode, p.h3_state.request.references), ("ref2va", 2))
+        self.assertFalse(p.h3_state.request.keyframes)
         self.assertEqual((p.extra_generation_params["H3 Mode"], p.extra_generation_params["H3 References"]), ("Ref2VA", 2))
         p.clear_prompt_cache.assert_called()
         # <Picture 1>, <Picture 2> in gallery order, each scaled to the 96x64 clip area at most, sides rounded to 32
@@ -412,7 +412,7 @@ class FlowTests(unittest.TestCase):
         self.use_ref2va()
         p = Img2Img(references=[Image.new("RGB", (64, 64), "green")])
         cond = self.run_until_sampling(p)
-        self.assertEqual((p.h3_request.references, p.h3_request.first_frame), (2, False))
+        self.assertEqual((p.h3_state.request.references, p.h3_state.request.first_frame), (2, False))
         self.assertNotIn("H3 First frame", p.extra_generation_params)
         # the original input picture (50x50 red), not Forge's resized copy, comes first; no first frame is kept
         first, second = self.engine.text_processing_engine_h3.images
@@ -438,7 +438,7 @@ class FlowTests(unittest.TestCase):
         p.prompt = "<Picture 1> speaks with the voice of <Audio 1> over the beat of <Audio 2>"
         with self.fake_audio({"voice.wav": 2.0, "beat.mp3": 2.5}):
             cond = self.run_until_sampling(p, ref_audios=("voice.wav", None, "beat.mp3"))
-        self.assertEqual((p.h3_request.references, p.h3_request.reference_audios), (1, 2))
+        self.assertEqual((p.h3_state.request.references, p.h3_state.request.reference_audios), (1, 2))
         self.assertEqual(p.extra_generation_params["H3 Reference audios"], 2)
         p.clear_prompt_cache.assert_called()
         # the text encoder sees one picture and two audio labels; the DiT gets their latents at 40 per second
@@ -488,7 +488,7 @@ class FlowTests(unittest.TestCase):
         probe, read, sound = self.fake_videos({"dance.mp4": (40, 30, 3.0, True), "clip.wav": (0, 0, 2.5, False)})
         with probe, read, sound:
             cond = self.run_until_sampling(p, ref_audios=("clip.wav",), ref_videos=(None, "dance.mp4"))
-        self.assertEqual((p.h3_request.references, p.h3_request.reference_videos, p.h3_request.reference_audios), (1, 1, 1))
+        self.assertEqual((p.h3_state.request.references, p.h3_state.request.reference_videos, p.h3_state.request.reference_audios), (1, 1, 1))
         self.assertEqual(p.extra_generation_params["H3 Reference videos"], 1)
         # 3 s at 24 FPS on its own 32-rounded size, cut to the 39-frame clip (17n + 5); the soundtrack is whole
         refs = self.engine.generation.refs
@@ -526,7 +526,7 @@ class FlowTests(unittest.TestCase):
             p = Txt2Img()
             p.batch_size = 362
             integration.before_process(p, "Video", True, 3.0, (), ("song.mp4",))
-        (video,) = p.h3_reference_videos
+        (video,) = p.h3_state.media.reference_videos
         self.assertEqual((video.frames.shape[0], video.soundtrack.shape[-1]), (345, 15 * 32000))
 
     def test_reference_video_without_soundtrack_and_its_errors(self):
@@ -542,10 +542,10 @@ class FlowTests(unittest.TestCase):
             # longer videos are cut to what still fits in the 15 s, not refused
             p = Txt2Img()
             integration.before_process(p, "Video", True, 3.0, (), ("long.mp4",))
-            self.assertEqual(len(p.h3_reference_videos), 1)
+            self.assertEqual(len(p.h3_state.media.reference_videos), 1)
             p = Txt2Img()
             integration.before_process(p, "Video", True, 3.0, (), ("b.mp4", "a.mp4", "b.mp4"))  # 10 + 2.5 + 2.5 s
-            self.assertEqual(len(p.h3_reference_videos), 3)
+            self.assertEqual(len(p.h3_state.media.reference_videos), 3)
             with self.assertRaisesRegex(H3Error, r"15 seconds in all; a.mp4 would get 0.0 of them"):
                 integration.before_process(Txt2Img(), "Video", True, 3.0, (), ("b.mp4", "b.mp4", "a.mp4"))
             with self.assertRaisesRegex(H3Error, r"at least 2 seconds; short.mp4 lasts 1.5"):
@@ -553,7 +553,7 @@ class FlowTests(unittest.TestCase):
             # a Still image cuts every reference video to the shortest grid length, 5 frames
             p = Txt2Img()
             integration.before_process(p, "Still image", True, 3.0, (), ("tiny.mp4",))
-            self.assertEqual(p.h3_reference_videos[0].frames.shape[0], 5)
+            self.assertEqual(p.h3_state.media.reference_videos[0].frames.shape[0], 5)
         sys.modules["modules.sd_models"].get_closet_checkpoint_match = lambda value: types.SimpleNamespace(
             filename=str(self.root / "model.safetensors"))
         with self.assertRaisesRegex(H3Error, "Reference videos need a Ref2VA checkpoint"):
@@ -599,7 +599,7 @@ class FlowTests(unittest.TestCase):
         with probe, read as reader, sound, patch.object(references, "media_kind", side_effect=lambda path, ffmpeg="": kinds[path]):
             self.run_until_sampling(p, ref_media=["voice.wav", "b.mp4", None, "beat.mp3", "a.mp4"])
         self.assertEqual([call.args[0] for call in reader.call_args_list], ["b.mp4", "a.mp4"])
-        self.assertEqual((p.h3_request.reference_videos, p.h3_request.reference_audios), (2, 2))
+        self.assertEqual((p.h3_state.request.reference_videos, p.h3_state.request.reference_audios), (2, 2))
         # b.mp4's soundtrack is <Audio 1>; the clips follow in upload order
         refs = self.engine.generation.refs
         self.assertEqual([r["kind"] for r in refs], ["video_audio", "video", "audio", "audio"])
@@ -610,7 +610,7 @@ class FlowTests(unittest.TestCase):
         _probe, _read, sound = self.fake_videos({"song.wav": (0, 0, 9.0, False)})
         with sound:
             cond = self.run_until_sampling(p, guide={"video": None, "audio": "song.wav", "frame": 0, "soundtrack": True})
-        self.assertEqual(p.h3_request.guide_index, 0)
+        self.assertEqual(p.h3_state.request.guide_index, 0)
         self.assertEqual(p.extra_generation_params["H3 Guide frame"], 0)
         # FL2VA without keyframes: the guide is the only keyframe, its audio cut to the 22-frame clip's 37 latents
         (guide,) = self.engine.generation.keyframes
@@ -678,7 +678,7 @@ class FlowTests(unittest.TestCase):
         with (patch.object(fun_control, "load", return_value=(patcher, {"injection_layers": (0, 1), "inpaint_post_norm": True})),
               patch.object(control, "read_video", side_effect=lambda path, w, h, n, ffmpeg, cover: reads[path][:n])):
             cond = self.run_until_sampling(p, control=settings)
-        self.assertTrue(p.h3_request.control)
+        self.assertTrue(p.h3_state.request.control)
         (run,) = self.engine.generation.controls
         # gray control (24) | visibility (1) | masked dance (24), on the 22-frame clip's latent grid
         self.assertEqual(tuple(run.hint.shape), (1, 49, 7, HEIGHT // 16, WIDTH // 16))
@@ -775,19 +775,21 @@ class FlowTests(unittest.TestCase):
             p = Txt2Img()
             self.run_until_sampling(p, guide={"video": None, "audio": "song.wav", "frame": 12, "soundtrack": True},
                                     soundtrack="Guide")
-            self.assertEqual(p.h3_soundtrack.shape, (2, 16000 + 64000))
-            self.assertEqual(float(np.abs(p.h3_soundtrack[:, :16000]).max()), 0.0)
-            self.assertTrue(np.array_equal(p.h3_soundtrack[:, 16000:], tone))
+            self.assertEqual(p.h3_state.media.soundtrack.shape, (2, 16000 + 64000))
+            self.assertEqual(float(np.abs(p.h3_state.media.soundtrack[:, :16000]).max()), 0.0)
+            self.assertTrue(np.array_equal(p.h3_state.media.soundtrack[:, 16000:], tone))
             self.assertEqual(p.extra_generation_params["H3 Soundtrack"], "Guide")
             # the first reference video's sound, whether or not H3 hears it
             self.use_ref2va()
+            from forge_h3.run_state import ensure_run_state
+
             p = Txt2Img(references=[Image.new("RGB", (64, 64))])
-            p.h3_soundtrack = None
+            ensure_run_state(p).media.soundtrack = None
             with patch.object(references, "read_video", side_effect=lambda path, w, h, n, ffmpeg="", cover=False:
                               np.zeros((min(n, 48), h, w, 3), dtype=np.uint8)):
                 integration.before_process(p, "Video", True, ref_videos=("talk.mp4",), keep_soundtrack=False,
                                            soundtrack="Reference video 1")
-            self.assertTrue(np.array_equal(p.h3_soundtrack, tone * 0.25))
+            self.assertTrue(np.array_equal(p.h3_state.media.soundtrack, tone * 0.25))
             # a source without sound, a missing source and an unknown name are refused
             with self.assertRaisesRegex(H3Error, "Soundtrack Control video needs a control video"):
                 integration.before_process(Txt2Img(), "Video", True, soundtrack="Control video")
@@ -799,7 +801,7 @@ class FlowTests(unittest.TestCase):
             p = Txt2Img()
             with patch("builtins.print"):
                 integration.before_process(p, "Video", False, soundtrack="Guide")
-            self.assertIsNone(p.h3_soundtrack)
+            self.assertIsNone(p.h3_state.media.soundtrack)
         self.assertIsNone(references.source_soundtrack("Generated"))
 
     def test_forge_preprocessors_get_their_slider_defaults_and_fail_with_a_clear_message(self):
@@ -866,7 +868,7 @@ class FlowTests(unittest.TestCase):
         integration.process(p)
         integration.before_sampling(p, torch.zeros(1, 4, HEIGHT // 8, WIDTH // 8))
         generation = self.engine.generation
-        self.assertEqual((p.h3_request.frames, p.h3_request.mode), (1, "fl2va"))
+        self.assertEqual((p.h3_state.request.frames, p.h3_state.request.mode), (1, "fl2va"))
         self.assertEqual(generation.shapes.video, (1, 24, 1, HEIGHT // 16, WIDTH // 16))
         self.assertEqual(generation.shapes.audio, (1, 32, 2, 2))
         cond = self.engine.get_learned_conditioning([p.prompt])
@@ -915,7 +917,7 @@ class FlowTests(unittest.TestCase):
         p = Txt2Img()
         p.script_args = [3] + p.script_args[1:]
         integration.before_process(p, "Still image", True)
-        self.assertIsNotNone(p.h3_request)
+        self.assertIsNotNone(p.h3_state.request)
         p = Txt2Img()
         p.script_args = [3] + p.script_args[1:]
         with self.assertRaisesRegex(H3Error, "For video, select Script: None"):
@@ -924,9 +926,9 @@ class FlowTests(unittest.TestCase):
     def test_still_image_edits_with_an_fl2va_checkpoint(self):
         p = Img2Img(gallery=Image.new("RGB", (300, 100), "blue"))
         integration.before_process(p, "Still image", True)
-        self.assertEqual(p.h3_request.mode, "ref2va")
-        self.assertEqual(p.h3_request.references, 2)
-        self.assertFalse(p.h3_request.first_frame or p.h3_request.last_frame)
+        self.assertEqual(p.h3_state.request.mode, "ref2va")
+        self.assertEqual(p.h3_state.request.references, 2)
+        self.assertFalse(p.h3_state.request.first_frame or p.h3_state.request.last_frame)
         self.assertEqual((p.batch_size, p.denoising_strength), (1, 1.0))
         p.sd_model = self.engine
         integration.process(p)
@@ -947,7 +949,7 @@ class FlowTests(unittest.TestCase):
     def test_still_image_takes_a_gallery_picture_in_txt2img(self):
         p = Txt2Img(gallery=Image.new("RGB", (64, 64)))
         integration.before_process(p, "Still image", True)
-        self.assertEqual((p.h3_request.mode, p.h3_request.references), ("ref2va", 1))
+        self.assertEqual((p.h3_state.request.mode, p.h3_state.request.references), ("ref2va", 1))
 
     def test_still_image_needs_ref2va_for_reference_audio_and_video(self):
         p = Img2Img()

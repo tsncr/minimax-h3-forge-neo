@@ -57,6 +57,7 @@ from .text_engine import (
 # videos and audio labels, no edit wording; its text connector gives the 32B encoder's conditioning (Wan2GP's distilled
 # encoder shares the 32B one's encode)
 TEXT_ENGINES = {H3: MiniMaxH3TextEngine, PH3_IMAGE: PH3ImageTextEngine, H3_IMAGE: H3ImageTextEngine}
+_UNSET = object()
 
 
 def encode_memory(shape, dtype) -> int:
@@ -511,12 +512,58 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             from ..blank_reference import thresholds
             # the slider percentages as the model's own noise levels (MiniMax-H3-Image's grid)
             blank = thresholds(window, self.forge_objects.unet.model.predictor.percent_to_sigma)
-        self.generation = Generation(shapes=shapes, seed=seed, audio_scale=self.video_shift / self.audio_shift,
-                                     keyframes=keyframes, refs=refs,
-                                     vision_spans=list(self.text_processing_engine_h3.vision_spans), blank=blank)
-        self.generation.controls = [self._control_run(control, shapes) for control in self.controls]
-        self.forge_objects.unet.model.diffusion_model.generation = self.generation
+        gen = Generation(shapes=shapes, seed=seed, audio_scale=self.video_shift / self.audio_shift,
+                         keyframes=keyframes, refs=refs,
+                         vision_spans=list(self.text_processing_engine_h3.vision_spans), blank=blank)
+        gen.controls = [self._control_run(control, shapes) for control in self.controls]
+        self.set_generation(gen)
         return (1, 1, shapes.video_size + math.prod(shapes.audio[1:]))
+
+    def set_generation(self, generation) -> None:
+        """Atomically assign `self.generation` and `diffusion_model.generation` to the same object."""
+        self.generation = generation
+        unet = getattr(getattr(self, "forge_objects", None), "unet", None)
+        dm = getattr(getattr(unet, "model", None), "diffusion_model", None)
+        if dm is not None:
+            dm.generation = generation
+
+    def scoped_conditioning(self, *, first_frame=_UNSET, last_frame=_UNSET, guide=_UNSET,
+                            guide_latents=_UNSET, controls=_UNSET):
+        """Context manager to temporarily override conditioning slots and restore them on exit."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _ctx():
+            saved = {}
+            updates = {
+                "first_frame": first_frame,
+                "last_frame": last_frame,
+                "guide": guide,
+                "guide_latents": guide_latents,
+                "controls": controls,
+            }
+            for attr, val in updates.items():
+                if val is _UNSET:
+                    continue
+                saved[attr] = getattr(self, attr, None)
+                if attr == "guide" and callable(getattr(self, "set_guide", None)):
+                    self.set_guide(val)
+                elif attr == "guide_latents" and callable(getattr(self, "set_guide_latents", None)):
+                    self.set_guide_latents(val)
+                else:
+                    setattr(self, attr, val)
+            try:
+                yield self
+            finally:
+                for attr, old_val in saved.items():
+                    if attr == "guide" and callable(getattr(self, "set_guide", None)):
+                        self.set_guide(old_val)
+                    elif attr == "guide_latents" and callable(getattr(self, "set_guide_latents", None)):
+                        self.set_guide_latents(old_val)
+                    else:
+                        setattr(self, attr, old_val)
+
+        return _ctx()
 
     def _control_run(self, control, shapes) -> fun_control.ControlRun:
         # ComfyUI MiniMaxH3FunControlPatch.prepare_control_latent: the control video, then for inpainting the

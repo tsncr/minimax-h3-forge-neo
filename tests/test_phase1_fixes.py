@@ -15,6 +15,14 @@ except ImportError:
     torch = None
     nn = None
 
+from forge_h3.run_state import (
+    ContinuationRunState,
+    H3RunState,
+    MediaRunState,
+    SpotRepairRunState,
+    VideoHiresRunState,
+)
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class Phase1BoundaryFixesTests(unittest.TestCase):
@@ -274,22 +282,15 @@ class Phase1OrchestrationFixesTests(unittest.TestCase):
         from forge_h3 import integration
 
         restored = []
-        p = types.SimpleNamespace(
-            h3_spot_repair_sampler_restore=lambda: restored.append(True),
-            h3_continuation_source=object(),
-            h3_guide=object(),
-            h3_controls=[object()],
-            h3_reference_videos=[object()],
-            h3_video_hires_decoupled=True,
-        )
+        p = types.SimpleNamespace(h3_state=H3RunState(media=MediaRunState(guide=object(), controls=[object()], reference_videos=[object()]), continuation=ContinuationRunState(source=object()), video_hires=VideoHiresRunState(decoupled=True), spot_repair=SpotRepairRunState(sampler_restore=lambda: restored.append(True))))
         integration._release_heavy_h3_attrs(p)
         self.assertEqual(restored, [True])
-        self.assertIsNone(p.h3_spot_repair_sampler_restore)
-        self.assertIsNone(p.h3_continuation_source)
-        self.assertIsNone(p.h3_guide)
-        self.assertEqual(p.h3_controls, [])
-        self.assertEqual(p.h3_reference_videos, [])
-        self.assertFalse(p.h3_video_hires_decoupled)
+        self.assertIsNone(p.h3_state.spot_repair.sampler_restore)
+        self.assertIsNone(p.h3_state.continuation.source)
+        self.assertIsNone(p.h3_state.media.guide)
+        self.assertEqual(p.h3_state.media.controls, [])
+        self.assertEqual(p.h3_state.media.reference_videos, [])
+        self.assertFalse(p.h3_state.video_hires.decoupled)
 
     def test_bug1_better_sound_uses_engine_flag_only(self):
         from forge_h3 import integration, video_hires
@@ -298,13 +299,7 @@ class Phase1OrchestrationFixesTests(unittest.TestCase):
         fake_vae = types.SimpleNamespace(first_stage_model=types.SimpleNamespace(decode=lambda _z: None))
         engine = types.SimpleNamespace(better_sound=False, forge_objects=types.SimpleNamespace(vae=fake_vae))
         req = types.SimpleNamespace(output="Video")
-        p = types.SimpleNamespace(
-            h3_better_sound=True,
-            h3_spot_repair_job=None,
-            h3_video_hires=vh,
-            h3_video_hires_windows=[object(), object()],
-            h3_video_hires_source=types.SimpleNamespace(video_latent=torch.zeros(1, 24, 12, 4, 4)),
-        )
+        p = types.SimpleNamespace(h3_state=H3RunState(better_sound_requested=True, video_hires=VideoHiresRunState(settings=vh, windows=[object(), object()], source=types.SimpleNamespace(video_latent=torch.zeros(1, 24, 12, 4, 4))), spot_repair=SpotRepairRunState(job=None)))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
 
     def test_bug4_spot_repair_auto_disarms_on_postprocess_success(self):
@@ -323,12 +318,7 @@ class Phase1OrchestrationFixesTests(unittest.TestCase):
                 veda=None,
             )
             engine = types.SimpleNamespace(generation=gen, release_generation=lambda: None)
-            p = types.SimpleNamespace(
-                h3_request=types.SimpleNamespace(output="Video"),
-                h3_spot_repair_job=job,
-                h3_video_hires_decoupled=False,
-                sd_model=engine,
-            )
+            p = types.SimpleNamespace(sd_model=engine, h3_state=H3RunState(request=types.SimpleNamespace(output="Video"), video_hires=VideoHiresRunState(decoupled=False), spot_repair=SpotRepairRunState(job=job)))
             processed = types.SimpleNamespace(comments="")
             fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
             fake_patches = types.SimpleNamespace(reset_sampling=lambda **_k: None, end_sampling=lambda **_k: None)

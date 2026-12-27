@@ -12,6 +12,8 @@ try:
 except ImportError:
     torch = None
 
+from forge_h3.run_state import H3RunState
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class VedaLayoutAndRunnerTests(unittest.TestCase):
@@ -231,24 +233,14 @@ class VedaLayoutAndRunnerTests(unittest.TestCase):
         req = types.SimpleNamespace(output="Video", mode="fl2va")
 
         # Small grid (608x384x124f = 8436 tok < 16384): Veda skipped cleanly, stays dense.
-        p_small = types.SimpleNamespace(
-            sd_model=types.SimpleNamespace(generation=small_gen, mode="fl2va"),
-            h3_request=req,
-            h3_attention_mode=bridge.ATTN_VEDA,
-            h3_veda_options=bridge.VedaOptions(),
-        )
+        p_small = types.SimpleNamespace(sd_model=types.SimpleNamespace(generation=small_gen, mode="fl2va"), h3_state=H3RunState(request=req, attention_mode=bridge.ATTN_VEDA, veda_options=bridge.VedaOptions()))
         with patch.object(bridge, "create_runner", return_value=sentinel) as mock_create:
             integration._set_sparse_attention(p_small)
             mock_create.assert_not_called()
         self.assertIsNone(small_gen.veda)
 
         # Full grid (1024x640x124f = 23680 tok >= 16384): Veda enabled.
-        p_full = types.SimpleNamespace(
-            sd_model=types.SimpleNamespace(generation=full_gen, mode="fl2va"),
-            h3_request=req,
-            h3_attention_mode=bridge.ATTN_VEDA,
-            h3_veda_options=bridge.VedaOptions(),
-        )
+        p_full = types.SimpleNamespace(sd_model=types.SimpleNamespace(generation=full_gen, mode="fl2va"), h3_state=H3RunState(request=req, attention_mode=bridge.ATTN_VEDA, veda_options=bridge.VedaOptions()))
         with patch.object(bridge, "create_runner", return_value=sentinel) as mock_create:
             integration._set_sparse_attention(p_full)
             mock_create.assert_called_once()

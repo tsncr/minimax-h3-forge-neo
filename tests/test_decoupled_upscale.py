@@ -18,6 +18,17 @@ try:
 except ImportError:
     torch = None
 
+from forge_h3 import video_export
+from forge_h3.run_state import (
+    ContinuationRunState,
+    DecoupledHiresCache,
+    DesmearRunState,
+    H3RunState,
+    MediaRunState,
+    SpotRepairRunState,
+    VideoHiresRunState,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -454,16 +465,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             strength=0.75,
             keep_audio=True,
         )
-        p = types.SimpleNamespace(
-            cfg_scale=2.0,
-            prompt=prompts[0],
-            negative_prompt="bad",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=2.0, prompt=prompts[0], negative_prompt="bad", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "cond:beat A", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
         first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
 
@@ -574,16 +580,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
         first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
 
@@ -651,16 +652,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
 
         with (
@@ -723,16 +719,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, fake_shared, _events, _unloads = self._make_runtime_patches(_InterruptingSampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55, keep_audio=True)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
         first_a = torch.full((1, 32, 2, 65), 0.25, dtype=torch.float32)
 
@@ -836,16 +827,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
 
         cont_write_indices: list[int] = []
@@ -986,21 +972,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p_bs = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_desmear=None,
-            h3_desmear_model=None,
-            h3_continuation_sample_call={
+        p_bs = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source), desmear=DesmearRunState(settings=None, model_path=None)))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p_bs, req, engine_bs))
 
         from forge_h3 import media
@@ -1058,21 +1034,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         engine_ds, v_model_ds, a_model_ds, _, _ = _build_decoupled_engine(better_sound=False)
         engine_ds.prepare(39, 128, 128, 100)
         desmear_cfg = temporal_desmear.DesmearSettings(mode=temporal_desmear.MODE_AUTO, steps=2, output_48fps=False)
-        p_ds = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_desmear=desmear_cfg,
-            h3_desmear_model="desmear.safetensors",
-            h3_continuation_sample_call={
+        p_ds = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source), desmear=DesmearRunState(settings=desmear_cfg, model_path="desmear.safetensors")))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p_ds, req, engine_ds))
 
         desmear_calls = []
@@ -1183,25 +1149,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         engine, _v_model, _a_model, _, _ = _build_decoupled_engine()
         engine.prepare(wins[0].frames, 64, 64, 42)
         upscaled_source = torch.full((1, 24, int(source.video_latent.shape[2]), 4, 4), 1.0)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            seed=42,
-            n_iter=1,
-            prompt="a",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_source=source,
-            h3_video_hires_windows=wins,
-            h3_video_hires_prompts=["a", "a", "a"],
-            h3_video_hires_upscaled_source=(0, upscaled_source),
-            h3_video_hires_cond_cache={("a", False, False): "c0"},
-            h3_video_hires_uc_cache={("", False, False): "uc0"},
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, seed=42, n_iter=1, prompt="a", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, source=source, windows=wins, prompts=["a", "a", "a"], cache=DecoupledHiresCache(upscaled_source=(0, upscaled_source), cond_cache={("a", False, False): "c0"}, uc_cache={("", False, False): "uc0"}))))
         seen = []
 
         class _PinInspectSampler:
@@ -1302,7 +1254,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         big_upscaled = torch.full((1, 24, 17, 4, 4), 2.0)
         with (
             patch.dict(sys.modules, chunk_stubs),
-            patch.object(video_hires, "max_refine_latent_frames", return_value=12),
+            patch("forge_h3.video_hires_refine.max_refine_latent_frames", return_value=12),
         ):
             video_hires._refine_video_chunked(
                 p, engine, settings,
@@ -1364,21 +1316,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         full_src_frames = extend.pixel_frames(int(source.video_latent.shape[2]))
         full_holds = temporal_desmear.build_block_holds(full_src_frames, [2] * 10)
         dil_lat_t = extend.latent_frames(sum(full_holds))
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="snake",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_desmear=desmear_cfg,
-            h3_desmear_model="desmear.safetensors",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="snake", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source), desmear=DesmearRunState(settings=desmear_cfg, model_path="desmear.safetensors")))
         with (
             patch.dict(sys.modules, stubs),
             patch.object(detail, "upscale_latent", side_effect=AssertionError("1.0x must not invoke upscaler")),
@@ -1483,32 +1425,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             keep_audio=True,
         )
         cont = extend.ContinuationSettings(save_latent=False, save_full_latent=False, windows=1)
-        p = types.SimpleNamespace(
-            sd_model=engine,
-            sampler=_OuterSampler(),
-            cfg_scale=1.0,
-            n_iter=1,
-            prompt=prompts[0],
-            negative_prompt="",
-            steps=2,
-            sampler_name="Euler",
-            scheduler="Simple",
-            h3_request=req,
-            h3_video_hires=vh,
-            h3_video_hires_windows=wins,
-            h3_video_hires_prompts=prompts,
-            h3_video_hires_source=source,
-            h3_video_hires_files=("u.safetensors", None),
-            h3_video_hires_decoupled=True,
-            h3_continuation=cont,
-            h3_continuation_source=None,
-            h3_continuation_end_source=None,
-            h3_desmear=desmear_cfg,
-            h3_desmear_model="desmear.safetensors",
-            h3_upscale=None,
-            h3_controls=[],
-            h3_soundtrack=None,
-        )
+        p = types.SimpleNamespace(sd_model=engine, sampler=_OuterSampler(), cfg_scale=1.0, n_iter=1, prompt=prompts[0], negative_prompt="", steps=2, sampler_name="Euler", scheduler="Simple", h3_state=H3RunState(request=req, media=MediaRunState(upscale=None, controls=[], soundtrack=None), continuation=ContinuationRunState(settings=cont, source=None, end_source=None), video_hires=VideoHiresRunState(settings=vh, windows=wins, prompts=prompts, source=source, files=("u.safetensors", None), decoupled=True), desmear=DesmearRunState(settings=desmear_cfg, model_path="desmear.safetensors")))
         init_shape = engine.prepare(39, 64, 64, 100)
         orig_gen = engine.generation
         orig_gen.skip_video_decode = True
@@ -1546,10 +1463,10 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             patch.object(temporal_desmear, "desmear_latent", side_effect=_clobbering_desmear),
             patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
             patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
-            patch.object(integration, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
-            patch.object(integration, "_set_sparse_attention", lambda _p: None),
-            patch.object(integration, "_reserve_video", lambda _p: None),
-            patch.object(integration, "_reserve_low_rank", lambda _p: None),
+            patch.object(video_export, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
+            patch.object(video_export, "_set_sparse_attention", lambda _p: None),
+            patch.object(video_export, "_reserve_video", lambda _p: None),
+            patch.object(video_export, "_reserve_low_rank", lambda _p: None),
             patch.object(h3_progress, "update_phase_progress", side_effect=_spy_update_phase),
             tempfile.TemporaryDirectory() as tmp,
         ):
@@ -1561,8 +1478,8 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 images=[Image.new("RGB", (64, 64))],
             )
             with (
-                patch.object(integration, "video_target", return_value=target),
-                patch.object(integration, "allowed_video_roots", return_value=(target.parent,)),
+                patch.object(video_export, "video_target", return_value=target),
+                patch.object(video_export, "allowed_video_roots", return_value=(target.parent,)),
             ):
                 out0 = p.sampler.sample(p, torch.zeros((1, 1, init_shape[-1])), "c", "uc")
                 self.assertIs(engine.generation, orig_gen)
@@ -1589,10 +1506,10 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertEqual(len(a_model.calls), 1)
             self.assertTrue(observed_phase3_jobs)
             self.assertEqual(observed_phase3_jobs[0], (1, 2))
-            self.assertIsNone(p.h3_video_hires_desmear_holds)
-            self.assertIsNone(p.h3_video_hires_desmear_only_latent)
-            self.assertIsNone(p.h3_video_hires_desmear_orig_audio)
-            self.assertIsNone(p.h3_video_hires_desmear_stretched_audio)
+            self.assertIsNone(p.h3_state.video_hires.cache.desmear_holds)
+            self.assertIsNone(p.h3_state.video_hires.cache.desmear_only_latent)
+            self.assertIsNone(p.h3_state.video_hires.cache.desmear_orig_audio)
+            self.assertIsNone(p.h3_state.video_hires.cache.desmear_stretched_audio)
 
     def test_truncate_holds_and_desmear_interrupt_sync(self):
         from forge_h3 import extend, media, video_hires
@@ -1618,23 +1535,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         full_holds = [2] * extend.pixel_frames(int(source.video_latent.shape[2]))
         dil_lat = extend.latent_frames(sum(full_holds))
         full_up = torch.ones((1, 24, dil_lat, 8, 8))
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="a",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_video_hires_upscaled_source=(0, full_up),
-            h3_video_hires_desmear_holds=full_holds,
-            h3_video_hires_desmear_orig_audio=source.audio_latent,
-            h3_video_hires_desmear_stretched_audio=torch.zeros((1, 32, 2, round(sum(full_holds) / 24.0 * 40))),
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="a", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source, cache=DecoupledHiresCache(upscaled_source=(0, full_up), desmear_holds=full_holds, desmear_orig_audio=source.audio_latent, desmear_stretched_audio=torch.zeros((1, 32, 2, round(sum(full_holds) / 24.0 * 40)))))))
 
         class _UnusedSampler:
             def sample_img2img(self, _p, x, *_a, **_k):
@@ -1674,7 +1579,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertIsNotNone(keep)
             self.assertLess(keep[-1], extend.pixel_frames(12))
             self.assertEqual(len(a_model.calls), 1)
-            self.assertIsNone(p.h3_video_hires_desmear_holds)
+            self.assertIsNone(p.h3_state.video_hires.cache.desmear_holds)
 
     def test_end_to_end_decoupled_window1_through_postprocess_streaming_export(self):
         from PIL import Image
@@ -1723,31 +1628,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             keep_audio=True,
         )
         cont = extend.ContinuationSettings(save_latent=True, save_full_latent=True, windows=1)
-        p = types.SimpleNamespace(
-            sd_model=engine,
-            sampler=_OuterSampler(),
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            steps=2,
-            sampler_name="Euler",
-            scheduler="Simple",
-            h3_request=req,
-            h3_video_hires=vh,
-            h3_video_hires_windows=wins,
-            h3_video_hires_prompts=prompts,
-            h3_video_hires_source=source,
-            h3_video_hires_files=("u.safetensors", "regen2k.safetensors"),
-            h3_video_hires_decoupled=True,
-            h3_continuation=cont,
-            h3_continuation_source=None,
-            h3_continuation_end_source=None,
-            h3_desmear=None,
-            h3_desmear_model=None,
-            h3_upscale=None,
-            h3_controls=[],
-            h3_soundtrack=None,
-        )
+        p = types.SimpleNamespace(sd_model=engine, sampler=_OuterSampler(), cfg_scale=1.0, prompt=prompts[0], negative_prompt="", steps=2, sampler_name="Euler", scheduler="Simple", h3_state=H3RunState(request=req, media=MediaRunState(upscale=None, controls=[], soundtrack=None), continuation=ContinuationRunState(settings=cont, source=None, end_source=None), video_hires=VideoHiresRunState(settings=vh, windows=wins, prompts=prompts, source=source, files=("u.safetensors", "regen2k.safetensors"), decoupled=True), desmear=DesmearRunState(settings=None, model_path=None)))
         engine.prepare(39, 128, 128, 100)
         engine.generation.skip_video_decode = True
         engine.generation.skip_audio_decode = True
@@ -1771,10 +1652,10 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             patch.object(detail, "apply_lora_to_unet", side_effect=fake_apply_lora),
             patch("forge_h3.continuation_runner.encode_window_conditioning", side_effect=lambda _p, _e, t, **_k: f"c:{t}"),
             patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
-            patch.object(integration, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
-            patch.object(integration, "_set_sparse_attention", lambda _p: None),
-            patch.object(integration, "_reserve_video", lambda _p: None),
-            patch.object(integration, "_reserve_low_rank", lambda _p: None),
+            patch.object(video_export, "export_video", side_effect=AssertionError("export_video must be skipped when streaming")),
+            patch.object(video_export, "_set_sparse_attention", lambda _p: None),
+            patch.object(video_export, "_reserve_video", lambda _p: None),
+            patch.object(video_export, "_reserve_low_rank", lambda _p: None),
             tempfile.TemporaryDirectory() as tmp,
         ):
             target = Path(tmp).resolve() / "00001-100.mp4"
@@ -1785,8 +1666,8 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 images=[Image.new("RGB", (64, 64))],
             )
             with (
-                patch.object(integration, "video_target", return_value=target),
-                patch.object(integration, "allowed_video_roots", return_value=(target.parent,)),
+                patch.object(video_export, "video_target", return_value=target),
+                patch.object(video_export, "allowed_video_roots", return_value=(target.parent,)),
             ):
                 # Window 1 runs via sampler wrapper -> after_sampling -> decode_first_stage (skipped!) -> postprocess.
                 out0 = p.sampler.sample(p, torch.zeros(1, 1, 1, 1), "c:beat A", "uc")
@@ -1831,16 +1712,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         )
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="scene 1",
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="scene 1", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }))
         with (
             patch.dict(sys.modules, stubs),
             patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
@@ -1916,16 +1792,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             steps=2,
             strength=0.75,
         )
-        p = types.SimpleNamespace(
-            sd_model=engine,
-            sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None),
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            h3_video_hires_windows=wins,
-            h3_video_hires_prompts=prompts,
-            h3_video_hires_decoupled=True,
-        )
+        p = types.SimpleNamespace(sd_model=engine, sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None), cfg_scale=1.0, prompt=prompts[0], negative_prompt="", h3_state=H3RunState(video_hires=VideoHiresRunState(windows=wins, prompts=prompts, decoupled=True)))
         video_hires.install_from_latent_sampler(
             p, req, vh,
             source_state=source,
@@ -1949,11 +1816,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Window 1 boom"):
                     p.sampler.sample(p, torch.zeros(1, 1, 1, 1), "cond_a", "uc")
 
-            self.assertFalse(p.h3_video_hires_decoupled)
-            self.assertIsNone(p.h3_video_hires_upscaled_source)
-            self.assertIsNone(p.h3_video_hires_regen_unet)
-            self.assertIsNone(p.h3_video_hires_cond_cache)
-            self.assertIsNone(p.h3_video_hires_uc_cache)
+            self.assertFalse(p.h3_state.video_hires.decoupled)
+            self.assertIsNone(p.h3_state.video_hires.cache.upscaled_source)
+            self.assertIsNone(p.h3_state.video_hires.cache.regen_unet)
+            self.assertIsNone(p.h3_state.video_hires.cache.cond_cache)
+            self.assertIsNone(p.h3_state.video_hires.cache.uc_cache)
             self.assertEqual(detail._lora_patches_cache, {})
             end_flags = [val for kind, val in events if kind == "end_sampling"]
             self.assertIn(True, end_flags)
@@ -1980,16 +1847,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         stubs, fake_shared, events, _unloads = self._make_runtime_patches(_ChunkInterruptSampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         vh = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            sd_model=engine,
-            sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None),
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            h3_video_hires_windows=wins,
-            h3_video_hires_prompts=prompts,
-            h3_video_hires_decoupled=True,
-        )
+        p = types.SimpleNamespace(sd_model=engine, sampler=types.SimpleNamespace(sample=lambda *_a, **_k: None), cfg_scale=1.0, prompt=prompts[0], negative_prompt="", h3_state=H3RunState(video_hires=VideoHiresRunState(windows=wins, prompts=prompts, decoupled=True)))
         video_hires.install_from_latent_sampler(
             p, req, vh,
             source_state=source,
@@ -2006,7 +1864,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, stubs),
             patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
-            patch.object(video_hires, "max_refine_latent_frames", return_value=7),
+            patch("forge_h3.video_hires_decoupled.max_refine_latent_frames", return_value=7),
             patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="cond_b"),
         ):
             out = p.sampler.sample(p, init_ref, "cond_a", "uc")
@@ -2015,9 +1873,9 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         self.assertIs(engine.generation, orig_gen)
         self.assertTrue(engine.generation.skip_video_decode)
         self.assertTrue(engine.generation.skip_audio_decode)
-        self.assertFalse(p.h3_video_hires_decoupled)
-        self.assertIsNone(p.h3_video_hires_upscaled_source)
-        self.assertIsNone(p.h3_video_hires_regen_unet)
+        self.assertFalse(p.h3_state.video_hires.decoupled)
+        self.assertIsNone(p.h3_state.video_hires.cache.upscaled_source)
+        self.assertIsNone(p.h3_state.video_hires.cache.regen_unet)
         end_flags = [val for kind, val in events if kind == "end_sampling"]
         self.assertIn(True, end_flags)
 
@@ -2028,18 +1886,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         engine, _, _, _, _ = _build_decoupled_engine()
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_desmear=None,
-            h3_desmear_model=None,
-            h3_spot_repair_job=None,
-        )
+        p = types.SimpleNamespace(h3_state=H3RunState(video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source), desmear=DesmearRunState(settings=None, model_path=None), spot_repair=SpotRepairRunState(job=None)))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
-        p.h3_spot_repair_job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="repair"))
+        p.h3_state.spot_repair.job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="repair"))
         self.assertFalse(integration._is_from_latent_decoupled_eligible(p, req, engine))
-        p.h3_spot_repair_job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="bridge_bg_lock"))
+        p.h3_state.spot_repair.job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="bridge_bg_lock"))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
 
     def test_phase3_vae_decode_matches_vae_inference_mode(self):
@@ -2138,7 +1989,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         fake_backend.memory_management = fake_mm
         mm_modules = {"backend": fake_backend, "backend.memory_management": fake_mm}
         req = types.SimpleNamespace(include_audio=True)
-        p = types.SimpleNamespace(h3_soundtrack=None)
+        p = types.SimpleNamespace(h3_state=H3RunState(media=MediaRunState(soundtrack=None)))
 
         # 1) Forge Neo @torch.inference_mode()-born VAEs called from outside inference_mode (postprocess()).
         for streaming in (True, False):
@@ -2388,19 +2239,11 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
 
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
         settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt="a",
-            negative_prompt="",
-            h3_video_hires=settings,
-            h3_video_hires_windows=wins,
-            h3_video_hires_source=source,
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt="a", negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
                 "kwargs": {},
-            },
-        )
+            }, video_hires=VideoHiresRunState(settings=settings, windows=wins, source=source)))
         first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
 
         with (
@@ -2475,38 +2318,38 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             side_effect=lambda j, *, total_steps=None, **_k: calls.append((j, total_steps)),
         ):
             # 1) Decoupled multi-window From latent: N+1 jobs (includes Phase 3 decode)
-            p1 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_video_hires_windows=wins)
+            p1 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_state=H3RunState(video_hires=VideoHiresRunState(windows=wins)))
             integration._configure_run_progress(p1, req, eng, vh_from_lat, None, None, True)
-            self.assertEqual(p1.h3_progress_jobs_per_window, 1)
+            self.assertEqual(p1.h3_state.progress_jobs_per_window, 1)
             self.assertEqual(calls[-1][0], 5)
 
             # 2) Fallback multi-window From latent: N jobs
-            p2 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_video_hires_windows=wins)
+            p2 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_state=H3RunState(video_hires=VideoHiresRunState(windows=wins)))
             integration._configure_run_progress(p2, req, eng, vh_from_lat, None, None, False)
-            self.assertEqual(p2.h3_progress_jobs_per_window, 1)
+            self.assertEqual(p2.h3_state.progress_jobs_per_window, 1)
             self.assertEqual(calls[-1][0], 4)
 
             # 3) Multi-window Continuation (no 2-stage): N jobs, N*steps total
             p3 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
             integration._configure_run_progress(p3, req, eng, None, None, cont_4, False)
-            self.assertEqual(p3.h3_progress_jobs_per_window, 1)
+            self.assertEqual(p3.h3_state.progress_jobs_per_window, 1)
             self.assertEqual(calls[-1], (4, 32))
 
             # 4) Multi-window Continuation WITH 2-stage: 2*N jobs
             p4 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
             integration._configure_run_progress(p4, req, eng, vh_2stage, (640, 384), cont_4, False)
-            self.assertEqual(p4.h3_progress_jobs_per_window, 2)
+            self.assertEqual(p4.h3_state.progress_jobs_per_window, 2)
             self.assertEqual(calls[-1][0], 8)
 
             # 5) Single-window 2-stage: 2 jobs
             p5 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
             integration._configure_run_progress(p5, req, eng, vh_2stage, (640, 384), None, False)
-            self.assertEqual(p5.h3_progress_jobs_per_window, 2)
+            self.assertEqual(p5.h3_state.progress_jobs_per_window, 2)
             self.assertEqual(calls[-1][0], 2)
 
             # 6) iteration > 0 does not reconfigure mid-batch
             before = len(calls)
-            p6 = types.SimpleNamespace(iteration=1, n_iter=2, steps=8, h3_video_hires_windows=wins)
+            p6 = types.SimpleNamespace(iteration=1, n_iter=2, steps=8, h3_state=H3RunState(video_hires=VideoHiresRunState(windows=wins)))
             integration._configure_run_progress(p6, req, eng, vh_from_lat, None, None, True)
             self.assertEqual(len(calls), before)
 

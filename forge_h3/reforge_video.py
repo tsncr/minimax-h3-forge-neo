@@ -149,7 +149,8 @@ def run_video(p, original):
     finally:
         _run["clip"] = None
     replace_sound(p, clip)
-    p.h3_controls = clip.controls  # media() writes them next to the result
+    from .run_state import ensure_run_state
+    ensure_run_state(p).media.controls = clip.controls  # media() writes them next to the result
     return out
 
 
@@ -262,7 +263,10 @@ def media(original):
         results = original(p, index, infotext, saved)
         if results and saved is not None:
             from . import reforge
-            for n, control in enumerate(getattr(p, "h3_controls", None) or []):
+            from .run_state import get_run_state
+            state = get_run_state(p)
+            controls = state.media.controls if state is not None else ()
+            for n, control in enumerate(controls):
                 if control.preprocessor and control.frames is not None:
                     path = f"{os.path.splitext(saved)[0]}-control{n + 1 if n else ''}.mp4"
                     try:

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import extend
 from .contracts import FPS, GENERATED_SOUNDTRACK, SAMPLE_RATE, H3Error
+from .run_state import ensure_run_state, get_run_state
 from .video_save import unlink_quiet
 
 
@@ -58,9 +59,12 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
         and request.include_audio
         and soundtrack not in (None, "", GENERATED_SOUNDTRACK)
     )
+    from .run_state import ensure_run_state
+
+    state = ensure_run_state(p)
     extend.validate_request(
         continuation, request, is_img2img=is_img2img,
-        has_guide=p.h3_guide is not None, has_soundtrack=has_soundtrack,
+        has_guide=state.media.guide is not None, has_soundtrack=has_soundtrack,
     )
     if inline_split:
         p.prompt = first_prompt
@@ -69,7 +73,7 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                 (extend.split_inline_prompts(entry) or [entry])[0] if entry else entry
                 for entry in p.all_prompts
             ]
-    p.h3_continuation = continuation
+    state.continuation.settings = continuation
     if continuation.is_bridge:
         start_source = extend.load_checkpoint(continuation.continue_from)
         end_source = extend.load_checkpoint(continuation.continue_to)
@@ -95,24 +99,24 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
         end_head = extend.slice_head(
             end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, end_frames
         )
-        p.h3_continuation_source = start_source
-        p.h3_continuation_end_source = end_source
+        state.continuation.source = start_source
+        state.continuation.end_source = end_source
         if effective_windows == 1:
-            p.h3_continuation_tail = [start_tail, end_head]
-            p.h3_continuation_end_head = None
+            state.continuation.tail = [start_tail, end_head]
+            state.continuation.end_head = None
         else:
-            p.h3_continuation_tail = [start_tail]
-            p.h3_continuation_end_head = end_head
+            state.continuation.tail = [start_tail]
+            state.continuation.end_head = end_head
     elif continuation.continue_from:
         source = extend.load_checkpoint(continuation.continue_from)
         _check_checkpoint_size(source, request, "Continuation latent")
-        p.h3_continuation_source = source
+        state.continuation.source = source
         if continuation.is_backward:
-            p.h3_continuation_tail = extend.slice_head(
+            state.continuation.tail = extend.slice_head(
                 source.video_latent, source.audio_latent, continuation.overlap_frames, request.frames
             )
         else:
-            p.h3_continuation_tail = extend.slice_tail(
+            state.continuation.tail = extend.slice_tail(
                 source.video_latent, source.audio_latent, continuation.overlap_frames
             )
     return continuation
@@ -120,38 +124,37 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
 
 def capture_continuation_sample(p) -> None:
     """Capture Forge's exact sampler.sample or sampler.sample_img2img call on Window 1 so later windows reuse it."""
+    from . import sampler_hooks
+    from .run_state import ensure_run_state
+
     sampler = getattr(p, "sampler", None)
     if sampler is None:
         return
-    originals = {name: getattr(sampler, name) for name in ("sample", "sample_img2img") if hasattr(sampler, name)}
+    state = ensure_run_state(p)
+
+    def _handler(name, orig, restore_all, *args, **kwargs):
+        restore_all()
+        state.captured_sample_call = {
+            "kind": name, "fn": orig, "args": args, "kwargs": kwargs,
+            "sampler": sampler, "restore": None, "restore_map": None,
+        }
+        return orig(*args, **kwargs)
+
+    _restore_all, originals = sampler_hooks.wrap_samplers(p, _handler, attrs=("sample", "sample_img2img"))
     if not originals:
         return
-
-    def _restore_all():
-        for name, orig in originals.items():
-            setattr(sampler, name, orig)
-
-    def _make_wrapper(name, orig):
-        def wrapped(*args, **kwargs):
-            _restore_all()
-            p.h3_continuation_sample_call = {
-                "kind": name, "fn": orig, "args": args, "kwargs": kwargs,
-                "sampler": sampler, "restore": None, "restore_map": None,
-            }
-            return orig(*args, **kwargs)
-        return wrapped
-
-    p.h3_continuation_sample_call = {
+    state.captured_sample_call = {
         "kind": None, "fn": None, "args": (), "kwargs": {},
         "sampler": sampler, "restore": originals.get("sample"), "restore_map": originals,
     }
-    for name, orig in originals.items():
-        setattr(sampler, name, _make_wrapper(name, orig))
 
 
 def restore_continuation_sampler(p) -> None:
     """Ensure sampler methods are restored even if sampling raised before entering either wrapper."""
-    call = getattr(p, "h3_continuation_sample_call", None)
+    from .run_state import get_run_state
+
+    state = get_run_state(p)
+    call = state.captured_sample_call if state is not None else None
     if not call or call.get("sampler") is None:
         return
     sampler = call["sampler"]
@@ -441,7 +444,7 @@ def run_continuation_windows(
     from . import media, video_hires
     from .native import patches
 
-    call = getattr(p, "h3_continuation_sample_call", None)
+    call = (_st.captured_sample_call if (_st := get_run_state(p)) is not None else None)
     if not call or call.get("fn") is None:
         raise H3Error("Continuation could not capture Forge's sampler call on Window 1.")
     prompts = extend.parse_window_prompts(p.prompt, continuation.window_prompts, continuation.windows)
@@ -462,9 +465,9 @@ def run_continuation_windows(
     full_checkpoint_path = extend.full_latent_path_for(checkpoint_path)
     completed = 1
     was_interrupted = False
-    deferred_last = getattr(p, "h3_continuation_deferred_last", None)
-    deferred_first = getattr(p, "h3_continuation_deferred_first", None)
-    deferred_end_head = getattr(p, "h3_continuation_end_head", None)
+    deferred_last = (_st.continuation.deferred_last if (_st := get_run_state(p)) is not None else None)
+    deferred_first = (_st.continuation.deferred_first if (_st := get_run_state(p)) is not None else None)
+    deferred_end_head = (_st.continuation.end_head if (_st := get_run_state(p)) is not None else None)
 
     is_img2img, orig_args, orig_kwargs, orig_x, cur_c, cur_uc, _image_cond = extract_captured_call(call)
     if orig_x is None:
@@ -477,7 +480,7 @@ def run_continuation_windows(
     prev_has_first = engine.first_frame is not None
     prev_has_last = engine.last_frame is not None
     neg_prompt_text = getattr(p, "negative_prompt", "")
-    cont_source = getattr(p, "h3_continuation_source", None)
+    cont_source = (_st.continuation.source if (_st := get_run_state(p)) is not None else None)
     is_backward = bool(continuation.is_backward and cont_source is not None)
     base_window_index = cont_source.window_index if cont_source is not None else 0
     orig_guide = getattr(engine, "guide", None)
@@ -486,66 +489,31 @@ def run_continuation_windows(
     uc_cache: dict[tuple[str, bool, bool], object] = {(neg_prompt_text, prev_has_first, prev_has_last): cur_uc}
 
     def _preencode_remaining_prompts(start_idx: int) -> None:
-        from .native import oom_recovery
+        from . import sampler_hooks
 
-        missing_cond: list[tuple[str, bool, bool]] = []
-        seen_c = set(cond_cache)
-        missing_uc: list[tuple[str, bool, bool]] = []
-        seen_uc = set(uc_cache)
-        use_cfg = getattr(p, "cfg_scale", 1.0) != 1.0
-        for j in range(start_idx, continuation.windows):
-            j_is_last = j == continuation.windows - 1
-            j_prompt_text = extend.strip_lora_tags(prompts[j])
-            if is_backward:
-                j_has_first = deferred_first is not None if j_is_last else False
-                j_has_last = False
-            else:
-                j_has_first = False
-                j_has_last = deferred_last is not None if j_is_last else False
-            ck = (j_prompt_text, j_has_first, j_has_last)
-            if ck not in seen_c:
-                seen_c.add(ck)
-                missing_cond.append(ck)
-            if use_cfg:
-                uk = (neg_prompt_text, j_has_first, j_has_last)
-                if uk not in seen_uc:
-                    seen_uc.add(uk)
-                    missing_uc.append(uk)
-        if not missing_cond and not missing_uc:
-            return
-        saved_first = engine.first_frame
-        saved_last = engine.last_frame
-        try:
-            for p_text, w_first, w_last in missing_cond:
-                engine.first_frame = deferred_first if w_first else None
-                engine.last_frame = deferred_last if w_last else None
-                cond_cache[(p_text, w_first, w_last)] = oom_recovery.run_window_stage(
-                    "text_encode",
-                    lambda pt=p_text: encode_window_conditioning(p, engine, pt, negative=False),
-                )
-            for n_text, w_first, w_last in missing_uc:
-                engine.first_frame = deferred_first if w_first else None
-                engine.last_frame = deferred_last if w_last else None
-                uc_cache[(n_text, w_first, w_last)] = oom_recovery.run_window_stage(
-                    "text_encode",
-                    lambda nt=n_text: encode_window_conditioning(p, engine, nt, negative=True),
-                )
-        finally:
-            engine.first_frame = saved_first
-            engine.last_frame = saved_last
-        if len(missing_cond) > 1:
-            print(
-                f"[MiniMax H3] Pre-encoded {len(missing_cond)} unique prompt(s) for remaining windows "
-                "(avoids reloading text encoder)"
-            )
+        sampler_hooks.preencode_window_prompts(
+            p,
+            engine,
+            continuation.windows,
+            prompts,
+            cond_cache,
+            uc_cache,
+            start_idx=start_idx,
+            deferred_first=deferred_first,
+            deferred_last=deferred_last,
+            is_backward=is_backward,
+            neg_prompt_text=neg_prompt_text,
+            use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0),
+            encode_fn=encode_window_conditioning,
+        )
 
     base_unet = (
         engine.forge_objects.unet
         if getattr(engine, "forge_objects", None) is not None and getattr(engine.forge_objects, "unet", None) is not None
         else None
     )
-    desmear_cfg = getattr(p, "h3_desmear", None)
-    desmear_model_path = getattr(p, "h3_desmear_model", None)
+    desmear_cfg = (_st.desmear.settings if (_st := get_run_state(p)) is not None else None)
+    desmear_model_path = (_st.desmear.model_path if (_st := get_run_state(p)) is not None else None)
     fps_mult = (
         desmear_cfg.frame_multiplier
         if (desmear_cfg is not None and desmear_cfg.active and desmear_model_path)
@@ -558,7 +526,7 @@ def run_continuation_windows(
         and cont_source is None
         and not continuation.is_backward
         and not continuation.is_bridge
-        and not getattr(p, "h3_upscale", None)
+        and not (_st.media.upscale if (_st := get_run_state(p)) is not None else None)
         and _is_valid_uint8_frames(first_frames)
     )
     out_fps = max(1, int(stream_fps or FPS))
@@ -616,7 +584,7 @@ def run_continuation_windows(
 
         from .native import progress as h3_progress
 
-        jobs_per_win = max(1, int(getattr(p, "h3_progress_jobs_per_window", 1) or 1))
+        jobs_per_win = max(1, int((_st.progress_jobs_per_window if (_st := get_run_state(p)) is not None else 1) or 1))
         for idx in range(1, continuation.windows):
             if is_interrupted():
                 was_interrupted = True
@@ -659,14 +627,14 @@ def run_continuation_windows(
                 if uc_key not in uc_cache:
                     _preencode_remaining_prompts(idx)
                 cur_uc = uc_cache.get(uc_key, cur_uc)
-            vh = getattr(p, "h3_video_hires", None)
-            vh_draft = getattr(p, "h3_video_hires_draft", None)
+            vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
+            vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
             win_saved_vh = None
             if vh is not None and vh_draft is not None:
                 draft_w, draft_h = vh_draft
                 win_saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
                 shape = engine.prepare(request.frames, draft_w, draft_h, win_seed)
-                upscaler_path, regen_lora = p.h3_video_hires_files
+                upscaler_path, regen_lora = ensure_run_state(p).video_hires.files
                 engine.stage2_hook = video_hires.make_stage2_hook(
                     p, request, vh,
                     draft_w=draft_w, draft_h=draft_h,
@@ -674,7 +642,7 @@ def run_continuation_windows(
                     seed=win_seed, saved_state=win_saved_vh,
                     setup_attention_fn=set_sparse_attention,
                     reserve_video_fn=reserve_video or (lambda _p: None),
-                    reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
+                    reserve_low_rank_fn=(_st.reserve_low_rank_fn if (_st := get_run_state(p)) is not None else None),
                     base_unet=base_unet,
                     cond_override=(cur_c, cur_uc, orig_kwargs.get("image_conditioning")),
                 )
@@ -725,13 +693,13 @@ def run_continuation_windows(
                     was_interrupted = True
                     if win_saved_vh is not None:
                         video_hires.restore_full_res_state(engine, win_saved_vh)
-                        p.h3_video_hires_saved = None
+                        ensure_run_state(p).video_hires.saved_full_res = None
                     if hasattr(engine, "stage2_hook"):
                         engine.stage2_hook = None
                     print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                     break
-                desmear = getattr(p, "h3_desmear", None)
-                desmear_model = getattr(p, "h3_desmear_model", None)
+                desmear = (_st.desmear.settings if (_st := get_run_state(p)) is not None else None)
+                desmear_model = (_st.desmear.model_path if (_st := get_run_state(p)) is not None else None)
                 if win_saved_vh is None and desmear is not None and desmear.active and desmear_model:
                     import torch as _torch
 
@@ -756,7 +724,7 @@ def run_continuation_windows(
                         image_cond=orig_kwargs.get("image_conditioning"),
                         setup_attention_fn=set_sparse_attention,
                         reserve_video_fn=reserve_video or (lambda _p: None),
-                        reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
+                        reserve_low_rank_fn=(_st.reserve_low_rank_fn if (_st := get_run_state(p)) is not None else None),
                         init_dev=samples.device,
                         init_dtype=samples.dtype,
                     )
@@ -774,7 +742,7 @@ def run_continuation_windows(
                         engine.generation.output_fps_multiplier = fps_mult
                 engine.decode_first_stage(samples)
             if win_saved_vh is not None:
-                p.h3_video_hires_saved = None
+                ensure_run_state(p).video_hires.saved_full_res = None
             gen = engine.generation
             if is_interrupted() or gen.frames is None:
                 was_interrupted = True
@@ -938,9 +906,9 @@ def run_continuation_windows(
         p.prompt = orig_prompt
         p.seeds = orig_seeds
         p.rng = orig_rng
-        p.h3_continuation_deferred_last = None
-        p.h3_continuation_deferred_first = None
-        p.h3_continuation_end_head = None
+        ensure_run_state(p).continuation.deferred_last = None
+        ensure_run_state(p).continuation.deferred_first = None
+        ensure_run_state(p).continuation.end_head = None
         if base_unet is not None:
             engine.forge_objects.unet = base_unet
         if hasattr(engine, "stage2_hook"):
@@ -960,7 +928,7 @@ def run_continuation_windows(
         except Exception:
             pass
 
-    p.h3_continuation_full_result = (full_video_latent, full_audio_latent, window_specs)
+    ensure_run_state(p).continuation.full_result = (full_video_latent, full_audio_latent, window_specs)
     if stream_result is not None:
         if stream_wrote_video and stream_target is not None:
             stream_result["wrote_video"] = True

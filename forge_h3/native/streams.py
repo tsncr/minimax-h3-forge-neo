@@ -94,6 +94,8 @@ class Generation:
     # Optional override latent captured for .h3cont/.h3full saves when the decoded latent is temporally dilated
     captured_video_latent: torch.Tensor | None = None
     skip_latent_capture: bool = False
+    skip_video_decode: bool = False
+    skip_audio_decode: bool = False
     # the Fun ControlNet runs of this request (fun_control.ControlRun), when the H3 panel's Control has a model and a video
     controls: list = field(default_factory=list)
     # MiniMax-H3-Image with the pDMD LoRA: each step weighs the output heads by the share of their grid interval it

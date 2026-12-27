@@ -12,6 +12,7 @@ except ImportError:
 
 from forge_h3 import extend, video_hires
 from forge_h3.contracts import GenerationRequest, H3Error
+from forge_h3.run_state import ContinuationRunState, H3RunState, MediaRunState
 
 
 class VideoHiresMathTests(unittest.TestCase):
@@ -241,11 +242,7 @@ class VideoHiresRuntimeTests(unittest.TestCase):
         settings = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_HALF, steps=3, strength=0.55, keep_audio=True
         )
-        p = types.SimpleNamespace(
-            width=512, height=512, steps=8, subseeds=None, subseed_strength=0.0,
-            seed_resize_from_h=-1, seed_resize_from_w=-1,
-            h3_continuation_sample_call={"kind": "sample", "args": (None, None, "c", "uc"), "kwargs": {}},
-        )
+        p = types.SimpleNamespace(width=512, height=512, steps=8, subseeds=None, subseed_strength=0.0, seed_resize_from_h=-1, seed_resize_from_w=-1, h3_state=H3RunState(captured_sample_call={"kind": "sample", "args": (None, None, "c", "uc"), "kwargs": {}}))
         saved = video_hires.prepare_stage1_state(engine, p, 256, 256)
         self.assertEqual(tuple(engine.first_frame.shape[1:3]), (256, 256))
 
@@ -396,11 +393,7 @@ class VideoHiresRuntimeTests(unittest.TestCase):
         engine = FakeEngine()
         sampler_pdd = FakeSampler()
         fake_modules.sd_samplers = types.SimpleNamespace(create_sampler=lambda _name, _eng: sampler_pdd)
-        p = types.SimpleNamespace(
-            width=512, height=512, steps=8, cfg_scale=2.0, subseeds=None, subseed_strength=0.0,
-            seed_resize_from_h=-1, seed_resize_from_w=-1,
-            h3_continuation_sample_call={"kind": "sample", "args": (None, None, "c", "uc"), "kwargs": {}},
-        )
+        p = types.SimpleNamespace(width=512, height=512, steps=8, cfg_scale=2.0, subseeds=None, subseed_strength=0.0, seed_resize_from_h=-1, seed_resize_from_w=-1, h3_state=H3RunState(captured_sample_call={"kind": "sample", "args": (None, None, "c", "uc"), "kwargs": {}}))
         saved = video_hires.prepare_stage1_state(engine, p, 256, 256)
         settings_pdd = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_HALF, refiner=video_hires.REFINER_CURRENT, steps=2, strength=0.55
@@ -743,10 +736,7 @@ class FromLatentTests(unittest.TestCase):
             scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
         )
         outer_sampler = FakeSampler()
-        p = types.SimpleNamespace(
-            sd_model=engine, sampler=outer_sampler, cfg_scale=1.0, prompt="p1", negative_prompt="",
-            h3_continuation_sample_call=None,
-        )
+        p = types.SimpleNamespace(sd_model=engine, sampler=outer_sampler, cfg_scale=1.0, prompt="p1", negative_prompt="", h3_state=H3RunState(captured_sample_call=None))
         engine.prepare(39, 256, 256, 1)
         video_hires.install_from_latent_sampler(
             p, req, settings, source_state=src_state, win0=wins[0],
@@ -994,16 +984,11 @@ class FromLatentTests(unittest.TestCase):
         settings = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
         )
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt=resolved[0],
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt=resolved[0], negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 1), "cond", "uc"),
                 "kwargs": {},
-            },
-        )
+            }))
         encode_calls = []
         with patch.dict(
             sys.modules,
@@ -1075,14 +1060,14 @@ class FromLatentTests(unittest.TestCase):
                 stitch_previous=False,
                 direction=extend.DIRECTION_BRIDGE,
             )
-            p_bridge = types.SimpleNamespace(prompt="bridge scene", h3_guide=None)
+            p_bridge = types.SimpleNamespace(prompt="bridge scene", h3_state=H3RunState(media=MediaRunState(guide=None)))
             continuation_runner.prepare_continuation_request(
                 p_bridge, req, bridge_cont, is_img2img=False, soundtrack=None,
                 allow_inline_split=False, planned_windows=3, last_window_frames=73,
             )
-            self.assertEqual(len(p_bridge.h3_continuation_tail), 1)
-            self.assertIsNotNone(p_bridge.h3_continuation_end_head)
-            self.assertEqual(p_bridge.h3_continuation_end_head["resolved_frame_index"], 73 - 22)
+            self.assertEqual(len(p_bridge.h3_state.continuation.tail), 1)
+            self.assertIsNotNone(p_bridge.h3_state.continuation.end_head)
+            self.assertEqual(p_bridge.h3_state.continuation.end_head["resolved_frame_index"], 73 - 22)
 
             backward_cont = extend.ContinuationSettings(
                 save_latent=True,
@@ -1092,7 +1077,7 @@ class FromLatentTests(unittest.TestCase):
                 stitch_previous=False,
                 direction=extend.DIRECTION_BACKWARD,
             )
-            p_back = types.SimpleNamespace(prompt="backward scene", h3_guide=None)
+            p_back = types.SimpleNamespace(prompt="backward scene", h3_state=H3RunState(media=MediaRunState(guide=None)))
             with self.assertRaises(H3Error):
                 continuation_runner.prepare_continuation_request(
                     p_back, req, backward_cont, is_img2img=False, soundtrack=None,
@@ -1264,18 +1249,11 @@ class FromLatentTests(unittest.TestCase):
         settings = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
         )
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            h3_continuation=cont_settings,
-            h3_continuation_source=cont_source,
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt=prompts[0], negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 1), "cond", "uc"),
                 "kwargs": {},
-            },
-        )
+            }, continuation=ContinuationRunState(settings=cont_settings, source=cont_source)))
         with patch.dict(
             sys.modules,
             {
@@ -1454,9 +1432,9 @@ class FromLatentTests(unittest.TestCase):
             seed=1,
             is_full=True,
         )
-        with patch.object(video_hires, "detect_total_vram_bytes", return_value=24 * gib):
+        with patch("forge_h3.video_hires_plan.detect_total_vram_bytes", return_value=24 * gib):
             planned_24 = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
-        with patch.object(video_hires, "detect_total_vram_bytes", return_value=32 * gib):
+        with patch("forge_h3.video_hires_plan.detect_total_vram_bytes", return_value=32 * gib):
             planned_32 = video_hires.plan_latent_upscale_windows(state, 1920, 1152, overlap_frames=22)
         self.assertEqual(len(planned_24), 2)
         self.assertEqual(len(planned_32), 1)
@@ -1609,7 +1587,7 @@ class FromLatentTests(unittest.TestCase):
             seed=1,
             is_full=True,
         )
-        with patch.object(video_hires, "detect_total_vram_bytes", return_value=24 * gib):
+        with patch("forge_h3.video_hires_plan.detect_total_vram_bytes", return_value=24 * gib):
             # In-place overlap pinning adds zero cond tokens, so sub-windows stay full resident length.
             # 2048x1152 Veda + 22f overlap: Win 1 = 22 lat (73f), overlap sub-windows = 22 lat (73f).
             p_2k_veda = video_hires.plan_latent_upscale_windows(
@@ -1742,16 +1720,11 @@ class FromLatentTests(unittest.TestCase):
         settings = video_hires.VideoHiresSettings(
             scale=video_hires.SCALE_FROM_LATENT, source_latent="full.h3full.safetensors", steps=2, strength=0.55
         )
-        p = types.SimpleNamespace(
-            cfg_scale=1.0,
-            prompt=prompts[0],
-            negative_prompt="",
-            h3_continuation_sample_call={
+        p = types.SimpleNamespace(cfg_scale=1.0, prompt=prompts[0], negative_prompt="", h3_state=H3RunState(captured_sample_call={
                 "kind": "sample",
                 "args": (None, torch.zeros(1, 1, 1, 1), "cond_A", "uc"),
                 "kwargs": {},
-            },
-        )
+            }))
 
         def fake_encode(_p, _e, prompt, **_k):
             events.append(f"encode:{prompt}")

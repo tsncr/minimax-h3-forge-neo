@@ -9,7 +9,6 @@ lazy/fail-silent SAM3 segmentation & keyframe tracking, and single-frame PNG ext
 from __future__ import annotations
 
 import base64
-import copy
 import importlib.util
 import inspect
 import io
@@ -899,78 +898,48 @@ def _run_masked_spot_repair_segment(
     init_dtype,
 ) -> torch.Tensor:
     """Run one masked Euler repair segment matching `temporal_desmear._run_masked_repair_segment`."""
-    from modules import sd_samplers
-
-    from . import continuation_runner
-    from .native import oom_diag, patches
-    from .native.veda import bridge as veda_bridge
+    from . import continuation_runner, sampler_hooks
 
     seg_frames = extend.pixel_frames(int(seg_v.shape[2]))
     shape = engine.prepare(seg_frames, width, height, seed)
     generation = engine.generation
-    p_s2 = copy.copy(p)
-
     audio_scaled = video_hires._prepare_refine_audio(engine, seg_a, seg_v.dtype, keep_audio=spec.pin_audio)
-    generation.pinned_video = seg_v.to(device=init_dev, dtype=init_dtype)
-    generation.video_denoise_mask = seg_m.to(device=init_dev, dtype=torch.float32)
-
-    try:
-        setup_attention_fn(p)
-        if reserve_low_rank_fn is not None:
-            reserve_low_rank_fn(p_s2)
-        reserve_video_fn(p_s2)
-
-        packed_init = generation.shapes.pack(seg_v, audio_scaled)
-        pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
-        sigmas = video_hires.build_stage2_sigmas(
-            video_hires.REFINER_CURRENT, spec.steps, spec.strength, engine.video_shift, pdd_heads=pdd_heads
-        )
-        s2_steps = len(sigmas)
-
-        p_s2.width = width
-        p_s2.height = height
-        p_s2.steps = s2_steps
-        p_s2.denoising_strength = 0.99
-        p_s2.sampler_name = "Euler"
-        p_s2.sampler_noise_scheduler_override = video_hires.stage2_schedule_override(sigmas)
-        p_s2.seeds = [seed]
-        p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
-        raw_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
-        noise_v, noise_a = generation.shapes.unpack(raw_noise[:1])
-        mask_dev = seg_m.to(device=init_dev, dtype=init_dtype)
-        pin_dev = seg_v.to(device=init_dev, dtype=init_dtype)
-        masked_noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
-        stage2_noise = generation.shapes.pack(masked_noise_v, noise_a).to(device=init_dev, dtype=init_dtype)
-        packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
-        p_s2.init_latent = packed_dev
-
-        sampler = sd_samplers.create_sampler("Euler", engine)
-        print(
-            f"[MiniMax H3] Spot-Repair: {seg_frames}f at {width}x{height}, {s2_steps} Euler steps, "
-            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
-        )
-        patches.begin_sampling()
-        try:
-            with oom_diag.phase("spot_repair"):
-                refined = sampler.sample_img2img(
-                    p_s2,
-                    packed_dev,
-                    stage2_noise,
-                    cur_c,
-                    cur_uc,
-                    steps=s2_steps,
-                    image_conditioning=image_cond,
-                )
-        finally:
-            patches.end_sampling()
-            veda_bridge.finish_if_active(generation)
-        if refined is None or continuation_runner.is_interrupted():
-            return seg_v
-        refined_v, _ = generation.shapes.unpack(refined[:1].float())
-        return refined_v.detach().cpu().float()
-    finally:
-        generation.pinned_video = None
-        generation.video_denoise_mask = None
+    pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+    sigmas = video_hires.build_stage2_sigmas(
+        video_hires.REFINER_CURRENT, spec.steps, spec.strength, engine.video_shift, pdd_heads=pdd_heads
+    )
+    log_line = (
+        f"[MiniMax H3] Spot-Repair: {seg_frames}f at {width}x{height}, {len(sigmas)} Euler steps, "
+        f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
+    )
+    refined = sampler_hooks.run_masked_euler_pass(
+        p,
+        engine,
+        video_latent=seg_v,
+        audio_scaled=audio_scaled,
+        video_mask=seg_m,
+        width=width,
+        height=height,
+        seed=seed,
+        shape=shape,
+        sigmas=sigmas,
+        cur_c=cur_c,
+        cur_uc=cur_uc,
+        image_cond=image_cond,
+        setup_attention_fn=setup_attention_fn,
+        reserve_video_fn=reserve_video_fn,
+        reserve_low_rank_fn=reserve_low_rank_fn,
+        init_dev=init_dev,
+        init_dtype=init_dtype,
+        phase_name="spot_repair",
+        stage_name="spot_repair",
+        log_line=log_line,
+        schedule_override_fn=video_hires.stage2_schedule_override,
+    )
+    if refined is None or continuation_runner.is_interrupted():
+        return seg_v
+    refined_v, _ = generation.shapes.unpack(refined[:1].float())
+    return refined_v.detach().cpu().float()
 
 
 def run_spot_repair(
@@ -1163,67 +1132,61 @@ def install_repair_sampler(
     tab: str | None = None,
 ) -> None:
     """Wrap Forge's sampler so an armed `repair` job skips full generation and runs localized repair."""
+    from . import sampler_hooks
+    from .run_state import ensure_run_state
+
     sampler = getattr(p, "sampler", None)
     if sampler is None:
         raise H3Error("Spot-Repair could not access Forge's sampler.")
-    originals = {name: getattr(sampler, name) for name in ("sample", "sample_img2img") if hasattr(sampler, name)}
+    sr_state = ensure_run_state(p).spot_repair
+
+    def _handler(name, _orig, restore_all, *args, **kwargs):
+        restore_all()
+        if sr_state.sampler_restore is restore_all:
+            sr_state.sampler_restore = None
+        is_img2img = name == "sample_img2img"
+        if is_img2img:
+            cur_c = args[3] if len(args) > 3 else kwargs.get("conditioning")
+            cur_uc = args[4] if len(args) > 4 else kwargs.get("unconditional_conditioning")
+            image_cond = kwargs.get("image_conditioning")
+            init_ref = args[2] if len(args) > 2 else kwargs.get("noise")
+        else:
+            cur_c = args[2] if len(args) > 2 else kwargs.get("conditioning")
+            cur_uc = args[3] if len(args) > 3 else kwargs.get("unconditional_conditioning")
+            image_cond = kwargs.get("image_conditioning")
+            init_ref = args[1] if len(args) > 1 else kwargs.get("x")
+        init_dev = getattr(init_ref, "device", torch.device("cpu"))
+        init_dtype = getattr(init_ref, "dtype", torch.float32)
+
+        repaired_v, src_a, saved_ckpt, _out_mp4 = run_spot_repair(
+            job,
+            p=p,
+            engine=engine,
+            cur_c=cur_c,
+            cur_uc=cur_uc,
+            image_cond=image_cond,
+            setup_attention_fn=setup_attention_fn,
+            reserve_video_fn=reserve_video_fn,
+            reserve_low_rank_fn=reserve_low_rank_fn,
+            init_dev=init_dev,
+            init_dtype=init_dtype,
+            allowed_roots=allowed_roots,
+            ffmpeg=ffmpeg,
+            relative_paths=relative_paths,
+            tab=tab,
+        )
+        sr_state.saved_checkpoint = saved_ckpt
+        p.extra_generation_params[INFOTEXT] = job_summary(job)
+        engine.prepare(job.frames, job.width, job.height, int(p.seeds[0]))
+        audio_scaled = video_hires._prepare_refine_audio(
+            engine, src_a, repaired_v.dtype, keep_audio=job.spec.pin_audio
+        )
+        return engine.generation.shapes.pack(repaired_v, audio_scaled).to(device=init_dev, dtype=init_dtype)
+
+    restore_all, originals = sampler_hooks.wrap_samplers(p, _handler, attrs=("sample", "sample_img2img"))
     if not originals:
         raise H3Error("Spot-Repair could not hook Forge's sampler.")
-
-    def _restore_all():
-        for name, orig in originals.items():
-            setattr(sampler, name, orig)
-        if getattr(p, "h3_spot_repair_sampler_restore", None) is _restore_all:
-            p.h3_spot_repair_sampler_restore = None
-
-    p.h3_spot_repair_sampler_restore = _restore_all
-
-    def _make_wrapper(name):
-        def wrapped(*args, **kwargs):
-            _restore_all()
-            is_img2img = name == "sample_img2img"
-            if is_img2img:
-                cur_c = args[3] if len(args) > 3 else kwargs.get("conditioning")
-                cur_uc = args[4] if len(args) > 4 else kwargs.get("unconditional_conditioning")
-                image_cond = kwargs.get("image_conditioning")
-                init_ref = args[2] if len(args) > 2 else kwargs.get("noise")
-            else:
-                cur_c = args[2] if len(args) > 2 else kwargs.get("conditioning")
-                cur_uc = args[3] if len(args) > 3 else kwargs.get("unconditional_conditioning")
-                image_cond = kwargs.get("image_conditioning")
-                init_ref = args[1] if len(args) > 1 else kwargs.get("x")
-            init_dev = getattr(init_ref, "device", torch.device("cpu"))
-            init_dtype = getattr(init_ref, "dtype", torch.float32)
-
-            repaired_v, src_a, saved_ckpt, _out_mp4 = run_spot_repair(
-                job,
-                p=p,
-                engine=engine,
-                cur_c=cur_c,
-                cur_uc=cur_uc,
-                image_cond=image_cond,
-                setup_attention_fn=setup_attention_fn,
-                reserve_video_fn=reserve_video_fn,
-                reserve_low_rank_fn=reserve_low_rank_fn,
-                init_dev=init_dev,
-                init_dtype=init_dtype,
-                allowed_roots=allowed_roots,
-                ffmpeg=ffmpeg,
-                relative_paths=relative_paths,
-                tab=tab,
-            )
-            p.h3_spot_repair_saved = saved_ckpt
-            p.extra_generation_params[INFOTEXT] = job_summary(job)
-            engine.prepare(job.frames, job.width, job.height, int(p.seeds[0]))
-            audio_scaled = video_hires._prepare_refine_audio(
-                engine, src_a, repaired_v.dtype, keep_audio=job.spec.pin_audio
-            )
-            return engine.generation.shapes.pack(repaired_v, audio_scaled).to(device=init_dev, dtype=init_dtype)
-
-        return wrapped
-
-    for name in originals:
-        setattr(sampler, name, _make_wrapper(name))
+    sr_state.sampler_restore = restore_all
 
 
 # ---------------------------------------------------------------------------

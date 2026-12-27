@@ -377,8 +377,8 @@ class DetailFlowTests(unittest.TestCase):
     def test_regenerate_2k_detail_runs_on_forges_hires_pass(self):
         p = self.request()
         draft = self.first_pass(p)
-        self.assertEqual((p.h3_detail.width, p.h3_detail.height), (192, 128))
-        self.assertEqual(p.h3_detail_files, (self.lora, "upscaler.safetensors"))
+        self.assertEqual((p.h3_state.detail.plan.width, p.h3_state.detail.plan.height), (192, 128))
+        self.assertEqual(p.h3_state.detail.files, (self.lora, "upscaler.safetensors"))
         # Hires steps 0 and "Use same sampler" become Wan2GP's 3 Euler steps
         self.assertEqual((p.hr_second_pass_steps, p.hr_sampler_name), (3, "Euler"))
         self.assertEqual(p.extra_generation_params[detail.INFOTEXT], "Regenerate 2K, 3 steps from 0.7")
@@ -386,7 +386,7 @@ class DetailFlowTests(unittest.TestCase):
         # the first pass composes at Forge's Width and Height, without the LoRA
         self.assertEqual(self.engine.generation.shapes.video, (1, 24, 1, 4, 6))
         self.assertEqual(self.applied, [])
-        torch.testing.assert_close(p.h3_draft, draft)
+        torch.testing.assert_close(p.h3_state.detail.draft_latent, draft)
         first = self.engine.generation.shapes.unpack(draft)[0]
 
         # Forge's hires pass: a new sampler, the packed latent "upscaled" by a Latent mode into nonsense
@@ -417,7 +417,7 @@ class DetailFlowTests(unittest.TestCase):
     def test_a_lost_first_pass_is_reported(self):
         p = self.request()
         self.first_pass(p)
-        p.h3_draft = None
+        p.h3_state.detail.draft_latent = None
         p.is_hr_pass = True
         with self.assertRaisesRegex(H3Error, "first pass's latent"):
             integration.before_sampling(p, torch.zeros(1, 1, 16, 24))
@@ -461,10 +461,10 @@ class DetailFlowTests(unittest.TestCase):
         with patch.object(h3_image, "MIN_RECOMMENDED_PIXELS", 3 * 192 * 128):
             p = self.request()
             self.first_pass(p)
-            output, canvas, first = integration.generation_sizes(p, p.h3_request)
+            output, canvas, first = integration.generation_sizes(p, p.h3_state.request)
             self.assertEqual((output, canvas, first), ((192, 128), (320, 192), (160, 96)))
             self.assertEqual(self.engine.generation.shapes.video[3:], (6, 10))
-            self.assertEqual(tuple(self.engine.decode_first_stage(p.h3_draft).shape), (1, 3, 64, 96))
+            self.assertEqual(tuple(self.engine.decode_first_stage(p.h3_state.detail.draft_latent).shape), (1, 3, 64, 96))
             p.is_hr_pass = True
             p.sampler = FakeSampler()
             integration.before_sampling(p, torch.zeros(1, 1, 16, 24))

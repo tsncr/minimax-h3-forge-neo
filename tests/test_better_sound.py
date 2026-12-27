@@ -13,6 +13,8 @@ try:
 except ImportError:
     torch = None
 
+from forge_h3.run_state import H3RunState, MediaRunState
+
 # the workflow's own sound pass: BasicScheduler simple, 12 steps, denoise 0.9 on shift 12, and the audio at shift 3
 VIDEO = (0.9932, 0.9852, 0.9757, 0.9644, 0.9506, 0.9335, 0.9115, 0.8825, 0.8423, 0.7828, 0.686, 0.5003, 0.0)
 AUDIO = (0.9733, 0.9432, 0.9094, 0.8713, 0.828, 0.7782, 0.7204, 0.6525, 0.5718, 0.474, 0.3532, 0.2002, 0.0)
@@ -61,10 +63,14 @@ class SetupTests(unittest.TestCase):
                 setattr(request, key, changes.pop(key))
         unet = types.SimpleNamespace(patches={"w": [1]} if loras else {}, weight_wrapper_patches={})
         engine = types.SimpleNamespace(forge_objects=types.SimpleNamespace(unet=unet), better_sound=None)
-        p = types.SimpleNamespace(sd_model=engine, h3_better_sound=box, h3_soundtrack=None, h3_fast=False,
-                                  extra_generation_params={})
+        p = types.SimpleNamespace(sd_model=engine, extra_generation_params={}, h3_state=H3RunState(better_sound_requested=box, fast=False, media=MediaRunState(soundtrack=None)))
         for key, value in changes.items():
-            setattr(p, key, value)
+            if key == "soundtrack":
+                p.h3_state.media.soundtrack = value
+            elif key == "fast":
+                p.h3_state.fast = value
+            else:
+                setattr(p, key, value)
         with patch("builtins.print") as printed:
             integration._use_better_sound(p, request)
         return engine.better_sound, p.extra_generation_params, printed
@@ -76,7 +82,7 @@ class SetupTests(unittest.TestCase):
 
     def test_it_stays_off_where_there_is_nothing_to_redo(self):
         cases = ({"box": False}, {"frames": 1}, {"variant": "h3-image"}, {"include_audio": False},
-                 {"h3_soundtrack": object()}, {"h3_fast": True}, {"loras": False})
+                 {"soundtrack": object()}, {"fast": True}, {"loras": False})
         for case in cases:
             with self.subTest(case):
                 on, params, printed = self.run_setup(**dict(case))
