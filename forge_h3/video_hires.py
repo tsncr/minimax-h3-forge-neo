@@ -1226,6 +1226,41 @@ def _plan_dilated_windows(
     return planned, out_prompts
 
 
+def _ensure_non_inference_module(module) -> None:
+    """Replace any plain inference-mode Parameter/buffer tensors with normal clones so ops reading _version never crash."""
+    if module is None or not hasattr(module, "modules"):
+        return
+    with torch.inference_mode(False), torch.no_grad():
+        for sub in module.modules():
+            for name, param in list(sub._parameters.items()):
+                if (
+                    param is not None
+                    and param.is_inference()
+                    and type(param) is torch.nn.Parameter
+                    and type(param.data) is torch.Tensor
+                ):
+                    try:
+                        sub._parameters[name] = torch.nn.Parameter(
+                            param.detach().clone(),
+                            requires_grad=False,
+                        )
+                    except RuntimeError:
+                        pass
+            for name, buf in list(sub._buffers.items()):
+                if buf is not None and buf.is_inference() and type(buf) is torch.Tensor:
+                    try:
+                        sub._buffers[name] = buf.detach().clone()
+                    except RuntimeError:
+                        pass
+
+
+def _to_non_inference(tensor: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
+    """Move `tensor` to `(device, dtype)` outside inference_mode, cloning only if it is still an inference tensor."""
+    with torch.inference_mode(False), torch.no_grad():
+        out = tensor.to(device, dtype)
+        return out.clone() if out.is_inference() else out
+
+
 def _decode_decoupled_phase3(
     p,
     request,
@@ -1322,16 +1357,19 @@ def _decode_decoupled_phase3(
         a_mm = mm if (mm is not None and a_patcher is not None) else _noop_mm()
 
         def _do_audio():
-            with torch.inference_mode(), oom_diag.phase("audio_vae_decode"):
-                return audio_vae.first_stage_model.decode(full_audio_latent.to(a_dev, torch.float32))
+            with oom_diag.phase("audio_vae_decode"):
+                _ensure_non_inference_module(audio_vae.first_stage_model)
+                audio_in = _to_non_inference(full_audio_latent, a_dev, torch.float32)
+                return audio_vae.first_stage_model.decode(audio_in)
 
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             waveform = oom_recovery.run_vae_decode(
                 "audio_vae_decode",
                 a_patcher,
                 audio_decode_mem,
                 _do_audio,
                 allow_tile_cap=False,
+                inference_mode_false_load=True,
                 mm=a_mm,
             )
         return continuation_runner.waveform_to_numpy(waveform[0].float().cpu())
@@ -1375,20 +1413,22 @@ def _decode_decoupled_phase3(
                         preview_thumb = chunk_u8[:1].copy()
                     written_frames += writer.write_frames(chunk_u8)
 
-                with torch.inference_mode(), oom_diag.phase("video_vae_decode"):
-                    video_in = full_video_latent.to(vae_device, vae_dtype)
+                with oom_diag.phase("video_vae_decode"):
+                    _ensure_non_inference_module(vae_model)
+                    video_in = _to_non_inference(full_video_latent, vae_device, vae_dtype)
                     if keep_indices is not None:
                         vae_model.decode(video_in, keep_frame_indices=keep_indices, emit_chunk=_on_chunk)
                     else:
                         vae_model.decode(video_in, emit_chunk=_on_chunk)
 
-            with torch.no_grad():
+            with torch.inference_mode(False), torch.no_grad():
                 oom_recovery.run_vae_decode(
                     "video_vae_decode",
                     vae_patcher,
                     base_video_mem,
                     _do_stream_decode,
                     allow_tile_cap=not is_sol,
+                    inference_mode_false_load=True,
                     mm=vae_mm,
                 )
             decoded_audio = _decode_audio_once()
@@ -1409,19 +1449,21 @@ def _decode_decoupled_phase3(
     pass_keep_full = keep_indices is not None and accepts_keep
 
     def _do_full_decode():
-        with torch.inference_mode(), oom_diag.phase("video_vae_decode"):
-            video_in = full_video_latent.to(vae_device, vae_dtype)
+        with oom_diag.phase("video_vae_decode"):
+            _ensure_non_inference_module(vae_model)
+            video_in = _to_non_inference(full_video_latent, vae_device, vae_dtype)
             if pass_keep_full:
                 return vae_model.decode(video_in, keep_frame_indices=keep_indices)
             return vae_model.decode(video_in)
 
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
         pixels = oom_recovery.run_vae_decode(
             "video_vae_decode",
             vae_patcher,
             base_video_mem,
             _do_full_decode,
             allow_tile_cap=not is_sol,
+            inference_mode_false_load=True,
             mm=vae_mm,
         )
     if not bool(torch.isfinite(pixels.amax()) and torch.isfinite(pixels.amin())):
@@ -2592,6 +2634,11 @@ def run_from_latent_windows(
                             ref_a = None
                             upscaled_video = None
                             gen.pinned_audio = None
+                            try:
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                            except Exception:
+                                pass
 
                             win_spec = [
                                 extend.window_spec_entry(

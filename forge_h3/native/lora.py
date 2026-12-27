@@ -50,6 +50,18 @@ _EVICTION_COUNT = 0
 _LAST_STATS: dict[str, int | bool] = {}
 
 
+def _forge_extra_reserved_bytes() -> int:
+    """Forge Neo's `extra_reserved_memory()` (e.g. 700 MiB on Windows >15 GiB) so persistent LoRA caches never undercut `load_models_gpu`."""
+    try:
+        from backend import memory_management as mm
+        fn = getattr(mm, "extra_reserved_memory", None)
+        if callable(fn):
+            return max(0, int(fn()))
+    except Exception:
+        pass
+    return 0
+
+
 def _sampling_activation_reserve(diffusion_model) -> int:
     """Estimated DiT activation workspace (bytes) for the active generation so LoRA caching never steals it."""
     generation = getattr(diffusion_model, "generation", None)
@@ -67,7 +79,14 @@ def _sampling_activation_reserve(diffusion_model) -> int:
             attn_mode = "sparse"
         else:
             attn_mode = "dense"
-        return int(video_sampling_memory(generation, attention_mode=attn_mode))
+        base = int(video_sampling_memory(generation, attention_mode=attn_mode))
+        try:
+            from . import oom_recovery
+
+            extra = max(0, int(oom_recovery.extra_video_reserve_bytes()))
+        except Exception:
+            extra = 0
+        return base + extra
     except Exception:
         return 0
 
@@ -780,7 +799,13 @@ def low_rank(diffusion_model):
         effective_budget = static_budget
         activation_reserve = _sampling_activation_reserve(diffusion_model)
         if activation_reserve > 0:
-            required_floor = max(FREE_VRAM_FLOOR_BYTES, activation_reserve + ACTIVATION_SAFETY_PAD_BYTES)
+            forge_extra = _forge_extra_reserved_bytes()
+            required_pad = (
+                max(ACTIVATION_SAFETY_PAD_BYTES, forge_extra + 128 * 1024 * 1024)
+                if forge_extra > 0
+                else ACTIVATION_SAFETY_PAD_BYTES
+            )
+            required_floor = max(FREE_VRAM_FLOOR_BYTES, activation_reserve + required_pad)
             mid_pass_floor = max(FREE_VRAM_FLOOR_BYTES, activation_reserve - ACTIVATION_SAFETY_PAD_BYTES)
         else:
             required_floor = FREE_VRAM_FLOOR_BYTES

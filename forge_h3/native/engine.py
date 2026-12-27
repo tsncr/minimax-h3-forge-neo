@@ -737,6 +737,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                             AUDIO_DECODE_MEMORY,
                             _decode_audio_only,
                             allow_tile_cap=False,
+                            inference_mode_false_load=True,
                             mm=memory_management,
                         )
                         generation.waveform = waveform[0].float().cpu()
@@ -796,6 +797,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     base_mem,
                     _decode_video,
                     allow_tile_cap=not is_sol,
+                    inference_mode_false_load=True,
                     mm=memory_management,
                 )
                 if not finite(pixels):
@@ -843,6 +845,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                         AUDIO_DECODE_MEMORY,
                         _decode_audio,
                         allow_tile_cap=False,
+                        inference_mode_false_load=True,
                         mm=memory_management,
                     )
                     generation.waveform = waveform[0].float().cpu()

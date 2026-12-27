@@ -1673,6 +1673,220 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         p.h3_spot_repair_job = types.SimpleNamespace(spec=types.SimpleNamespace(mode="bridge_bg_lock"))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
 
+    def test_phase3_vae_decode_exits_inference_mode_and_unpoisons_conv3d(self):
+        from forge_h3 import media, video_hires
+        from forge_h3.native import oom_recovery
+
+        class _PoisonableVideoVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.post_quant_conv = torch.nn.Conv3d(24, 3, 1)
+                self.register_buffer("latents_mean", torch.zeros(1, 24, 1, 1, 1))
+                self.calls = []
+
+            def decode(self, z, emit_chunk=None):
+                assert not torch.is_inference_mode_enabled(), "video VAE decode must run outside inference_mode"
+                assert not torch.is_grad_enabled(), "video VAE decode must run under no_grad"
+                assert not z.is_inference(), "video_in must not be an inference tensor"
+                assert not self.post_quant_conv.weight.is_inference(), "weight must not be an inference tensor"
+                assert not self.post_quant_conv.bias.is_inference(), "bias must not be an inference tensor"
+                assert not self.latents_mean.is_inference(), "buffer must not be an inference tensor"
+                # Reproduces PyTorch's RuntimeError: Inference tensors do not track version counter.
+                _ = z._version
+                _ = self.post_quant_conv.weight._version
+                _ = self.latents_mean._version
+                out = torch.sigmoid(self.post_quant_conv(z + self.latents_mean))
+                self.calls.append(tuple(out.shape))
+                if emit_chunk is not None:
+                    emit_chunk(out)
+                    return None
+                return out
+
+        class _PoisonableAudioVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(32, 2, 1)
+                self.calls = []
+
+            def decode(self, a):
+                assert not torch.is_inference_mode_enabled(), "audio VAE decode must run outside inference_mode"
+                assert not torch.is_grad_enabled(), "audio VAE decode must run under no_grad"
+                assert not a.is_inference(), "audio_in must not be an inference tensor"
+                assert not self.conv.weight.is_inference(), "audio weight must not be an inference tensor"
+                _ = a._version
+                _ = self.conv.weight._version
+                # a is [B, 32, 2, T] -> collapse channels for Conv1d
+                flat = a.mean(dim=2)
+                out = self.conv(flat)
+                self.calls.append(tuple(out.shape))
+                return out
+
+        def _make_poisoned_engine():
+            v_mod = _PoisonableVideoVAE()
+            a_mod = _PoisonableAudioVAE()
+            with torch.inference_mode():
+                v_mod.to(dtype=torch.float16).to(dtype=torch.float32)
+                a_mod.to(dtype=torch.float16).to(dtype=torch.float32)
+            assert v_mod.post_quant_conv.weight.is_inference()
+            assert v_mod.latents_mean.is_inference()
+            assert a_mod.conv.weight.is_inference()
+            eng = types.SimpleNamespace(
+                forge_objects=types.SimpleNamespace(
+                    vae=types.SimpleNamespace(
+                        first_stage_model=v_mod,
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        patcher=object(),
+                    )
+                ),
+                audio_vae=types.SimpleNamespace(
+                    first_stage_model=a_mod,
+                    device=torch.device("cpu"),
+                    patcher=object(),
+                ),
+            )
+            return eng, v_mod, a_mod
+
+        run_calls: list[tuple[str, bool]] = []
+        orig_run = oom_recovery.run_vae_decode
+
+        def spy_run(stage_name, patcher, base_mem, decode_fn, **kwargs):
+            run_calls.append((stage_name, bool(kwargs.get("inference_mode_false_load", False))))
+            return orig_run(stage_name, patcher, base_mem, decode_fn, **kwargs)
+
+        fake_mm = types.SimpleNamespace(
+            current_loaded_models=[],
+            load_models_gpu=lambda *_a, **_k: None,
+            unload_all_models=lambda: None,
+            soft_empty_cache=lambda: None,
+        )
+        req = types.SimpleNamespace(include_audio=True)
+        p = types.SimpleNamespace(h3_soundtrack=None)
+
+        # 1) Streaming path called from inside an outer torch.inference_mode() with inference latents.
+        eng_s, v_s, a_s = _make_poisoned_engine()
+        with (
+            patch.dict(sys.modules, {"backend.memory_management": fake_mm}),
+            patch.object(oom_recovery, "run_vae_decode", side_effect=spy_run),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            patch("forge_h3.continuation_runner.is_interrupted", return_value=False),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            with torch.inference_mode():
+                v_lat = torch.zeros((1, 24, 5, 4, 4), dtype=torch.float32)
+                a_lat = torch.zeros((1, 32, 2, 16), dtype=torch.float32)
+                assert v_lat.is_inference() and a_lat.is_inference()
+                preview, audio, out_path, written, wrote = video_hires._decode_decoupled_phase3(
+                    p, req, eng_s, v_lat, a_lat,
+                    stream_output_path=Path(tmp) / "out.mp4",
+                    stream_ffmpeg="ffmpeg",
+                    stream_fps=24,
+                )
+        self.assertTrue(wrote)
+        self.assertEqual(written, 5)
+        self.assertIsNotNone(preview)
+        self.assertIsNotNone(audio)
+        self.assertIsNotNone(out_path)
+        self.assertEqual(len(v_s.calls), 1)
+        self.assertEqual(len(a_s.calls), 1)
+        self.assertEqual(run_calls, [("video_vae_decode", True), ("audio_vae_decode", True)])
+
+        # 2) Non-streaming full-decode path called from inside an outer torch.inference_mode().
+        run_calls.clear()
+        eng_f, v_f, a_f = _make_poisoned_engine()
+        with (
+            patch.dict(sys.modules, {"backend.memory_management": fake_mm}),
+            patch.object(oom_recovery, "run_vae_decode", side_effect=spy_run),
+        ):
+            with torch.inference_mode():
+                v_lat = torch.zeros((1, 24, 5, 4, 4), dtype=torch.float32)
+                a_lat = torch.zeros((1, 32, 2, 16), dtype=torch.float32)
+                frames, audio, out_path, written, wrote = video_hires._decode_decoupled_phase3(
+                    p, req, eng_f, v_lat, a_lat,
+                    stream_output_path=None,
+                )
+        self.assertFalse(wrote)
+        self.assertIsNone(out_path)
+        self.assertEqual(written, 5)
+        self.assertEqual(tuple(frames.shape), (5, 4, 4, 3))
+        self.assertIsNotNone(audio)
+        self.assertEqual(len(v_f.calls), 1)
+        self.assertEqual(len(a_f.calls), 1)
+        self.assertEqual(run_calls, [("video_vae_decode", True), ("audio_vae_decode", True)])
+
+    def test_engine_decode_first_stage_passes_inference_mode_false_load(self):
+        import forge_stubs
+
+        from forge_h3.native import oom_recovery
+
+        forge_stubs.install_comfy_kitchen_shim()
+        stubs = forge_stubs.engine_modules()
+        stubs["backend.memory_management"].load_models_gpu = lambda *_a, **_k: None
+        stubs["backend.memory_management"].load_model_gpu = lambda *_a, **_k: None
+        stubs["backend.memory_management"].unload_all_models = lambda: None
+        stubs["backend.memory_management"].soft_empty_cache = lambda: None
+
+        seen_calls: list[tuple[str, bool]] = []
+
+        def spy_run(stage_name, _patcher, _mem, decode_fn, **kwargs):
+            seen_calls.append((stage_name, bool(kwargs.get("inference_mode_false_load", False))))
+            return decode_fn()
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(oom_recovery, "run_vae_decode", side_effect=spy_run),
+        ):
+            from forge_h3.native.engine import MiniMaxH3Engine
+            from forge_h3.native.streams import Generation, stream_shapes
+
+            shapes = stream_shapes(39, 64, 64, audio=True)
+            packed = shapes.pack(torch.zeros(*shapes.video), torch.zeros(*shapes.audio))
+
+            eng = object.__new__(MiniMaxH3Engine)
+            eng.capture_latents = False
+            eng.better_sound = False
+            eng.steppe = None
+            eng.forge_objects = types.SimpleNamespace(
+                vae=types.SimpleNamespace(
+                    first_stage_model=types.SimpleNamespace(
+                        decode=lambda z: torch.zeros((1, 3, 39, 64, 64), dtype=torch.float32)
+                    ),
+                    device=torch.device("cpu"),
+                    vae_dtype=torch.float32,
+                    patcher=object(),
+                )
+            )
+            eng.audio_vae = types.SimpleNamespace(
+                first_stage_model=types.SimpleNamespace(
+                    decode=lambda _a: torch.zeros((1, 2, 52000), dtype=torch.float32)
+                ),
+                device=torch.device("cpu"),
+                patcher=object(),
+            )
+
+            # 1) skip_video_decode=True, skip_audio_decode=False -> audio-only run_vae_decode
+            g1 = Generation(shapes=shapes, seed=1, audio_scale=4.0)
+            g1.skip_video_decode = True
+            g1.skip_audio_decode = False
+            eng.generation = g1
+            eng.decode_first_stage(packed)
+
+            # 2) normal decode -> video + audio run_vae_decode
+            g2 = Generation(shapes=shapes, seed=2, audio_scale=4.0)
+            g2.skip_video_decode = False
+            g2.skip_audio_decode = False
+            eng.generation = g2
+            eng.decode_first_stage(packed)
+
+        self.assertEqual(
+            seen_calls,
+            [
+                ("audio_vae_decode", True),
+                ("video_vae_decode", True),
+                ("audio_vae_decode", True),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

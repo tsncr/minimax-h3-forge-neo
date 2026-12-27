@@ -937,6 +937,56 @@ class LoraMemoryTests(unittest.TestCase):
         self.assertEqual(move_calls, 1)
         self.assertEqual(prefetch_calls, 1)
 
+    def test_live_budget_respects_forge_extra_reserved_memory(self):
+        lora = self._load()
+        torch.manual_seed(17)
+        layers = [_QuantLinear(16, 16) for _ in range(4)]
+        for layer in layers:
+            layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(16, 4), torch.randn(4, 16)), 1.0, None, None))]
+        model = nn.Sequential(*layers)
+        model.generation = types.SimpleNamespace(
+            shapes=types.SimpleNamespace(video=(1, 24, 22, 72, 128)),
+            veda=object(),
+            sparse=None,
+        )
+        cuda_dev = torch.device("cuda:0")
+        fake_weight = types.SimpleNamespace(device=cuda_dev)
+        activation_reserve = int(4.0 * 1024**3)
+        forge_extra = 700 * 1024 * 1024  # Windows 24 GB Forge Neo extra_reserved_memory()
+        avail = int(8.0 * 1024**3)
+        expected_pad = forge_extra + 128 * 1024 * 1024
+        expected_budget = avail - (activation_reserve + expected_pad)
+        expected_mid_floor = max(lora.FREE_VRAM_FLOOR_BYTES, activation_reserve - lora.ACTIVATION_SAFETY_PAD_BYTES)
+
+        fake_engine = types.SimpleNamespace(
+            video_sampling_memory=lambda _gen, *, attention_mode="default": activation_reserve,
+            still_sampling_memory=lambda _gen: 0,
+        )
+        orig_getattr = getattr
+        with (
+            patch.dict(sys.modules, {"forge_h3.native.engine": fake_engine}),
+            patch.object(lora, "_free_vram_bytes", return_value=avail),
+            patch.object(lora, "_forge_extra_reserved_bytes", return_value=forge_extra),
+            patch.object(
+                lora,
+                "getattr",
+                side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d),
+                create=True,
+            ),
+            patch.object(
+                lora,
+                "_terms_weight_bytes",
+                side_effect=lambda terms, seen=None, element_size=2: expected_budget // 2 if seen is not None else 128,
+            ),
+        ):
+            with lora.low_rank(model):
+                stats = lora.last_stats()
+                self.assertTrue(all(layer.forward.min_free_bytes == expected_mid_floor for layer in layers))
+                self.assertEqual([layer.forward.cache_on_device for layer in layers], [True, True, False, False])
+
+        self.assertEqual(stats["budget_bytes"], expected_budget)
+        self.assertEqual(stats["activation_reserve_bytes"], activation_reserve)
+
 
 if __name__ == "__main__":
     unittest.main()
