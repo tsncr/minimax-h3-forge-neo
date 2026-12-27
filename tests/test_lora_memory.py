@@ -606,6 +606,337 @@ class LoraMemoryTests(unittest.TestCase):
         )
         self.assertIn("partial 2/4", report)
 
+    def test_pinned_pool_persistent_two_slot_flat_and_stream_reused_across_steps(self):
+        lora = self._load()
+        lora.evict_all_caches()
+
+        class _FakeStream:
+            def __init__(self, device=None):
+                self.device = device
+
+            def wait_event(self, _ev):
+                pass
+
+        class _FakeEvent:
+            def __init__(self):
+                self.records = 0
+                self.syncs = 0
+
+            def record(self, _stream):
+                self.records += 1
+
+            def synchronize(self):
+                self.syncs += 1
+
+        class _FakeStreamCtx:
+            def __init__(self, _stream):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        cur_stream = _FakeStream()
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            Stream=_FakeStream,
+            Event=_FakeEvent,
+            stream=lambda s: _FakeStreamCtx(s),
+            current_stream=lambda _dev: cur_stream,
+        )
+
+        # Create 6 distinct layers (different tensor IDs) so a dict-per-tensor pool would have leaked 6x.
+        hooks = []
+        for _ in range(6):
+            layer = _QuantLinear(16, 32)
+            hook = lora.LowRankForward(layer)
+            hook.active = True
+            hook.cache_on_device = False
+            hook.set_terms("k", [(torch.randn(4, 16), torch.randn(32, 4), 1.0, None)])
+            hooks.append(hook)
+
+        alloc_calls = []
+        orig_empty = torch.empty
+
+        def tracking_empty(*args, **kwargs):
+            if kwargs.pop("pin_memory", False):
+                alloc_calls.append(args[0])
+            return orig_empty(*args, **kwargs)
+
+        try:
+            with patch.object(torch, "cuda", fake_cuda), patch.object(torch, "empty", side_effect=tracking_empty):
+                with patch.object(lora, "_free_vram_bytes", return_value=10 * 1024**3):
+                    pf1 = lora._StreamPrefetcher(hooks, torch.device("cpu"))
+                    for i in range(len(hooks) - 1):
+                        pf1.prefetch_next(hooks[i], torch.device("cpu"), torch.float32)
+                        moved = pf1.take(hooks[i + 1], torch.device("cpu"), torch.float32)
+                        self.assertTrue(torch.equal(moved[0][0], hooks[i + 1].terms[0][0]))
+                        self.assertTrue(torch.equal(moved[0][1], hooks[i + 1].terms[0][1]))
+                    # Only 2 flat pinned buffers were allocated for all 5 prefetched layers.
+                    self.assertEqual(len(alloc_calls), 2)
+                    pinned_after_step1 = lora._PINNED_POOL.total_pinned_bytes()
+                    single_layer_aligned = lora._StreamPrefetcher._staged_bytes_for_terms(hooks[0].terms, torch.float32)
+                    self.assertEqual(pinned_after_step1, 2 * single_layer_aligned)
+
+                    # End of step 1: clear() keeps pinned pool and CUDA stream/events alive.
+                    pf1.clear()
+                    self.assertEqual(lora._PINNED_POOL.total_pinned_bytes(), pinned_after_step1)
+
+                    # Step 2: reuses the exact same stream, events, and pinned buffers with ZERO new allocations.
+                    pf2 = lora._StreamPrefetcher(hooks, torch.device("cpu"))
+                    self.assertIs(pf2._stream, pf1._stream)
+                    self.assertIs(pf2._slot_events, pf1._slot_events)
+                    self.assertIs(pf2._pool, pf1._pool)
+                    for i in range(len(hooks) - 1):
+                        pf2.prefetch_next(hooks[i], torch.device("cpu"), torch.float32)
+                        pf2.take(hooks[i + 1], torch.device("cpu"), torch.float32)
+                    self.assertEqual(len(alloc_calls), 2)
+
+                    # evict_all_caches() releases pinned buffers and persistent stream/events.
+                    lora.evict_all_caches()
+                    self.assertEqual(lora._PINNED_POOL.total_pinned_bytes(), 0)
+                    self.assertEqual(len(lora._STREAM_RESOURCES), 0)
+        finally:
+            lora.evict_all_caches()
+
+    def test_prefetch_overlaps_after_original_and_primes_first_streamed_hook(self):
+        lora = self._load()
+        order: list[str] = []
+
+        class _OrderLinear(_QuantLinear):
+            def forward(self, x):
+                order.append("original")
+                return super().forward(x)
+
+        layer = _OrderLinear(8, 16)
+        hook = lora.LowRankForward(layer)
+        hook.active = True
+        hook.cache_on_device = False
+        hook.set_terms("k", [(torch.randn(4, 8), torch.randn(16, 4), 1.0, None)])
+
+        class _FakePrefetcher:
+            def take(self, h, dev, dtype):
+                order.append("take")
+                return lora._move_terms(h.terms, dev, dtype)
+
+            def prefetch_next(self, h, dev, dtype):
+                order.append("prefetch_next")
+
+        orig_apply = hook._apply_terms
+
+        def track_apply(out, x, terms):
+            order.append("apply_terms")
+            return orig_apply(out, x, terms)
+
+        hook.prefetcher = _FakePrefetcher()
+        with patch.object(hook, "_apply_terms", side_effect=track_apply):
+            hook(torch.randn(4, 8))
+        self.assertEqual(order, ["original", "take", "prefetch_next", "apply_terms"])
+
+        # Verify low_rank() primes streamed_hooks[0] when CUDA prefetching is active.
+        primed: list = []
+        l0 = _QuantLinear(8, 16)
+        l1 = _QuantLinear(16, 8)
+        l0.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(16, 4), torch.randn(4, 8)), 1.0, None, None))]
+        l1.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(8, 4), torch.randn(4, 16)), 1.0, None, None))]
+        model = nn.Sequential(l0, l1)
+        model.dtype = torch.bfloat16
+        cuda_dev = torch.device("cuda:0")
+        fake_weight = types.SimpleNamespace(device=cuda_dev)
+        orig_getattr = getattr
+
+        class _CapturePrefetcher:
+            def __init__(self, hooks, dev, vram_est=None):
+                self.hooks = list(hooks)
+
+            def prefetch_hook(self, target, dev, dtype):
+                primed.append((target, dev, dtype))
+
+            def clear(self):
+                pass
+
+        with (
+            patch.object(lora, "CACHE_BUDGET_BYTES", 0),
+            patch.object(lora, "_free_vram_bytes", return_value=0),
+            patch.object(lora.torch.cuda, "is_available", return_value=True),
+            patch.object(lora, "_StreamPrefetcher", _CapturePrefetcher),
+            patch.object(
+                lora,
+                "getattr",
+                side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in (l0, l1)) else orig_getattr(obj, name, *d),
+                create=True,
+            ),
+        ):
+            with lora.low_rank(model):
+                pass
+        self.assertEqual(len(primed), 1)
+        self.assertIs(primed[0][0], l0.forward)
+        self.assertEqual(primed[0][1], cuda_dev)
+        self.assertEqual(primed[0][2], torch.bfloat16)
+
+    def test_vram_estimate_skips_driver_queries_until_approaching_floor(self):
+        lora = self._load()
+        dev = torch.device("cuda:0")
+        alloc_val = [1000 * 1024**2]
+        driver_calls = []
+
+        def fake_free(_dev):
+            driver_calls.append(True)
+            return 600 * 1024**2
+
+        with (
+            patch.object(lora.torch.cuda, "memory_allocated", side_effect=lambda _d: alloc_val[0]),
+            patch.object(lora, "_free_vram_bytes", side_effect=fake_free),
+        ):
+            est = lora._VramEstimate(dev, initial_free=4096 * 1024**2)
+            # Plenty of headroom -> uses delta only, zero driver queries.
+            alloc_val[0] += 512 * 1024**2
+            free1 = est.free_bytes(floor_bytes=1024 * 1024**2)
+            self.assertEqual(free1, (4096 - 512) * 1024**2)
+            self.assertEqual(len(driver_calls), 0)
+
+            # Allocated grows near floor + margin -> triggers one driver re-query and re-anchors.
+            alloc_val[0] += 2600 * 1024**2
+            free2 = est.free_bytes(floor_bytes=1024 * 1024**2)
+            self.assertEqual(free2, 600 * 1024**2)
+            self.assertEqual(len(driver_calls), 1)
+
+    def test_plain_loras_keyed_on_tensor_identity_preserves_cache_across_cloned_wrappers(self):
+        lora = self._load()
+        torch.manual_seed(11)
+        layer = _QuantLinear(16, 32)
+        up = torch.randn(32, 4)
+        down = torch.randn(4, 16)
+        x = torch.randn(5, 16)
+        model = nn.Sequential(layer)
+
+        # Wrapper 1 populates GPU/device cache.
+        layer.weight_function = [OnlineLoRAPatch((0.8, _Adapter(up, down, alpha=8.0), 1.0, None, None))]
+        with lora.low_rank(model):
+            out1 = layer(x)
+        cached_terms_1 = layer.forward._cache[(x.device, x.dtype)]
+
+        # Cloned wrapper (brand new OnlineLoRAPatch + _Adapter objects) with identical tensors preserves cache.
+        layer.weight_function = [OnlineLoRAPatch((0.8, _Adapter(up, down, alpha=8.0), 1.0, None, None))]
+        with lora.low_rank(model):
+            out2 = layer(x)
+        self.assertIs(layer.forward._cache[(x.device, x.dtype)], cached_terms_1)
+        self.assertTrue(torch.equal(out1, out2))
+
+        # SwapHalves wrapper also keeps a stable key across cloned wrappers.
+        layer.weight_function = [OnlineLoRAPatch((0.8, _Adapter(up, down, alpha=8.0), 1.0, None, lora.SWAP_HALVES))]
+        with lora.low_rank(model):
+            out_swap1 = layer(x)
+        cached_swap = layer.forward._cache[(x.device, x.dtype)]
+        layer.weight_function = [OnlineLoRAPatch((0.8, _Adapter(up, down, alpha=8.0), 1.0, None, lora.SWAP_HALVES))]
+        with lora.low_rank(model):
+            out_swap2 = layer(x)
+        self.assertIs(layer.forward._cache[(x.device, x.dtype)], cached_swap)
+        self.assertTrue(torch.equal(out_swap1, out_swap2))
+
+        # Changing strength invalidates the key and updates output.
+        layer.weight_function = [OnlineLoRAPatch((1.5, _Adapter(up, down, alpha=8.0), 1.0, None, lora.SWAP_HALVES))]
+        with lora.low_rank(model):
+            out_swap3 = layer(x)
+        self.assertIsNot(layer.forward._cache[(x.device, x.dtype)], cached_swap)
+        self.assertFalse(torch.allclose(out_swap2, out_swap3))
+
+    def test_add_update_fused_addmm_numerical_parity_and_fallback(self):
+        lora = self._load()
+        torch.manual_seed(12)
+        for dtype, atol in ((torch.float32, 1e-5), (torch.bfloat16, 5e-2), (torch.float16, 5e-3)):
+            low = torch.randn(19, 4, dtype=dtype)
+            up = torch.randn(6, 4, dtype=dtype)
+            for row in (None, 3):
+                base = torch.randn(19, 12, dtype=dtype) if row is not None else torch.randn(19, 6, dtype=dtype)
+                got = lora._add_update(base.clone(), low, up, 0.7, row)
+                expected = base.clone()
+                target = expected if row is None else expected[:, row:row + 6]
+                target += (0.7 * (low.float() @ up.float().t())).to(dtype)
+                self.assertTrue(torch.allclose(got, expected, atol=atol, rtol=1e-2), f"{dtype} row={row}")
+                if row is not None:
+                    self.assertTrue(torch.equal(got[:, :3], base[:, :3]))
+                    self.assertTrue(torch.equal(got[:, 9:], base[:, 9:]))
+
+        # Fallback path: 3D tensor or mismatched dtype still matches reference.
+        low3 = torch.randn(2, 7, 4)
+        up = torch.randn(6, 4)
+        base3 = torch.randn(2, 7, 6)
+        got3 = lora._add_update(base3.clone(), low3, up, 0.5, None)
+        self.assertTrue(torch.allclose(got3, base3 + 0.5 * (low3 @ up.t()), atol=1e-5))
+
+        low_f16 = torch.randn(7, 4, dtype=torch.float16)
+        up_f16 = torch.randn(6, 4, dtype=torch.float16)
+        base_f32 = torch.randn(7, 6, dtype=torch.float32)
+        got_mix = lora._add_update(base_f32.clone(), low_f16, up_f16, 0.5, None)
+        expected_mix = base_f32 + (F.linear(low_f16, up_f16) * 0.5).to(torch.float32)
+        self.assertTrue(torch.allclose(got_mix, expected_mix, atol=1e-5))
+
+    def test_reserve_bytes_caps_workspace_for_wide_layers(self):
+        lora = self._load()
+        self.assertEqual(lora.ROWS, 4096)
+        # Wide H3 mlp.fc1 (28672) caps to 16 MiB per piece (32 MiB total) instead of ~940 MiB.
+        self.assertEqual(lora.piece_bytes(28672), 16 * 1024 * 1024)
+        root = nn.Module()
+        root.fc1 = _QuantLinear(5376, 28672)
+        unet = types.SimpleNamespace(
+            model=types.SimpleNamespace(diffusion_model=root),
+            patches={},
+            weight_wrapper_patches={"diffusion_model.fc1.weight": [1]},
+        )
+        self.assertEqual(lora.reserve_bytes(unet), 32 * 1024 * 1024)
+
+    def test_stage_chunked_transfers_once_and_prefetches_on_exit(self):
+        lora = self._load()
+        torch.manual_seed(13)
+        layer = _QuantLinear(16, 24)
+        down = torch.randn(4, 16)
+        up = torch.randn(24, 4)
+        layer.weight_function = [OnlineLoRAPatch((0.6, _Adapter(up, down), 1.0, None, None))]
+        x = torch.randn(35, 16)
+        expected = layer(x)
+
+        take_calls = 0
+        prefetch_calls = 0
+
+        class _CountingPrefetcher:
+            def take(self, hook, dev, dtype):
+                nonlocal take_calls
+                take_calls += 1
+                return lora._move_terms(hook.terms, dev, dtype)
+
+            def prefetch_next(self, hook, dev, dtype):
+                nonlocal prefetch_calls
+                prefetch_calls += 1
+
+            def clear(self):
+                pass
+
+        move_calls = 0
+        orig_move = lora._move_terms
+
+        def counting_move(*args, **kwargs):
+            nonlocal move_calls
+            move_calls += 1
+            return orig_move(*args, **kwargs)
+
+        with patch.object(lora, "CACHE_BUDGET_BYTES", 0), patch.object(lora, "_move_terms", side_effect=counting_move):
+            with lora.low_rank(nn.Sequential(layer)):
+                layer.forward.prefetcher = _CountingPrefetcher()
+                parts = []
+                with lora.stage_chunked((layer,), x.device, x.dtype):
+                    for start in range(0, x.shape[0], 8):
+                        parts.append(layer(x[start:start + 8]))
+                self.assertIsNone(layer.forward._staged_terms)
+        actual = torch.cat(parts, dim=0)
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-4))
+        # 5 chunks ran, but take()/_move_terms() and prefetch_next() each executed exactly ONCE.
+        self.assertEqual(take_calls, 1)
+        self.assertEqual(move_calls, 1)
+        self.assertEqual(prefetch_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

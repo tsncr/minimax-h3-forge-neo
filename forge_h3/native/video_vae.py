@@ -47,6 +47,86 @@ def _rms_norm(x, weight, eps):
     return F.rms_norm(x, (x.shape[-1],), weight=weight, eps=eps)
 
 
+FINALIZE_SLICE_FRAMES = 4
+
+
+def _prepare_frame_selector(total_frames: int, keep_frame_indices, emit_chunk):
+    """Validate optional `keep_frame_indices` and map source frame indices to target output positions."""
+    if keep_frame_indices is None:
+        return None, None
+    keep_list = [int(idx) for idx in keep_frame_indices]
+    for idx in keep_list:
+        if idx < 0 or idx >= total_frames:
+            raise IndexError(f"keep_frame_indices entry {idx} out of range [0, {total_frames})")
+    if emit_chunk is not None:
+        for prev, curr in zip(keep_list, keep_list[1:]):
+            if curr < prev:
+                raise ValueError("emit_chunk requires non-decreasing keep_frame_indices")
+    targets_by_src: dict[int, list[int]] = {}
+    for out_pos, src_idx in enumerate(keep_list):
+        targets_by_src.setdefault(src_idx, []).append(out_pos)
+    return keep_list, targets_by_src
+
+
+def _write_or_emit_frames(finalize_fn, part, base_src: int, total_frames: int, dec, targets_by_src, emit_chunk,
+                          batch_slice=slice(None)):
+    """Finalize and copy/emit `[B, C, T, H, W]` frames in 4-frame slices, skipping dropped frames."""
+    part_frames = min(part.shape[2], max(0, total_frames - base_src))
+    if part_frames <= 0:
+        return 0
+    if targets_by_src is None:
+        for s0 in range(0, part_frames, FINALIZE_SLICE_FRAMES):
+            s1 = min(part_frames, s0 + FINALIZE_SLICE_FRAMES)
+            fin = finalize_fn(part[:, :, s0:s1, :, :])
+            if emit_chunk is not None:
+                emit_chunk(fin.cpu())
+            else:
+                dec[batch_slice, :, base_src + s0:base_src + s1, :, :].copy_(fin)
+            del fin
+        return part_frames
+
+    kept_rel = [rel for rel in range(part_frames) if (base_src + rel) in targets_by_src]
+    if not kept_rel:
+        return part_frames
+
+    for k0 in range(0, len(kept_rel), FINALIZE_SLICE_FRAMES):
+        sub_rel = kept_rel[k0:k0 + FINALIZE_SLICE_FRAMES]
+        if len(sub_rel) == sub_rel[-1] - sub_rel[0] + 1:
+            sub_part = part[:, :, sub_rel[0]:sub_rel[-1] + 1, :, :]
+        else:
+            idx_t = torch.tensor(sub_rel, dtype=torch.long, device=part.device)
+            sub_part = part.index_select(2, idx_t)
+        fin = finalize_fn(sub_part)
+        out_positions = [targets_by_src[base_src + rel] for rel in sub_rel]
+        if emit_chunk is not None:
+            fin_cpu = fin.cpu()
+            expand_idx = []
+            for local_i, pos_list in enumerate(out_positions):
+                expand_idx.extend([local_i] * len(pos_list))
+            if len(expand_idx) == len(sub_rel) and expand_idx == list(range(len(sub_rel))):
+                emit_chunk(fin_cpu)
+            else:
+                emit_chunk(fin_cpu[:, :, expand_idx, :, :].contiguous())
+            del fin_cpu
+        else:
+            if all(len(pos) == 1 for pos in out_positions):
+                flat_pos = [pos[0] for pos in out_positions]
+                if flat_pos[-1] - flat_pos[0] + 1 == len(flat_pos) and all(
+                    b == a + 1 for a, b in zip(flat_pos, flat_pos[1:])
+                ):
+                    dec[batch_slice, :, flat_pos[0]:flat_pos[-1] + 1, :, :].copy_(fin)
+                    del fin
+                    continue
+            fin_dst = fin.to(device=dec.device)
+            for local_i, pos_list in enumerate(out_positions):
+                frame = fin_dst[:, :, local_i:local_i + 1, :, :]
+                for out_pos in pos_list:
+                    dec[batch_slice, :, out_pos:out_pos + 1, :, :].copy_(frame)
+            del fin_dst
+        del fin
+    return part_frames
+
+
 # 3D causal CNN encoder
 
 def _offloadable(layer):
@@ -510,7 +590,29 @@ class MiniMaxH3VideoVAE(nn.Module):
             group = slices[k:k + batch]
             yield from self._decode_pixels(torch.cat(group)).chunk(len(group))
 
-    def tiled_decode(self, z):
+    @staticmethod
+    def _slice_live_frames(tensor: torch.Tensor, live_slices: list[tuple[int, int]]) -> torch.Tensor:
+        non_empty = [(a, b) for a, b in live_slices if b > a]
+        if not non_empty:
+            return tensor[:, :, :0, :, :]
+        if len(non_empty) == 1:
+            a, b = non_empty[0]
+            return tensor[:, :, a:b, :, :]
+        return torch.cat([tensor[:, :, a:b, :, :] for a, b in non_empty], dim=2)
+
+    def _decode_temporal_live_slices(self, clip_frames: int) -> list[tuple[int, int]]:
+        """Exact non-pre-padded frame slices kept from a temporal chunk of `clip_frames` decoded frames."""
+        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
+        split_count = int(self.token_drop > 0) + 1
+        slices: list[tuple[int, int]] = []
+        for j in range(split_count):
+            f_start = j * chunk_dec
+            f_end = min(f_start + chunk_dec, clip_frames)
+            live_start = min(f_start + self.frame_pre_padding, f_end)
+            slices.append((live_start, f_end))
+        return slices
+
+    def tiled_decode(self, z, *, live_slices=None):
         height, width = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
         y_idx, y_len, y_overlap = self.split_tiles(height)
         x_idx, x_len, x_overlap = self.split_tiles(width)
@@ -529,6 +631,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             # enumerate would retain the previous tile while the next batch decodes.
             for j in range(len(x_idx)):
                 tile = next(tiles)
+                if live_slices is not None:
+                    tile = self._slice_live_frames(tile, live_slices)
                 if i > 0:
                     tile = self.blend(strip[..., :, x_idx[j]:x_idx[j] + x_len[j]], tile, y_overlap[i - 1], dim=-2)
                 if j > 0:
@@ -618,14 +722,20 @@ class MiniMaxH3VideoVAE(nn.Module):
             num_chunks += 1
         return pad_tokens, num_chunks
 
-    def decode_temporal(self, z, output_buffer=None):
-        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
+    def decode_temporal(self, z, output_buffer=None, *, keep_frame_indices=None, emit_chunk=None):
         split_count = int(self.token_drop > 0) + 1
+        out_shape = self.decode_output_shape(z.shape)
+        total_frames = out_shape[2]
+        keep_list, targets_by_src = _prepare_frame_selector(total_frames, keep_frame_indices, emit_chunk)
 
-        if output_buffer is None:
+        if emit_chunk is None and output_buffer is None:
             # finalized chunks stream out of VRAM so the full video never sits on the GPU
-            output_buffer = torch.empty(self.decode_output_shape(z.shape), dtype=torch.float32,
-                                        device="cpu")
+            alloc_frames = len(keep_list) if keep_list is not None else total_frames
+            output_buffer = torch.empty(
+                (out_shape[0], out_shape[1], alloc_frames, out_shape[3], out_shape[4]),
+                dtype=torch.float32,
+                device="cpu",
+            )
 
         pad_tokens, num_chunks = self._decode_temporal_chunks(z.shape[2])
         if pad_tokens > 0:
@@ -634,51 +744,71 @@ class MiniMaxH3VideoVAE(nn.Module):
 
         dec = output_buffer
         dec_overlap = None
-        write_pos = 0
+        src_pos = 0
 
         def write_part(part):
-            nonlocal write_pos
-            part_frames = part.shape[2]
-            if part_frames <= 0:
-                return
-            part = self._finalize_pixels(part)
-            copy_frames = min(part_frames, max(0, dec.shape[2] - write_pos))
-            if copy_frames > 0:
-                dec[:, :, write_pos:write_pos + copy_frames, :, :].copy_(
-                    part[:, :, :copy_frames, :, :]
-                )
-                write_pos += copy_frames
+            nonlocal src_pos
+            written = _write_or_emit_frames(
+                self._finalize_pixels, part, src_pos, total_frames, dec, targets_by_src, emit_chunk
+            )
+            src_pos += written
+
+        use_pre_slice = (
+            self.tiling
+            and type(self)._adaptive_decode is MiniMaxH3VideoVAE._adaptive_decode
+            and "_adaptive_decode" not in self.__dict__
+        )
 
         for i in range(num_chunks):
             t_start_idx = i * self.tokens_chunk_size
             t_end_idx = t_start_idx + self.tokens_chunk_size + self.token_overlap
             clip_z = z[:, :, t_start_idx:t_end_idx, :, :]
 
-            clip_dec = self._adaptive_decode(clip_z)
+            live_slices = self._decode_temporal_live_slices(clip_z.shape[2] * self.vae_ratio_t)
+            if use_pre_slice:
+                clip_dec = self.tiled_decode(clip_z, live_slices=live_slices)
+            else:
+                clip_dec = self._adaptive_decode(clip_z)
+                live_slices = self._decode_temporal_live_slices(clip_dec.shape[2])
 
-            for j in range(split_count):
-                f_start_idx = j * chunk_dec
-                f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
-                clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
-                clip_dec_chunk = clip_dec_chunk[:, :, self.frame_pre_padding:, :, :]
-
-                if j == 0:
-                    if dec_overlap is not None:
-                        clip_dec_chunk = self.blend(
-                            dec_overlap, clip_dec_chunk, self.frame_overlap, dim=-3
-                        )
-                        dec_overlap = None
-                    write_part(clip_dec_chunk)
+            len0 = max(0, live_slices[0][1] - live_slices[0][0])
+            len1 = max(0, live_slices[1][1] - live_slices[1][0]) if split_count > 1 else 0
+            if use_pre_slice:
+                main_chunk = clip_dec[:, :, :len0, :, :]
+                overlap_view = clip_dec[:, :, len0:len0 + len1, :, :] if (split_count > 1 and len1 > 0) else None
+            else:
+                a0, b0 = live_slices[0]
+                main_chunk = clip_dec[:, :, a0:b0, :, :]
+                if split_count > 1 and len1 > 0:
+                    a1, b1 = live_slices[1]
+                    overlap_view = clip_dec[:, :, a1:b1, :, :]
                 else:
-                    dec_overlap = clip_dec_chunk.contiguous()
+                    overlap_view = None
 
-            if i == num_chunks - 1 and dec_overlap is not None:
-                write_part(dec_overlap)
+            if dec_overlap is not None:
+                blend_n = min(dec_overlap.shape[2], main_chunk.shape[2], self.frame_overlap)
+                if blend_n > 0:
+                    blended_head = self.blend(dec_overlap, main_chunk[:, :, :blend_n, :, :], blend_n, dim=-3)
+                    dec_overlap = None
+                    write_part(blended_head)
+                    del blended_head
+                else:
+                    dec_overlap = None
+                if blend_n < main_chunk.shape[2]:
+                    write_part(main_chunk[:, :, blend_n:, :, :])
+            else:
+                write_part(main_chunk)
+
+            if i == num_chunks - 1:
+                if overlap_view is not None:
+                    write_part(overlap_view)
                 dec_overlap = None
+            else:
+                dec_overlap = overlap_view.contiguous() if overlap_view is not None else None
 
-            del clip_dec, clip_z, clip_dec_chunk
+            del clip_dec, clip_z, main_chunk, overlap_view
 
-        return dec
+        return None if emit_chunk is not None else dec
 
     def encode(self, x, device=None):
         # x: [B, 3, T, H, W] in [-1, 1] -> normalized latents [B, 24, T_lat, H/16, W/16]
@@ -706,7 +836,7 @@ class MiniMaxH3VideoVAE(nn.Module):
     def decode_tiled(self, z, **kwargs):
         return self.decode(z)
 
-    def decode(self, z, output_buffer=None):
+    def decode(self, z, output_buffer=None, *, keep_frame_indices=None, emit_chunk=None):
         # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
         latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(z)
         latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(z)
@@ -717,9 +847,26 @@ class MiniMaxH3VideoVAE(nn.Module):
             # token into one chunk and keep the first frame after the causal lead-in (Fizgig H3 Still, MIT).
             group = z.repeat(1, 1, self.tokens_chunk_size, 1, 1)
             keep = self.frame_pre_padding
-            dec = self._finalize_pixels(self._adaptive_decode(group)[:, :, keep:keep + 1, :, :])
+            raw = self._adaptive_decode(group)[:, :, keep:keep + 1, :, :]
+            if keep_frame_indices is not None or emit_chunk is not None:
+                keep_list, targets_by_src = _prepare_frame_selector(1, keep_frame_indices, emit_chunk)
+                if emit_chunk is not None:
+                    _write_or_emit_frames(self._finalize_pixels, raw, 0, 1, None, targets_by_src, emit_chunk)
+                    return None
+                alloc_frames = len(keep_list) if keep_list is not None else 1
+                if output_buffer is None:
+                    output_buffer = torch.empty(
+                        (raw.shape[0], raw.shape[1], alloc_frames, raw.shape[3], raw.shape[4]),
+                        dtype=torch.float32,
+                        device=raw.device,
+                    )
+                _write_or_emit_frames(self._finalize_pixels, raw, 0, 1, output_buffer, targets_by_src, None)
+                return output_buffer
+            dec = self._finalize_pixels(raw)
             if output_buffer is None:
                 return dec
             output_buffer.copy_(dec)
             return output_buffer
-        return self.decode_temporal(z, output_buffer)
+        return self.decode_temporal(
+            z, output_buffer, keep_frame_indices=keep_frame_indices, emit_chunk=emit_chunk
+        )

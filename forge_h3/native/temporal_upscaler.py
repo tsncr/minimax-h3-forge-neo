@@ -38,6 +38,10 @@ TEMPORAL_EVERY = 2
 TEMPORAL_KERNEL = 5
 EMBED_DIM = 64
 GROUPS = 32
+CHUNK_TRIGGER_T = 40
+CHUNK_TRIGGER_VOXELS = 110_000
+CHUNK_CORE = 30
+CHUNK_HALO = 5
 
 
 def is_temporal_upscaler(header: dict) -> bool:
@@ -549,7 +553,10 @@ class TemporalLatentUpscaler(nn.Module):
     def memory_required(self, latent_shape, out_t: int, dtype=torch.bfloat16) -> int:
         """Estimated activation VRAM in bytes for one temporal expansion pass."""
         n, _, t_in, h, w = latent_shape[:5]
-        t_max = max(int(t_in), int(out_t))
+        out_t_i = int(out_t)
+        t_max = max(int(t_in), out_t_i)
+        if out_t_i > CHUNK_TRIGGER_T and out_t_i * int(h) * int(w) > CHUNK_TRIGGER_VOXELS:
+            t_max = min(t_max, CHUNK_TRIGGER_T)
         itemsize = torch.finfo(dtype).bits // 8 if dtype.is_floating_point else 2
         return int(n * self.conv_in.out_channels * (2 * t_max + 96) * h * w * itemsize)
 
@@ -679,10 +686,10 @@ def expand_temporal(
     """Expand `video` `[B, 24, T_in, H, W]` onto `target_times` with phase-aligned chunking for long clips."""
     out_t = len(target_times)
     h, w = int(video.shape[3]), int(video.shape[4])
-    if force_chunked or (out_t > 40 and out_t * h * w > 110_000):
+    if force_chunked or (out_t > CHUNK_TRIGGER_T and out_t * h * w > CHUNK_TRIGGER_VOXELS):
         t_in = int(video.shape[2])
-        chunk_core = 30
-        halo = 5
+        chunk_core = CHUNK_CORE
+        halo = CHUNK_HALO
         out_buf = torch.empty((video.shape[0], video.shape[1], out_t, h, w), dtype=torch.float32, device=video.device)
         for c0 in range(0, out_t, chunk_core):
             c1 = min(out_t, c0 + chunk_core)

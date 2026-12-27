@@ -292,8 +292,14 @@ def _install_allocator() -> None:
 
 
 
+@functools.lru_cache(maxsize=16)
+def _sub_offsets(sub: int, device_str: str) -> torch.Tensor:
+    return torch.arange(sub, device=device_str, dtype=torch.int32)
+
+
 def key_blocks(index: torch.Tensor, count: torch.Tensor,
-               valid_count: torch.Tensor, block: int = KEY_BLOCK):
+               valid_count: torch.Tensor, block: int = KEY_BLOCK,
+               valid_key_blocks: torch.Tensor | None = None):
     """Kept tiles -> kept key blocks, which is what the kernel walks.
 
     One 128-row tile is several key blocks. Expanding on the host keeps the
@@ -301,18 +307,23 @@ def key_blocks(index: torch.Tensor, count: torch.Tensor,
     rows are a prefix) be sliced the same way.
     """
     sub = TILE // block
-    blocks = (index.to(torch.int32) * sub)[..., None] + torch.arange(
-        sub, device=index.device, dtype=torch.int32)
-    offsets = torch.arange(sub, device=valid_count.device) * block
-    valid = (valid_count[:, None] - offsets).clamp_(0, block)
-    return (blocks.flatten(-2).contiguous(), (count * sub).contiguous(),
-            valid.flatten().to(torch.int32).contiguous())
+    sub_offs = _sub_offsets(sub, str(index.device))
+    blocks = (index.to(torch.int32) * sub)[..., None] + sub_offs
+    if (valid_key_blocks is not None
+            and valid_key_blocks.numel() == valid_count.numel() * sub):
+        valid = valid_key_blocks
+    else:
+        offsets = torch.arange(sub, device=valid_count.device) * block
+        valid = (valid_count[:, None] - offsets).clamp_(
+            0, block).flatten().to(torch.int32).contiguous()
+    return (blocks.flatten(-2).contiguous(), (count * sub).contiguous(), valid)
 
 
 def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
            index: torch.Tensor, count: torch.Tensor,
            valid_count: torch.Tensor,
-           softmax_scale: float | None = None) -> torch.Tensor:
+           softmax_scale: float | None = None,
+           valid_key_blocks: torch.Tensor | None = None) -> torch.Tensor:
     """Block-sparse INT8 attention on tile-ordered tensors.
 
     Args:
@@ -322,6 +333,8 @@ def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
         count: [H, N // TILE] int32 how many of `index` are real.
         valid_count: [n_tiles] int32 real rows per tile (a prefix).
         softmax_scale: defaults to D ** -0.5.
+        valid_key_blocks: Optional pre-expanded per-key-block valid counts
+            from ``TileLayout.valid_key_blocks``.
 
     Returns:
         [N, H, D] in q's dtype.
@@ -338,9 +351,10 @@ def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
         k_int8, k_scale = quantize_transposed(k, key_block)
     else:
         k_int8, k_scale = quantize(k, key_block)
-    blocks, block_count, valid = key_blocks(index, count, valid_count,
-                                            key_block)
-    v16 = v.to(torch.float16)
+    blocks, block_count, valid = key_blocks(
+        index, count, valid_count, key_block,
+        valid_key_blocks=valid_key_blocks)
+    v16 = v if v.dtype == torch.float16 else v.to(torch.float16)
     out = torch.empty_like(q)
     options = dict(n_q_tiles=slots // TILE, D=dim, BLK=key_block,
                    BLOCK_M=TILE, num_warps=warps, num_stages=stages)

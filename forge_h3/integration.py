@@ -1411,7 +1411,11 @@ def _add_control(p):
     controls = getattr(engine.generation, "controls", None)
     if not controls:
         return
-    unet = engine.forge_objects.unet.clone()
+    orig_unet = engine.forge_objects.unet
+    unet = orig_unet.clone()
+    prev_video = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
+    if prev_video:
+        unet._h3_video_reserve = prev_video
     unet.add_extra_model_patcher_during_sampling(engine.control_model[1])
     shapes = engine.generation.shapes
     tokens = shapes.video_size // 24 // 4 + shapes.audio[-1] * 2
@@ -1420,6 +1424,7 @@ def _add_control(p):
     states = 1 + 2 * len(controls)
     unet.add_extra_preserved_memory_during_sampling(states * tokens * unet.model.diffusion_model.hidden_size * 2)
     engine.forge_objects.unet = unet
+
 
 def _reserve_low_rank(p):
     """LoRAs on H3's quantized layers run on the fly as a low-rank term beside the quantized matmul (native/lora.py),
@@ -1430,7 +1435,11 @@ def _reserve_low_rank(p):
     reserved = lora.reserve_bytes(engine.forge_objects.unet)
     if not reserved:
         return
-    unet = engine.forge_objects.unet.clone()
+    orig_unet = engine.forge_objects.unet
+    unet = orig_unet.clone()
+    prev_video = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
+    if prev_video:
+        unet._h3_video_reserve = prev_video
     unet.add_extra_preserved_memory_during_sampling(reserved)
     engine.forge_objects.unet = unet
 
@@ -1451,7 +1460,11 @@ def _reserve_still(p):
 
 
 def _reserve_video(p):
-    """Reserve accurate chunked working VRAM for video sampling without double-counting Forge's baseline."""
+    """Reserve accurate chunked working VRAM for video sampling without double-counting Forge's baseline.
+
+    Idempotent across retries and multi-window loops: tracks `_h3_video_reserve` on the UNet patcher
+    and adds only the positive delta when the required reserve grows.
+    """
     engine = getattr(p, "sd_model", None)
     generation = getattr(engine, "generation", None)
     forge_objects = getattr(engine, "forge_objects", None)
@@ -1466,7 +1479,8 @@ def _reserve_video(p):
     else:
         attn_mode = "dense"
     target = video_sampling_memory(generation, attention_mode=attn_mode) + oom_recovery.extra_video_reserve_bytes()
-    unet = forge_objects.unet.clone()
+    orig_unet = forge_objects.unet
+    prev_extra = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
     base = 0
     try:
         from modules import shared
@@ -1476,12 +1490,15 @@ def _reserve_video(p):
             generation.shapes.audio[1] * generation.shapes.audio[2] * generation.shapes.audio[3]
             if len(generation.shapes.audio) >= 4 else 0
         )
-        base = int(unet.model.memory_required([batch, 1, 1, packed]))
+        base = int(orig_unet.model.memory_required([batch, 1, 1, packed]))
     except Exception:
         base = 0
     extra = max(0, target - base)
-    if extra > 0:
-        unet.add_extra_preserved_memory_during_sampling(extra)
+    delta = extra - prev_extra
+    if delta > 0:
+        unet = orig_unet.clone()
+        unet.add_extra_preserved_memory_during_sampling(delta)
+        unet._h3_video_reserve = extra
         forge_objects.unet = unet
 
 
@@ -1685,6 +1702,7 @@ def postprocess(p, processed):
         p.h3_desmear_model = None
         p.h3_spot_repair_job = None
         p.h3_spot_repair_saved = None
+        detail.clear_lora_cache()
         from .native import oom_recovery
 
         oom_recovery.reset()
@@ -1923,6 +1941,7 @@ def _write_video(p, processed, request, generation):
     relative_paths = use_relative_paths(shared.opts)
     # [T, H, W, 3] uint8, the form FFmpeg reads
     frames = _frames_to_uint8(generation.frames)
+    generation.frames = None
     soundtrack = getattr(p, "h3_soundtrack", None)
     audio = None
     if request.include_audio:

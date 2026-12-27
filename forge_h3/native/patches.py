@@ -100,16 +100,17 @@ def begin_sampling() -> None:
     progress.start()
 
 
-def end_sampling() -> None:
+def end_sampling(*, evict_lora: bool = True) -> None:
     global _sampling_h3
     _sampling_h3 = False
     progress.stop()
-    try:
-        from . import lora
+    if evict_lora:
+        try:
+            from . import lora
 
-        lora.evict_all_caches(clear_cuda=True)
-    except Exception:
-        pass
+            lora.evict_all_caches(clear_cuda=True)
+        except Exception:
+            pass
 
 
 def _is_h3_text_encoder(asd: dict) -> bool:
@@ -213,6 +214,7 @@ def _load_image_vae(state_dict: dict, name: str, vae_class, pair_class):
     if any(k.startswith("audio.") for k in state_dict):
         raise ValueError(f"{name} has no audio VAE: deselect the H3 audio VAE under VAE / Text Encoder")
     layers = vae.video_layers(state_dict)
+    storages = filebacked.file_storages(state_dict)
     with no_init_weights():
         video = None
         if vae.is_quantized(state_dict, "video."):
@@ -222,6 +224,7 @@ def _load_image_vae(state_dict: dict, name: str, vae_class, pair_class):
         with using_forge_operations(device=memory_management.cpu, dtype=torch.float32, extra_dtype="vae"):
             pair = pair_class(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name=f"{name} VAE")
+    _file_backed(f"{name} VAE", pair, storages)
     return pair
 
 
@@ -243,6 +246,7 @@ def _load_flux2_vae(state_dict: dict):
     from backend.nn.vae import AutoencoderKLFlux2
 
     state_dict = steppe.flux2_vae_keys(state_dict)
+    storages = filebacked.file_storages(state_dict)
     config = AutoencoderKLFlux2.load_config(os.path.join(loader.HF, "black-forest-labs", "FLUX.2-klein-9B", "vae"))
     if int(state_dict["decoder.conv_in.weight"].shape[0]) == 384:  # the FLUX.2 small decoder
         config["dch"] = 96
@@ -250,6 +254,7 @@ def _load_flux2_vae(state_dict: dict):
         with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
             flux2 = AutoencoderKLFlux2.from_config(config)
     load_state_dict(flux2, state_dict, ignore_start="loss.", log_name="FLUX.2 VAE")
+    _file_backed("FLUX.2 VAE", flux2, storages)
     return flux2
 
 
@@ -279,6 +284,7 @@ def _load_vae(state_dict: dict) -> vae.AutoencoderMiniMaxH3:
         raise_pending_error()
         raise ValueError(vae.MISSING_VAE)
     layers = vae.video_layers(state_dict)
+    storages = filebacked.file_storages(state_dict)
     # WanGP's Sol-H3-VAE file: H3's encoder with Sol's windowed decoder (sol_vae.py); LightVAE Lite is H3's VAE with
     # 12 decoder layers
     video_class = sol_vae.SolVideoVAE if vae.is_sol_vae(state_dict, "video.") else vae.MiniMaxH3VideoVAE
@@ -295,6 +301,7 @@ def _load_vae(state_dict: dict) -> vae.AutoencoderMiniMaxH3:
                 video = video_class(num_layers=layers)
             pair = vae.AutoencoderMiniMaxH3(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name="MiniMax H3 VAE")
+    _file_backed("MiniMax H3 VAE", pair, storages)
     return pair
 
 
@@ -451,7 +458,7 @@ def _hook_taesd() -> None:
             path = taeh3.path_in(os.path.join(paths_internal.models_path, "VAE-taesd"))
             try:
                 sd_vae_taesd.download_model(path, taeh3.URL)
-                cache["decoder"] = taeh3.load(path, shapes, devices.device, grid_of=preview_grid)
+                cache["decoder"] = taeh3.register_cached(taeh3.load(path, shapes, devices.device, grid_of=preview_grid))
             except Exception as e:
                 logger.warning(f"[MiniMax H3] taeh3 preview unavailable, using the RGB preview: {e}")
         return cache["decoder"]

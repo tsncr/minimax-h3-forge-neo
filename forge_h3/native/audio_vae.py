@@ -425,6 +425,11 @@ class BigVGAN(nn.Module):
 
 # Top-level VAE
 
+# 16s core + 0.4s overlap at 40 Hz keeps peak BigVGAN fp32 activation VRAM under ~250 MB for 60-120s+ clips.
+DECODE_CHUNK_TOKENS = 640
+DECODE_OVERLAP_TOKENS = 16
+
+
 class MiniMaxH3AudioVAE(nn.Module):
     """MiniMax H3 stereo audio VAE at 32 kHz.
 
@@ -466,6 +471,50 @@ class MiniMaxH3AudioVAE(nn.Module):
         self.register_buffer("latents_mean", torch.empty(vae_latent_channels))
         self.register_buffer("latents_std", torch.empty(vae_latent_channels))
 
+    def _decode_chunked(self, z, b: int, s: int, chunk_tokens: int, overlap_tokens: int):
+        """Decode long audio latents `[b * s, C, T]` in overlapping chunks with smooth raised-cosine overlap-add."""
+        t = z.shape[-1]
+        half_ov = max(1, min(overlap_tokens // 2, chunk_tokens // 2))
+        out = None
+        hop = self.samples_per_latent
+        total_samples = 0
+        prev_w1 = 0
+
+        for c0 in range(0, t, chunk_tokens):
+            c1 = min(t, c0 + chunk_tokens)
+            w0 = max(0, c0 - half_ov)
+            w1 = min(t, c1 + half_ov)
+            chunk_wav = self.decoder(self.dec_in_proj(z[:, :, w0:w1])).squeeze(1)
+            if out is None:
+                hop = chunk_wav.shape[-1] // (w1 - w0)
+                total_samples = t * hop
+                out = chunk_wav.new_empty(b * s, total_samples)
+                out[:, :w1 * hop].copy_(chunk_wav)
+            else:
+                ov_s0 = w0 * hop
+                ov_s1 = prev_w1 * hop
+                ov_len = ov_s1 - ov_s0
+                guard_left = min(ov_len // 4, (half_ov // 2) * hop)
+                guard_right = 0 if prev_w1 == t else guard_left
+                fade_s0 = ov_s0 + guard_left
+                fade_s1 = ov_s1 - guard_right
+                fade_len = fade_s1 - fade_s0
+                if fade_len > 0:
+                    # Raised-cosine (Hann) crossfade: w_old + w_new == 1.0 (0 dB gain on coherent waveforms).
+                    phase = torch.linspace(0.0, math.pi, fade_len + 2, device=chunk_wav.device, dtype=torch.float32)[1:-1]
+                    w_new = (0.5 - 0.5 * torch.cos(phase)).to(chunk_wav.dtype).unsqueeze(0)
+                    local_f0 = fade_s0 - ov_s0
+                    local_f1 = fade_s1 - ov_s0
+                    out[:, fade_s0:fade_s1].mul_(1.0 - w_new).add_(chunk_wav[:, local_f0:local_f1] * w_new)
+                copy_s0 = fade_s1 if fade_len > 0 else ov_s0
+                out[:, copy_s0:w1 * hop].copy_(chunk_wav[:, copy_s0 - ov_s0:])
+            prev_w1 = w1
+            del chunk_wav
+            if w1 >= t:
+                break
+
+        return out.clamp_(-1.0, 1.0).reshape(b, s, total_samples)
+
     def decode(self, z):
         """Decode normalized latents [B, 32, 2, T] to stereo waveforms [B, 2, L] at 32 kHz."""
         b, c, s, t = z.shape
@@ -473,6 +522,12 @@ class MiniMaxH3AudioVAE(nn.Module):
         mean = self.latents_mean.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         std = self.latents_std.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
         z = z * std + mean
+
+        chunk_tokens = int(getattr(self, "decode_chunk_tokens", DECODE_CHUNK_TOKENS))
+        overlap_tokens = int(getattr(self, "decode_overlap_tokens", DECODE_OVERLAP_TOKENS))
+        if chunk_tokens > 0 and t > chunk_tokens:
+            return self._decode_chunked(z, b, s, chunk_tokens, overlap_tokens)
+
         x = self.dec_in_proj(z)
         x = self.decoder(x)  # [b * s, 1, L], already clamped to [-1, 1]
         return x.reshape(b, s, -1)

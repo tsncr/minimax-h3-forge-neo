@@ -44,7 +44,7 @@ LEGAL_STEP = 17  # Legal H3 pixel lengths satisfy 17k + 5 (5k + 2 video latent t
 INFOTEXT = "H3 De-Smear"
 
 _PATCHER_CACHE: OrderedDict[tuple[str, int], tuple[object, object, torch.dtype]] = OrderedDict()
-_MAX_CACHED = 2
+_MAX_CACHED = 1
 
 
 def _is_temporal_header(header: dict) -> bool:
@@ -170,7 +170,7 @@ def _load_model_patcher(path: str):
     from safetensors import safe_open
     from safetensors.torch import load_file
 
-    from .native import temporal_upscaler
+    from .native import filebacked, temporal_upscaler
 
     resolved = str(Path(path).resolve())
     mtime_ns = os.stat(resolved).st_mtime_ns
@@ -186,10 +186,16 @@ def _load_model_patcher(path: str):
         with safe_open(resolved, framework="pt", device="cpu") as sf:
             metadata = sf.metadata() or {}
         state_dict = load_file(resolved, device="cpu")
+        storages = filebacked.file_storages(state_dict)
         dtype = state_dict.get("conv_in.weight", torch.empty((), dtype=torch.bfloat16)).dtype
         if dtype not in (torch.float16, torch.bfloat16, torch.float32):
             dtype = torch.bfloat16
         model = temporal_upscaler.build(state_dict, metadata=metadata, dtype=dtype)
+        del state_dict
+        try:
+            filebacked.keep_file_backed(model, storages)
+        except Exception:
+            pass
         patcher = ModelPatcher(
             model,
             load_device=memory_management.get_torch_device(),
@@ -514,6 +520,28 @@ def plan_block_dilations(video: torch.Tensor, mode: str) -> tuple[list[int], int
 # ---------------------------------------------------------------------------
 
 
+def _group_dilation_runs(block_dilations: list[int], dil: int) -> list[tuple[int, int, list[int]]]:
+    """Group blocks with dilation `dil` into +/-1-block halo runs `(s_blk, e_blk, matched_blocks)`.
+
+    Runs whose +/-1 halos overlap are merged so no block is expanded twice, while disjoint bursts
+    never expand calm blocks between them.
+    """
+    block_count = len(block_dilations)
+    matching = [idx for idx, d in enumerate(block_dilations) if int(d) == dil]
+    if not matching:
+        return []
+    runs: list[list] = []
+    for idx in matching:
+        s_blk = max(0, idx - 1)
+        e_blk = min(block_count - 1, idx + 1)
+        if runs and s_blk <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], e_blk)
+            runs[-1][2].append(idx)
+        else:
+            runs.append([s_blk, e_blk, [idx]])
+    return [(r[0], r[1], r[2]) for r in runs]
+
+
 def expand_blocks(
     video: torch.Tensor,
     block_dilations: list[int],
@@ -523,65 +551,115 @@ def expand_blocks(
     """Temporally expand only blocks with `dilation > 1` using the cached temporal upscaler."""
     from backend import memory_management
 
-    from .native import temporal_upscaler
+    from .native import oom_recovery, temporal_upscaler
 
     count = int(video.shape[2])
     needed = sorted({int(d) for d in block_dilations if int(d) > 1})
     if not needed:
         return video.detach().cpu().float()
 
-    patcher, model, _dtype = _load_model_patcher(model_path)
-    device = patcher.load_device
-    uniform_by_dil: dict[int, torch.Tensor] = {}
-    slice_offset_by_dil: dict[int, int] = {}
+    patcher, model, model_dtype = _load_model_patcher(model_path)
     block_count = len(block_dilations)
+    batch, channels, _, height, width = video.shape
 
-    with torch.inference_mode(False):
-        memory_management.load_models_gpu([patcher], memory_required=model.memory_required(video.shape, count * max(needed)))
-        for dil in needed:
-            matching = [idx for idx, d in enumerate(block_dilations) if d == dil]
-            s_blk = max(0, matching[0] - 1)
-            e_blk = min(block_count - 1, matching[-1] + 1)
+    run_specs: list[dict] = []
+    mem_req = 0
+    for dil in needed:
+        for s_blk, e_blk, matched in _group_dilation_runs(block_dilations, dil):
             if s_blk == 0 and e_blk == block_count - 1:
-                sub_src = video
+                t0, t1 = 0, count
                 sub_world_len = world_len
-                tok_offset = 0
             else:
                 t0 = 5 * s_blk
                 t1 = count if e_blk == block_count - 1 else 5 * (e_blk + 1) + 2
-                sub_src = video[:, :, t0:t1]
-                sub_world_len = (int(sub_src.shape[2]) - 2) // 5 * LEGAL_STEP + 5
-                tok_offset = t0
+                sub_world_len = (t1 - t0 - 2) // 5 * LEGAL_STEP + 5
 
-            sub_src_dev = sub_src.to(device=device, dtype=torch.float32)
-            src_times = token_centers(int(sub_src.shape[2]))
+            sub_in_t = t1 - t0
             _, _, _, uniform_count, _ = temporal_insert_map([dil] * sub_world_len)
-            dst_times = [center / float(dil) for center in token_centers(uniform_count)]
+            half_count = None
             if dil == 4 and not model.native_4x:
                 _, _, _, half_count, _ = temporal_insert_map([2] * sub_world_len)
-                half_times = [center / 2.0 for center in token_centers(half_count)]
-                half = temporal_upscaler.expand_temporal(
-                    model, sub_src_dev, ratio=2.0, source_times=src_times, target_times=half_times
-                )
-                expanded = temporal_upscaler.expand_temporal(
-                    model, half, ratio=2.0, source_times=token_centers(half_count),
-                    target_times=[center / 2.0 for center in token_centers(uniform_count)],
+                run_mem = max(
+                    model.memory_required((batch, channels, sub_in_t, height, width), half_count, dtype=model_dtype),
+                    model.memory_required((batch, channels, half_count, height, width), uniform_count, dtype=model_dtype),
                 )
             else:
-                t_cap = 3.0 if (dil == 4 and model.native_4x) else None
-                expanded = temporal_upscaler.expand_temporal(
-                    model, sub_src_dev, ratio=float(dil), source_times=src_times, target_times=dst_times,
-                    t_embed_max=t_cap,
+                run_mem = model.memory_required(
+                    (batch, channels, sub_in_t, height, width), uniform_count, dtype=model_dtype
                 )
-            uniform_by_dil[dil] = expanded.detach().cpu().float()
-            slice_offset_by_dil[dil] = tok_offset
+            mem_req = max(mem_req, int(run_mem))
+            run_specs.append(
+                {
+                    "dil": dil,
+                    "t0": t0,
+                    "t1": t1,
+                    "matched": matched,
+                    "uniform_count": uniform_count,
+                    "half_count": half_count,
+                }
+            )
+
+    def _run_all_runs():
+        conv_in = getattr(model, "conv_in", None)
+        device = conv_in.weight.device if conv_in is not None and hasattr(conv_in, "weight") else patcher.load_device
+        expanded_by_block: dict[int, tuple[torch.Tensor, int]] = {}
+        with torch.inference_mode(False):
+            for spec in run_specs:
+                dil = spec["dil"]
+                t0, t1 = spec["t0"], spec["t1"]
+                sub_src = video if (t0 == 0 and t1 == count) else video[:, :, t0:t1]
+                sub_src_dev = sub_src.to(device=device, dtype=torch.float32)
+                src_times = token_centers(int(sub_src.shape[2]))
+                uniform_count = spec["uniform_count"]
+                dst_times = [center / float(dil) for center in token_centers(uniform_count)]
+                if dil == 4 and not model.native_4x:
+                    half_count = spec["half_count"]
+                    half_times = [center / 2.0 for center in token_centers(half_count)]
+                    half = temporal_upscaler.expand_temporal(
+                        model, sub_src_dev, ratio=2.0, source_times=src_times, target_times=half_times
+                    )
+                    del sub_src_dev
+                    expanded = temporal_upscaler.expand_temporal(
+                        model,
+                        half,
+                        ratio=2.0,
+                        source_times=token_centers(half_count),
+                        target_times=[center / 2.0 for center in token_centers(uniform_count)],
+                    )
+                    del half
+                else:
+                    t_cap = 3.0 if (dil == 4 and model.native_4x) else None
+                    expanded = temporal_upscaler.expand_temporal(
+                        model,
+                        sub_src_dev,
+                        ratio=float(dil),
+                        source_times=src_times,
+                        target_times=dst_times,
+                        t_embed_max=t_cap,
+                    )
+                    del sub_src_dev
+                expanded_cpu = expanded.detach().cpu().float()
+                del expanded
+                for blk_idx in spec["matched"]:
+                    expanded_by_block[blk_idx] = (expanded_cpu, t0)
+        return expanded_by_block
+
+    expanded_by_block = oom_recovery.run_vae_decode(
+        "desmear_upscale",
+        patcher,
+        mem_req,
+        _run_all_runs,
+        allow_tile_cap=False,
+        inference_mode_false_load=True,
+        mm=memory_management,
+    )
 
     pieces = []
     for blk_idx, token in enumerate(range(0, count, 5)):
         dil = int(block_dilations[blk_idx])
         if dil > 1:
-            uniform_vid = uniform_by_dil[dil]
-            local_tok = token - slice_offset_by_dil[dil]
+            uniform_vid, tok_offset = expanded_by_block[blk_idx]
+            local_tok = token - tok_offset
             first = local_tok * dil
             end = first + 5 * dil if token + 5 < count else int(uniform_vid.shape[2])
             pieces.append(uniform_vid[:, :, first:end])

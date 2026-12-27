@@ -179,8 +179,14 @@ def unload_other_models(keep_model=None) -> int:
 
 
 def unload_all_models(*, mm=None) -> None:
-    """Evict LoRA caches, ask Forge to unload all models, and clear the CUDA cache."""
+    """Evict LoRA caches, offload cached TAEH3 preview models, ask Forge to unload all models, and clear CUDA cache."""
     evict_lora_caches(disable_future=False)
+    try:
+        from . import taeh3
+
+        taeh3.offload_cached_to_cpu()
+    except Exception:
+        pass
     try:
         if mm is None:
             from backend import memory_management as mm

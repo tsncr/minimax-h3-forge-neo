@@ -108,6 +108,296 @@ class MemoryChunkingTests(unittest.TestCase):
                 actual = half.mlp(mlp, x, guard)
         self.assertTrue(torch.allclose(expected, actual, atol=1e-4))
 
+    def test_stage_cpu_weights_stages_once_and_restores_filebacked_identity(self):
+        dit, _ = self._load_dit()
+        torch.manual_seed(6)
+        layer = nn.Linear(16, 24, bias=True)
+        layer.weight_function = []
+        layer.bias_function = []
+        orig_weight = layer._parameters["weight"]
+        orig_bias = layer._parameters["bias"]
+
+        moved_targets = []
+        fake_cuda = torch.device("cuda:0")
+
+        class _TrackableParam(nn.Parameter):
+            def __new__(cls, data):
+                return nn.Parameter.__new__(cls, data, requires_grad=False)
+
+            def to(self, *args, **kwargs):
+                moved_targets.append(kwargs.get("device", args[0] if args else None))
+                # Return a detached CPU tensor so test runs without a GPU.
+                return self.data.clone()
+
+        layer._parameters["weight"] = _TrackableParam(orig_weight.data.clone())
+        orig_tracked = layer._parameters["weight"]
+
+        with dit._stage_cpu_weights((layer,), fake_cuda):
+            self.assertIsNot(layer._parameters["weight"], orig_tracked)
+            self.assertEqual(moved_targets, [fake_cuda])
+        # Exact original parameter object is restored (preserves filebacked mmap identity).
+        self.assertIs(layer._parameters["weight"], orig_tracked)
+        self.assertIs(layer._parameters["bias"], orig_bias)
+
+        # Layers with non-empty weight_function are skipped.
+        moved_targets.clear()
+        layer.weight_function = [object()]
+        with dit._stage_cpu_weights((layer,), fake_cuda):
+            self.assertIs(layer._parameters["weight"], orig_tracked)
+        self.assertEqual(moved_targets, [])
+
+        # Exception inside body still restores original parameter.
+        layer.weight_function = []
+        with self.assertRaises(ValueError):
+            with dit._stage_cpu_weights((layer,), fake_cuda):
+                self.assertIsNot(layer._parameters["weight"], orig_tracked)
+                raise ValueError("boom")
+        self.assertIs(layer._parameters["weight"], orig_tracked)
+
+    def test_dit_block_fused_norm_mod_matches_reference_and_oom_retry_safe(self):
+        dit, half = self._load_dit()
+        from forge_h3.native import oom_recovery
+
+        torch.manual_seed(7)
+        block = dit.DiTBlock(hidden=16, heads=2, head_dim=8, ffn=24, t_dim=8, eps=1e-5, qk_eps=1e-5)
+        x = torch.randn(35, 16)
+        t_emb = torch.randn(2, 8)
+        # Mix scalar segments and per-token tensor segment.
+        mod_segments = [(0, 10, 0), (10, 30, torch.randint(0, 6, (20,))), (30, 35, 2)]
+
+        # Reference unchunked calculation (explicit full-sequence norm + _mod_scale_shift).
+        with torch.no_grad():
+            s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp = block.adaln_proj(t_emb)
+            ref_x = x.clone()
+            h1 = dit._mod_scale_shift(block.norm1(ref_x), s_msa, sc_msa, mod_segments)
+            with patch.object(dit, "PROJ_CHUNK", 100), patch.object(dit, "MLP_CHUNK", 100):
+                attn_ref = block.attn(h1, rope_freqs=None, transformer_options={})
+                ref_x = dit._mod_gate(ref_x, g_msa, attn_ref, mod_segments)
+                h2 = dit._mod_scale_shift(block.norm2(ref_x), s_mlp, sc_mlp, mod_segments)
+                mlp_ref = block.mlp(h2)
+                ref_x = dit._mod_gate(ref_x, g_mlp, mlp_ref, mod_segments)
+
+        # Fused chunked forward: norm1 & norm2 run per chunk (5 chunks of <=8 rows for 35 tokens).
+        norm1_rows = []
+        norm2_rows = []
+        orig_n1 = block.norm1.forward
+        orig_n2 = block.norm2.forward
+        with (
+            torch.no_grad(),
+            patch.object(dit, "PROJ_CHUNK", 8),
+            patch.object(dit, "MLP_CHUNK", 8),
+            patch.object(block.norm1, "forward", side_effect=lambda inp: (norm1_rows.append(inp.shape[0]), orig_n1(inp))[1]),
+            patch.object(block.norm2, "forward", side_effect=lambda inp: (norm2_rows.append(inp.shape[0]), orig_n2(inp))[1]),
+        ):
+            fused_out = block(x.clone(), t_emb, mod_segments, None, {})
+        self.assertEqual(norm1_rows, [8, 8, 8, 8, 3])
+        self.assertEqual(norm2_rows, [8, 8, 8, 8, 3])
+        self.assertTrue(torch.allclose(fused_out, ref_x, atol=1e-5))
+
+        # OOM mid-chunk inside qkv_proj and mlp.fc1 must leave x intact and retry to identical output.
+        oom_recovery.reset()
+        qkv_calls = 0
+        fc1_calls = 0
+        orig_qkv = block.attn.qkv_proj.forward
+        orig_fc1 = block.mlp.fc1.forward
+
+        def flaky_qkv(inp):
+            nonlocal qkv_calls
+            qkv_calls += 1
+            if qkv_calls == 3:
+                raise RuntimeError("CUDA out of memory")
+            return orig_qkv(inp)
+
+        def flaky_fc1(inp):
+            nonlocal fc1_calls
+            fc1_calls += 1
+            if fc1_calls == 2:
+                raise RuntimeError("CUDA out of memory")
+            return orig_fc1(inp)
+
+        fake_backend = types.ModuleType("backend")
+        fake_mm = types.ModuleType("backend.memory_management")
+        fake_mm.current_loaded_models = []
+        fake_backend.memory_management = fake_mm
+        try:
+            with (
+                torch.no_grad(),
+                patch.dict(sys.modules, {"backend": fake_backend, "backend.memory_management": fake_mm}),
+                patch.object(dit, "PROJ_CHUNK", 8),
+                patch.object(dit, "MLP_CHUNK", 8),
+                patch.object(oom_recovery, "proj_chunk_size", return_value=8),
+                patch.object(oom_recovery, "mlp_chunk_size", return_value=8),
+                patch.object(block.attn.qkv_proj, "forward", side_effect=flaky_qkv),
+                patch.object(block.mlp.fc1, "forward", side_effect=flaky_fc1),
+            ):
+                retried_out = block(x.clone(), t_emb, mod_segments, None, {"block_index": 1})
+            self.assertTrue(torch.allclose(retried_out, ref_x, atol=1e-5))
+            self.assertGreater(qkv_calls, 5)
+            self.assertGreater(fc1_calls, 5)
+        finally:
+            oom_recovery.reset()
+
+        # _forward_half (normal and wide) fused chunking matches unchunked half reference.
+        half_block = dit.DiTBlock(hidden=16, heads=2, head_dim=8, ffn=24, t_dim=8, eps=1e-5, qk_eps=1e-5)
+        for p in half_block.parameters():
+            p.data = p.data.to(torch.float16)
+        t_emb_h = t_emb.to(torch.float16)
+        for wide in (False, True):
+            guard_ref = half.Guard(wide=wide)
+            guard_fused = half.Guard(wide=wide)
+            with torch.no_grad():
+                with patch.object(dit, "PROJ_CHUNK", 100), patch.object(dit, "MLP_CHUNK", 100):
+                    out_ref = half_block(x.clone(), t_emb_h, mod_segments, None, {half.OPTION: guard_ref})
+                with patch.object(dit, "PROJ_CHUNK", 8), patch.object(dit, "MLP_CHUNK", 8):
+                    out_chunk = half_block(x.clone(), t_emb_h, mod_segments, None, {half.OPTION: guard_fused})
+            self.assertTrue(torch.allclose(out_ref, out_chunk, atol=1e-4), f"wide={wide}")
+
+    def test_rle_mod_segments_and_chunked_mod_gate(self):
+        dit, _ = self._load_dit()
+        fake_ck = types.ModuleType("comfy_kitchen")
+        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+            from forge_h3.native.transformer import MiniMaxH3Model
+
+        layout = types.SimpleNamespace(segments=[(0, 5, "text"), (5, 15, "audio"), (15, 55, "video")])
+        seg_t = {"text": 0.5, "audio": 0.5, "video": 0.5}
+        t_row = {0.5: 0, 0.9: 1}
+
+        def rows_to_mod_index(rows_t, tag):
+            return torch.where(rows_t > 0.7, 1 * 3 + tag, 0 * 3 + tag).long()
+
+        # Continuation-style 2-run video mask and 2-run audio mask -> RLE into scalar segments.
+        video_rows_2run = torch.cat([torch.full((12,), 0.9), torch.full((28,), 0.5)])
+        audio_rows_2run = torch.cat([torch.full((4,), 0.9), torch.full((6,), 0.5)])
+        segs = MiniMaxH3Model._mod_segments(layout, seg_t, t_row, None, video_rows_2run, audio_rows_2run, rows_to_mod_index)
+        self.assertEqual(segs, [(0, 5, 1), (5, 9, 5), (9, 15, 2), (15, 27, 3), (27, 55, 0)])
+        self.assertTrue(all(isinstance(r, int) for _, _, r in segs))
+
+        # High-frequency >32 runs falls back to a single tensor segment.
+        video_rows_many = torch.tensor([0.9 if i % 2 == 0 else 0.5 for i in range(40)])
+        segs_many = MiniMaxH3Model._mod_segments(layout, seg_t, t_row, None, video_rows_many, None, rows_to_mod_index)
+        self.assertEqual(len(segs_many), 3)
+        self.assertTrue(torch.is_tensor(segs_many[2][2]))
+
+        # Chunked _mod_gate matches unchunked _mod_gate bit-for-bit on tensor segments.
+        torch.manual_seed(8)
+        x = torch.randn(55, 16)
+        other = torch.randn(55, 16)
+        gate = torch.randn(6, 16)
+        with patch.object(dit, "PROJ_CHUNK", 100):
+            expected = dit._mod_gate(x.clone(), gate, other, segs_many)
+        with patch.object(dit, "PROJ_CHUNK", 7):
+            actual = dit._mod_gate(x.clone(), gate, other, segs_many)
+        self.assertTrue(torch.equal(expected, actual))
+
+    def test_final_layer_hoists_pdd_blend_heads_once_across_chunks(self):
+        dit, _ = self._load_dit()
+        torch.manual_seed(9)
+        fl = dit.FinalLayer(hidden=16, t_dim=8, video_dim=12, audio_dim=6, eps=1e-5, pdd_steps=4)
+        x = torch.randn(30, 16)
+        t_emb = torch.randn(2, 8)
+        sigmas = torch.tensor([1.0, 0.7, 0.4, 0.1, 0.0])
+        grid = (1.0, 0.75, 0.5, 0.25, 0.0)
+        video_seg = (4, 29, 0)
+        audio_seg = (0, 4, 1)
+
+        blend_calls = 0
+        orig_blend = dit._blended_head_weights
+
+        def counting_blend(*args, **kwargs):
+            nonlocal blend_calls
+            blend_calls += 1
+            return orig_blend(*args, **kwargs)
+
+        with patch.object(dit, "_blended_head_weights", side_effect=counting_blend):
+            # Shifted uniform PDD (video + audio): 25 video tokens / chunk 7 = 4 chunks, but only 1 blend per head!
+            with patch.object(dit, "PROJ_CHUNK", 7):
+                v_chunk, a_chunk = fl(x, t_emb, video_seg, audio_seg, 1.0, sigmas, (12.0, 3.0))
+            self.assertEqual(blend_calls, 2)
+            with patch.object(dit, "PROJ_CHUNK", 100):
+                v_ref, a_ref = fl(x, t_emb, video_seg, audio_seg, 1.0, sigmas, (12.0, 3.0))
+            self.assertTrue(torch.allclose(v_chunk, v_ref, atol=1e-5))
+            self.assertTrue(torch.allclose(a_chunk, a_ref, atol=1e-5))
+
+            # Grid overlap & non-overlap: 1 blend across all chunks.
+            fl_img = dit.FinalLayer(hidden=16, t_dim=8, video_dim=12, audio_dim=None, eps=1e-5, pdd_steps=4)
+            for overlap in (False, True):
+                blend_calls = 0
+                with patch.object(dit, "PROJ_CHUNK", 7):
+                    v_c = fl_img(x, t_emb, video_seg, None, 1.0, sigmas, (12.0, 3.0), grid=grid, overlap=overlap)
+                self.assertEqual(blend_calls, 1)
+                with patch.object(dit, "PROJ_CHUNK", 100):
+                    v_r = fl_img(x, t_emb, video_seg, None, 1.0, sigmas, (12.0, 3.0), grid=grid, overlap=overlap)
+                self.assertTrue(torch.allclose(v_c, v_r, atol=1e-5))
+
+    def test_forward_once_sets_minimax_h3_sigma(self):
+        import forge_stubs
+
+        forge_stubs.install_comfy_kitchen_shim()
+        from forge_h3.native.transformer import MiniMaxH3Model
+
+        torch.manual_seed(10)
+        model = MiniMaxH3Model(
+            hidden_size=32,
+            num_layers=1,
+            token_refiner_num_layers=1,
+            num_attention_heads=2,
+            attention_head_dim=16,
+            ffn_hidden_size=32,
+            text_dim=16,
+            time_embed_hidden_size=16,
+            time_embed_dim=8,
+            rope_inv_freq_len=2,
+        )
+        model.rope.inv_freq.fill_(0.01)
+        video = torch.randn(1, 24, 1, 2, 2)
+        audio = torch.randn(1, 32, 2, 4)
+        ctx = torch.randn(1, 3, 16)
+        opts = {}
+        with torch.inference_mode():
+            model._forward_once([video, audio], torch.tensor([625.0]), ctx, transformer_options=opts)
+        self.assertIn("minimax_h3_sigma", opts)
+        self.assertIsInstance(opts["minimax_h3_sigma"], float)
+        self.assertAlmostEqual(opts["minimax_h3_sigma"], 0.625, places=5)
+
+    def test_sparse_attention_stages_chunked_qkv_lora_once(self):
+        from test_lora_memory import OnlineLoRAPatch, _Adapter, _QuantLinear
+
+        dit, _ = self._load_dit()
+        from forge_h3.native import lora, sparse
+
+        torch.manual_seed(11)
+        attn = dit.Attention(hidden=16, heads=2, head_dim=8, eps=1e-5)
+        qkv = _QuantLinear(16, 48)
+        qkv.weight_function = [OnlineLoRAPatch((0.5, _Adapter(torch.randn(48, 4), torch.randn(4, 16)), 1.0, None, None))]
+        attn.qkv_proj = qkv
+        x = torch.randn(25, 16)
+        rope = torch.zeros(1, 25, 1, 2, 2, 2)
+        sp = sparse.SparseAttention(min_tokens=0)
+
+        move_calls = 0
+        orig_move = lora._move_terms
+
+        def counting_move(*args, **kwargs):
+            nonlocal move_calls
+            move_calls += 1
+            return orig_move(*args, **kwargs)
+
+        def fake_sol_attn(chunks, n, heads, freqs, qk_w, **_kw):
+            qkv_cat = torch.cat(list(chunks()), dim=0)
+            self.assertEqual(qkv_cat.shape, (25, 48))
+            return torch.zeros(1, n, heads, 8), torch.zeros(heads, 8), torch.ones(heads, 8)
+
+        with (
+            patch.object(lora, "CACHE_BUDGET_BYTES", 0),
+            patch.object(lora, "_move_terms", side_effect=counting_move),
+            patch.object(sparse, "PRODUCER_CHUNK", 6),
+            patch.object(sparse.ck, "sol_attn_chunked", side_effect=fake_sol_attn, create=True),
+            lora.low_rank(attn),
+        ):
+            sp.attention(attn, x, rope, {"block_index": 0})
+        # 5 producer chunks (ceil(25/6)), but streamed LoRA terms moved exactly ONCE.
+        self.assertEqual(move_calls, 1)
+
 
 class ReserveVideoTests(unittest.TestCase):
     def test_reserve_video_subtracts_baseline_and_does_not_double_count(self):
@@ -248,6 +538,7 @@ class ReserveVideoTests(unittest.TestCase):
 
             seen_shapes.clear()
             recorded.clear()
+            engine.forge_objects.unet = FakeUnet()
             integration._reserve_video(types.SimpleNamespace(sd_model=engine, cfg_scale=4.0))
             self.assertEqual(seen_shapes, [[2, 1, 1, packed]])
             self.assertEqual(recorded, [4800])

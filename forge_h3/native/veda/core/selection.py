@@ -134,6 +134,11 @@ def select(scores: torch.Tensor, layout: tiling.TileLayout,
            ) -> tuple[torch.Tensor, torch.Tensor]:
     """Top-k over the video quadrant (rules 2-7).
 
+    When ``len(blocks) == 1``, the block covers all video columns, and
+    ``scores`` is already contiguous fp32, ``scores`` is updated in place
+    (diagonal set to +inf, invalid key columns set to -inf) to avoid an
+    unnecessary full-matrix clone.
+
     Args:
         scores: [H', n_video, n_video] block scores of every video query
             tile against every video key tile (any monotone score).
@@ -146,7 +151,13 @@ def select(scores: torch.Tensor, layout: tiling.TileLayout,
     """
     heads, n_video = scores.shape[0], layout.n_video_tiles
     device = scores.device
-    rows = torch.arange(n_video, device=device)
+    all_valid = layout.n_valid_tiles == layout.n_tiles
+    single_full_block = (
+        len(blocks) == 1
+        and blocks[0].start == 0
+        and blocks[0].stop == n_video
+    )
+    rows = None if single_full_block else torch.arange(n_video, device=device)
     indices, keeps = [], []
     for block in blocks:
         n_cols = block.stop - block.start
@@ -156,18 +167,29 @@ def select(scores: torch.Tensor, layout: tiling.TileLayout,
             keeps.append(layout.kv_ok[block.start:block.stop].expand(
                 heads, n_video, n_cols))
             continue
-        s = scores[:, :, block.start:block.stop].float().clone()
-        s.masked_fill_(~layout.kv_ok[None, None, block.start:block.stop],
-                       _NEG_INF)
+        sub = scores[:, :, block.start:block.stop]
+        if sub.dtype != torch.float32:
+            # .float() already allocates a fresh fp32 tensor; no extra clone.
+            s = sub.float()
+        elif single_full_block and scores.is_contiguous():
+            s = scores
+        else:
+            s = sub.clone()
+        if not all_valid:
+            s.masked_fill_(~layout.kv_ok[None, None, block.start:block.stop],
+                           _NEG_INF)
         # A query tile always keeps its own key tile. Written as a gather /
         # where / scatter over every row instead of indexing the rows inside
         # the block: that indexing needs nonzero, whose data-dependent size
         # synchronizes the host once per call.
-        own = (rows >= block.start) & (rows < block.stop)
-        col = (rows - block.start).clamp(0, n_cols - 1)
-        col = col[None, :, None].expand(heads, n_video, 1)
-        s.scatter_(-1, col, torch.where(own[None, :, None], _POS_INF,
-                                        s.gather(-1, col)))
+        if single_full_block:
+            s.diagonal(dim1=1, dim2=2).fill_(_POS_INF)
+        else:
+            own = (rows >= block.start) & (rows < block.stop)
+            col = (rows - block.start).clamp(0, n_cols - 1)
+            col = col[None, :, None].expand(heads, n_video, 1)
+            s.scatter_(-1, col, torch.where(own[None, :, None], _POS_INF,
+                                            s.gather(-1, col)))
         budget = block.budget.per_row(block.real_tokens, n_cols)
         k_lo, k_hi, frac = split_budget(budget, n_cols)
         vals, idx = torch.topk(s, k_hi, dim=-1, sorted=True)
@@ -175,8 +197,10 @@ def select(scores: torch.Tensor, layout: tiling.TileLayout,
         allowed = k_lo + extra.to(torch.long)
         keep = ((torch.arange(k_hi, device=device)[None, None, :]
                  < allowed[None, :, None]) & (vals > _NEG_INF))
-        indices.append(idx + block.start)
+        indices.append(idx if block.start == 0 else idx + block.start)
         keeps.append(keep)
+    if len(indices) == 1:
+        return indices[0], keeps[0]
     return torch.cat(indices, -1), torch.cat(keeps, -1)
 
 
@@ -203,7 +227,78 @@ def block_mask(index: torch.Tensor, keep: torch.Tensor,
     return mask
 
 
-def tile_index_list(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+@torch.no_grad()
+def sparse_tile_index_list(
+    index: torch.Tensor,
+    keep: torch.Tensor,
+    layout: tiling.TileLayout,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Builds per-row (index, count) directly from select()'s sparse output.
+
+    Produces the exact same kept tile ids per row (in ascending order) and
+    counts as ``tile_index_list(block_mask(index, keep, layout) & layout.kv_ok)``
+    while bypassing dense ``block_mask`` expansion, ``O(n_tiles^2 log n_tiles)``
+    argsort, and ``count.max().item()`` device synchronization.
+
+    Args:
+        index: [H', n_video, K] int64 key tile ids from select().
+        keep: [H', n_video, K] bool kept flags from select().
+        layout: Tile layout with cached static valid tile tables.
+
+    Returns:
+        (index [H', n_tiles, max_kept] int32, ascending tile ids;
+         count [H', n_tiles] int32).
+    """
+    heads, n_video, k_width = index.shape
+    n_tiles = layout.n_tiles
+    n_global = layout.n_global_tiles
+    n_valid_tiles = layout.n_valid_tiles
+    device = index.device
+
+    if n_valid_tiles < n_tiles:
+        keep_valid = keep & layout.kv_ok[index]
+    else:
+        keep_valid = keep
+
+    # Sort only the K video candidates per row; unkept slots get sentinel
+    # n_tiles (> every valid tile id) so kept tiles pack to the front in
+    # ascending order.
+    vid_idx = torch.where(keep_valid, index.to(torch.int32), n_tiles)
+    vid_sorted = vid_idx.sort(dim=-1).values
+    vid_count = keep_valid.sum(dim=-1, dtype=torch.int32)
+
+    if n_global == 0:
+        width = min(k_width, n_valid_tiles)
+        return vid_sorted[..., :width].contiguous(), vid_count.contiguous()
+
+    width = n_valid_tiles
+    out_index = torch.zeros((heads, n_tiles, width), dtype=torch.int32,
+                            device=device)
+    out_count = torch.empty((heads, n_tiles), dtype=torch.int32,
+                            device=device)
+
+    write_k = min(k_width, width)
+    if write_k > 0:
+        out_index[:, :n_video, :write_k] = vid_sorted[..., :write_k]
+
+    n_valid_global = int(layout.valid_global_ids.numel())
+    if n_valid_global > 0:
+        pos = vid_count.to(torch.long).unsqueeze(-1) + layout.valid_global_offsets
+        src = layout.valid_global_ids.view(1, 1, n_valid_global).expand(
+            heads, n_video, n_valid_global)
+        out_index[:, :n_video, :].scatter_(2, pos, src)
+
+    out_count[:, :n_video] = vid_count + n_valid_global
+    if width > 0:
+        out_index[:, n_video:, :] = layout.valid_tile_ids
+    out_count[:, n_video:] = n_valid_tiles
+    return out_index, out_count
+
+
+def tile_index_list(
+    mask: torch.Tensor,
+    widest: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """A block mask as the per-row list of kept key tiles.
 
     Kernels that walk only the kept tiles want the tile ids, not a dense
@@ -213,13 +308,16 @@ def tile_index_list(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
     Args:
         mask: [H', n_tiles, n_tiles] bool from block_mask().
+        widest: Optional static upper bound on per-row kept count; when
+            given, avoids a device-to-host sync via ``count.max().item()``.
 
     Returns:
         (index [H', n_tiles, max_kept] int32, ascending tile ids;
          count [H', n_tiles] int32).
     """
     count = mask.sum(-1, dtype=torch.int32)
-    widest = int(count.max().item()) if count.numel() else 0
+    if widest is None:
+        widest = int(count.max().item()) if count.numel() else 0
     # A stable descending sort of the mask puts the kept tiles first and
     # leaves them in ascending tile order, which is what the kernels walk.
     order = torch.argsort(mask.to(torch.int8), dim=-1, descending=True,

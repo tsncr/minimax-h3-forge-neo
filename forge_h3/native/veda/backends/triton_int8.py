@@ -39,6 +39,7 @@ class TritonInt8Backend(base.Backend):
     name = 'triton-int8'
     display = 'Triton INT8'
     dtypes = (torch.bfloat16, torch.float16)
+    v_dtype = torch.float16
     # INT8 Q and K with one scale per block: measured 1.3% relative error
     # on a dense problem and 2.7% pointwise on the padding-heavy self-test
     # problem, which is the format's floor rather than a fault. 5% still
@@ -49,10 +50,24 @@ class TritonInt8Backend(base.Backend):
         self.display = f'Triton INT8 ({label})'
 
     def attend(self, q, k, v, block_mask, layout):
-        index, count = selection.tile_index_list(block_mask & layout.kv_ok)
+        index, count = selection.tile_index_list(
+            block_mask & layout.kv_ok,
+            widest=layout.n_valid_tiles,
+        )
         with torch.no_grad():
-            return _kernel().attend(q, k, v, index, count,
-                                    layout.valid_count)
+            return _kernel().attend(
+                q, k, v, index, count, layout.valid_count,
+                valid_key_blocks=layout.valid_key_blocks,
+            )
+
+    def attend_sparse(self, q, k, v, index, keep, layout):
+        tile_index, count = selection.sparse_tile_index_list(
+            index, keep, layout)
+        with torch.no_grad():
+            return _kernel().attend(
+                q, k, v, tile_index, count, layout.valid_count,
+                valid_key_blocks=layout.valid_key_blocks,
+            )
 
     def warmup_note(self) -> str:
         return 'compiling Triton kernels for this GPU (first run only)'

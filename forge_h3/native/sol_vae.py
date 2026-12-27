@@ -22,7 +22,13 @@ import torch
 import torch.nn.functional as F
 
 from . import kernels
-from .video_vae import MiniMaxH3VideoVAE, ViT3DDecoder, _rms_norm
+from .video_vae import (
+    MiniMaxH3VideoVAE,
+    ViT3DDecoder,
+    _prepare_frame_selector,
+    _rms_norm,
+    _write_or_emit_frames,
+)
 
 LAYERS = 24
 BLOCK = 5            # latents of a native block (17 frames)
@@ -70,6 +76,37 @@ def _unpartition(windows, length, height, width, shift):
     return grid[:, shift:shift + height, shift:shift + width].reshape(length * height * width, -1)
 
 
+def _window_plan(height: int, width: int, shift: int, device):
+    """Precompute `(edge_valid, interior_idx, edge_idx)` once per shift using pure integer geometry (zero CUDA syncs).
+
+    Interior windows contain zero padding tokens and can all run in a single unmasked batched SDPA call (FlashAttention-2);
+    only edge windows require an explicit padding attention mask.
+    """
+    if height % WINDOW == 0 and width % WINDOW == 0 and shift == 0:
+        return None, None, None
+    padded_h = -(-(height + shift) // WINDOW) * WINDOW
+    padded_w = -(-(width + shift) // WINDOW) * WINDOW
+    nh, nw = padded_h // WINDOW, padded_w // WINDOW
+    interior_list: list[int] = []
+    edge_list: list[int] = []
+    for ih in range(nh):
+        y_full = (ih * WINDOW >= shift) and ((ih + 1) * WINDOW <= shift + height)
+        for iw in range(nw):
+            x_full = (iw * WINDOW >= shift) and ((iw + 1) * WINDOW <= shift + width)
+            w_idx = ih * nw + iw
+            if y_full and x_full:
+                interior_list.append(w_idx)
+            else:
+                edge_list.append(w_idx)
+    if not edge_list:
+        return None, None, None
+    valid = _partition(torch.ones(height * width, 1, dtype=torch.bool, device=device), 1, height, width, shift)[..., 0]
+    interior_idx = torch.tensor(interior_list, dtype=torch.long, device=device) if interior_list else None
+    edge_idx = torch.tensor(edge_list, dtype=torch.long, device=device)
+    edge_valid = valid if interior_idx is None else valid.index_select(0, edge_idx)
+    return edge_valid, interior_idx, edge_idx
+
+
 class SolDecoder(ViT3DDecoder):
     """H3's decoder blocks (the same weights and layout), run over windows of the whole clip."""
 
@@ -112,20 +149,28 @@ class SolDecoder(ViT3DDecoder):
 
     @staticmethod
     def _attend(q, k, v, mask):
-        """q [n, Lq, heads, d], k / v [n, Lk, heads, d], mask [n, Lk] or None -> [n, Lq, heads * d], a few windows per
-        call so that a math-path fallback stays bounded."""
+        """q [n, Lq, heads, d], k / v [n, Lk, heads, d], mask [n, Lk] or None -> [n, Lq, heads * d].
+
+        Unmasked calls run in a single batched SDPA call so FlashAttention-2 executes all interior windows together;
+        masked calls chunk so a math-path fallback stays memory-bounded.
+        """
         n, lq, heads, dim_head = q.shape
+        if mask is None:
+            result = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=None
+            )
+            return result.transpose(1, 2).reshape(n, lq, heads * dim_head)
         per_call = max(1, SCORE_BYTES // (heads * lq * k.shape[1] * 4))
         out = q.new_empty(n, lq, heads * dim_head)
         for start in range(0, n, per_call):
             part = slice(start, start + per_call)
-            attn_mask = mask[part, None, None, :] if mask is not None else None
+            attn_mask = mask[part, None, None, :]
             result = F.scaled_dot_product_attention(q[part].transpose(1, 2), k[part].transpose(1, 2),
                                                     v[part].transpose(1, 2), attn_mask=attn_mask)
             out[part] = result.transpose(1, 2).reshape(result.shape[0], lq, heads * dim_head)
         return out
 
-    def _layer(self, block, x, g, rope, grid, odd, last):
+    def _layer(self, block, x, g, rope, grid, odd, last, window_plan=None):
         """One layer over the token rows x [T * H * W, C] and the global tokens g [blocks * S, C], both updated in
         place; every q / k / v comes from the layer input."""
         frames, height, width = grid
@@ -149,9 +194,10 @@ class SolDecoder(ViT3DDecoder):
                 keys, values = torch.cat([k[0, rows], kg[0, own]]), torch.cat([v[0, rows], vg[0, own]])
                 global_out[own] = self._attend(qg[:, own], keys[None], values[None], None)[0]
 
-        # the real tokens of each window of one latent frame [windows, WINDOW ** 2]: the edge windows are partly padding
-        valid = _partition(torch.ones(area, 1, dtype=torch.bool, device=x.device), 1, height, width, shift)[..., 0]
-        padded = not bool(valid.all())
+        if window_plan is None:
+            window_plan = _window_plan(height, width, shift, x.device)
+        edge_valid, interior_idx, edge_idx = window_plan
+
         for j in range(-(-(frames + time_shift) // BLOCK)):
             # a temporal window: its latents lo..hi, and the global tokens of the one or two blocks they belong to
             lo, hi = max(0, j * BLOCK - time_shift), min(frames, (j + 1) * BLOCK - time_shift)
@@ -163,11 +209,38 @@ class SolDecoder(ViT3DDecoder):
             windows, shared = qw.shape[0], own.stop - own.start
             kw = torch.cat([kw, kg[:, own].expand(windows, -1, -1, -1)], dim=1)
             vw = torch.cat([vw, vg[:, own].expand(windows, -1, -1, -1)], dim=1)
-            mask = None
-            if padded:
-                mask = torch.cat([valid.repeat(1, length), valid.new_ones(windows, shared)], dim=1)
-            out = _unpartition(self._attend(qw, kw, vw, mask), length, height, width, shift)
-            del qw, kw, vw
+            if edge_idx is None:
+                attended = self._attend(qw, kw, vw, None)
+            elif interior_idx is None:
+                mask = torch.cat([edge_valid.repeat(1, length), edge_valid.new_ones(windows, shared)], dim=1)
+                attended = self._attend(qw, kw, vw, mask)
+            else:
+                attended = qw.new_empty(windows, qw.shape[1], qw.shape[2] * qw.shape[3])
+                attended.index_copy_(
+                    0,
+                    interior_idx,
+                    self._attend(
+                        qw.index_select(0, interior_idx),
+                        kw.index_select(0, interior_idx),
+                        vw.index_select(0, interior_idx),
+                        None,
+                    ),
+                )
+                edge_mask = torch.cat(
+                    [edge_valid.repeat(1, length), edge_valid.new_ones(edge_idx.shape[0], shared)], dim=1
+                )
+                attended.index_copy_(
+                    0,
+                    edge_idx,
+                    self._attend(
+                        qw.index_select(0, edge_idx),
+                        kw.index_select(0, edge_idx),
+                        vw.index_select(0, edge_idx),
+                        edge_mask,
+                    ),
+                )
+            out = _unpartition(attended, length, height, width, shift)
+            del qw, kw, vw, attended
             # these rows are final for this layer: their windows are attended
             self._finish(block, x[rows], out)
         if global_out is not None:
@@ -191,22 +264,33 @@ class SolDecoder(ViT3DDecoder):
         g = torch.cat([registers, registers.new_zeros(1, registers.shape[-1])]).repeat(blocks, 1)
 
         ropes = [self._rope(frames, height, width, odd, z.device, dtype) for odd in (False, True)]
+        window_plans = [_window_plan(height, width, WINDOW // 2 if odd else 0, z.device) for odd in (False, True)]
         for layer, block in enumerate(self.transformer_blocks):
             odd = layer % 2 == 1
-            self._layer(block, x, g, ropes[odd], (frames, height, width), odd, layer == len(self.transformer_blocks) - 1)
+            self._layer(
+                block,
+                x,
+                g,
+                ropes[odd],
+                (frames, height, width),
+                odd,
+                layer == len(self.transformer_blocks) - 1,
+                window_plan=window_plans[odd],
+            )
 
-        # the output head in float32, one latent frame at a time
+        # the output head in float32, one latent frame at a time (proj_out weight hoisted once outside the loop)
         norm_weight = kernels.cast_to(self.norm_out.weight, dtype=torch.float32, device=z.device)
         norm_bias = kernels.cast_to(self.norm_out.bias, dtype=torch.float32, device=z.device)
         p, pt, channels = self.patch_size, self.patch_size_t, self.out_channels
-        for t in range(frames):
-            hidden = F.layer_norm(x[t * area:(t + 1) * area].float(), (x.shape[-1],), norm_weight, norm_bias,
-                                  self.norm_out.eps)
-            with kernels.weight_and_bias(self.proj_out, hidden) as (weight, bias):
-                pixels = F.linear(hidden, weight, bias)
-            pixels = pixels.view(height, width, channels, pt, p, p).permute(2, 3, 0, 4, 1, 5)
-            pixels = pixels.reshape(1, channels, pt, height * p, width * p)
-            emit(pixels[:, :, FRAMES_TO_TRIM:] if t % BLOCK == 0 else pixels)
+        if frames > 0:
+            with kernels.weight_and_bias(self.proj_out, norm_weight) as (proj_weight, proj_bias):
+                for t in range(frames):
+                    hidden = F.layer_norm(x[t * area:(t + 1) * area].float(), (x.shape[-1],), norm_weight, norm_bias,
+                                          self.norm_out.eps)
+                    pixels = F.linear(hidden, proj_weight, proj_bias)
+                    pixels = pixels.view(height, width, channels, pt, p, p).permute(2, 3, 0, 4, 1, 5)
+                    pixels = pixels.reshape(1, channels, pt, height * p, width * p)
+                    emit(pixels[:, :, FRAMES_TO_TRIM:] if t % BLOCK == 0 else pixels)
 
 
 class SolVideoVAE(MiniMaxH3VideoVAE):
@@ -233,28 +317,41 @@ class SolVideoVAE(MiniMaxH3VideoVAE):
         size = torch.empty((), dtype=dtype).element_size()
         return int(tokens * self.decoder.x_embedder.out_features * size * DECODE_ROWS_PER_TOKEN + DECODE_FIXED_BYTES)
 
-    def decode(self, z, output_buffer=None):
+    def decode(self, z, output_buffer=None, *, keep_frame_indices=None, emit_chunk=None):
         # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
         shape = self.decode_output_shape(z.shape)
+        total_frames = shape[2]
+        keep_list, targets_by_src = _prepare_frame_selector(total_frames, keep_frame_indices, emit_chunk)
         z = z * self.latents_std.view(1, -1, 1, 1, 1).to(z) + self.latents_mean.view(1, -1, 1, 1, 1).to(z)
         still = z.shape[2] == 1
         if still:
             # a lone latent decodes poorly alone: one block of copies, its first frame kept, as H3's decoder does
             z = z.repeat(1, 1, BLOCK, 1, 1)
-        if output_buffer is None:
+        if emit_chunk is None and output_buffer is None:
             # a video goes to system RAM frame after frame, as H3's chunked decode does
-            output_buffer = torch.empty(shape, dtype=torch.float32, device=z.device if still else "cpu")
+            alloc_frames = len(keep_list) if keep_list is not None else total_frames
+            output_buffer = torch.empty(
+                (shape[0], shape[1], alloc_frames, shape[3], shape[4]),
+                dtype=torch.float32,
+                device=z.device if still else "cpu",
+            )
         dtype = compute_dtype(z)
         for item in range(z.shape[0]):
-            written = 0
+            src_pos = 0
 
             def emit(pixels, item=item):
-                nonlocal written
-                count = min(pixels.shape[2], shape[2] - written)
-                if count > 0:
-                    output_buffer[item:item + 1, :, written:written + count].copy_(
-                        self._finalize_pixels(pixels[:, :, :count]))
-                written += count
+                nonlocal src_pos
+                written = _write_or_emit_frames(
+                    self._finalize_pixels,
+                    pixels,
+                    src_pos,
+                    total_frames,
+                    output_buffer,
+                    targets_by_src,
+                    emit_chunk,
+                    batch_slice=slice(item, item + 1),
+                )
+                src_pos += written
 
             self.decoder(self.post_quant_conv(z[item:item + 1]), emit, dtype)
-        return output_buffer
+        return None if emit_chunk is not None else output_buffer

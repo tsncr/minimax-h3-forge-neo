@@ -60,22 +60,37 @@ def is_upscaler(header: dict) -> bool:
     )
 
 
+TEMPORAL_CHUNK_TRIGGER_T = 26
+TEMPORAL_CHUNK_TRIGGER_VOXELS = 200_000
+TEMPORAL_CHUNK_CORE = 20
+TEMPORAL_CHUNK_HALO = 6
+
+
+def _needs_temporal_chunk(frames: int, height: int, width: int) -> bool:
+    return frames > TEMPORAL_CHUNK_TRIGGER_T and frames * height * width > TEMPORAL_CHUNK_TRIGGER_VOXELS
+
+
 class ResBlock(nn.Module):
     """GroupNorm, SiLU, 3x3x3 conv; the result normalized and modulated by the scale embedding; SiLU and a second conv
     added back to the input."""
 
     def __init__(self, channels):
         super().__init__()
-        self.in_layers = nn.Sequential(nn.GroupNorm(GROUPS, channels), nn.SiLU(), nn.Conv3d(channels, channels, 3, padding=1))
+        self.in_layers = nn.Sequential(
+            nn.GroupNorm(GROUPS, channels), nn.SiLU(inplace=True), nn.Conv3d(channels, channels, 3, padding=1)
+        )
         self.emb_layers = nn.Sequential(nn.SiLU(), nn.Linear(EMBED_DIM, 2 * channels))
         self.out_norm = nn.GroupNorm(GROUPS, channels)
-        self.out_layers = nn.Sequential(nn.SiLU(), nn.Identity(), nn.Conv3d(channels, channels, 3, padding=1))
+        self.out_layers = nn.Sequential(
+            nn.SiLU(inplace=True), nn.Identity(), nn.Conv3d(channels, channels, 3, padding=1)
+        )
 
     def forward(self, x, embedding):
         h = self.in_layers(x)
         scale, shift = self.emb_layers(embedding).to(h.dtype)[:, :, None, None, None].chunk(2, dim=1)
-        h = self.out_norm(h) * (1 + scale) + shift
-        return x + self.out_layers(h)
+        h = self.out_norm(h)
+        h.mul_(1 + scale).add_(shift)
+        return x.add_(self.out_layers(h))
 
 
 class TemporalBlock(nn.Module):
@@ -89,7 +104,9 @@ class TemporalBlock(nn.Module):
         self.pwconv = nn.Conv3d(channels, channels, 1)
 
     def forward(self, x):
-        return x + self.pwconv(self.dwconv(F.silu(self.norm(x))))
+        h = self.norm(x)
+        F.silu(h, inplace=True)
+        return x.add_(self.pwconv(self.dwconv(h)))
 
 
 class LatentUpscaler3D(nn.Module):
@@ -121,7 +138,9 @@ class LatentUpscaler3D(nn.Module):
         h = self._run(self.in_blocks, self.conv_in(x.to(dtype)), embedding)
         h = F.interpolate(h, size=(x.shape[2], height, width), mode="trilinear", align_corners=False)
         h = self._run(self.out_blocks, h, embedding)
-        return self.conv_out(F.silu(self.norm_out(h)))
+        h = self.norm_out(h)
+        F.silu(h, inplace=True)
+        return self.conv_out(h)
 
 
 def _channel_stats(latent):
@@ -133,12 +152,37 @@ def _channel_stats(latent):
 
 # Use no_grad (not inference_mode) so outputs passed into postprocess() sample_img2img allow in-place updates.
 @torch.no_grad()
-def upscale(model: LatentUpscaler3D, latent: torch.Tensor, height: int, width: int) -> torch.Tensor:
+def upscale(
+    model: LatentUpscaler3D,
+    latent: torch.Tensor,
+    height: int,
+    width: int,
+    *,
+    force_chunked: bool = False,
+) -> torch.Tensor:
     """A DiT latent [B, 24, T, h, w] enlarged to [B, 24, T, height, width] (latent cells), in float32 on its device."""
     latent = latent.float()
     mean, std = _channel_stats(latent)
-    out = model((latent - mean) / std, height, width).float()
-    return out * std + mean
+    normed = (latent - mean) / std
+    frames = int(latent.shape[2])
+    if force_chunked or _needs_temporal_chunk(frames, height, width):
+        out = torch.empty(
+            (latent.shape[0], latent.shape[1], frames, height, width),
+            dtype=torch.float32,
+            device=latent.device,
+        )
+        for c0 in range(0, frames, TEMPORAL_CHUNK_CORE):
+            c1 = min(frames, c0 + TEMPORAL_CHUNK_CORE)
+            w0 = max(0, c0 - TEMPORAL_CHUNK_HALO)
+            w1 = min(frames, c1 + TEMPORAL_CHUNK_HALO)
+            sub_out = model(normed[:, :, w0:w1], height, width).float()
+            keep0 = c0 - w0
+            keep1 = keep0 + (c1 - c0)
+            out[:, :, c0:c1] = sub_out[:, :, keep0:keep1]
+            del sub_out
+        return out.mul_(std).add_(mean)
+    out = model(normed, height, width).float()
+    return out.mul_(std).add_(mean)
 
 
 def build(state_dict: dict, dtype=torch.bfloat16) -> LatentUpscaler3D:
@@ -158,7 +202,12 @@ def build(state_dict: dict, dtype=torch.bfloat16) -> LatentUpscaler3D:
 
 
 def working_memory(latent_shape, height: int, width: int, dtype=torch.bfloat16) -> int:
-    """VRAM for one run besides the weights: a few 512-channel activations at the larger size."""
+    """VRAM for one run besides the weights: ~2.5 512-channel activations (with in-place ops & temporal chunking)."""
     batch, _, frames = latent_shape[:3]
+    eff_frames = (
+        min(frames, TEMPORAL_CHUNK_CORE + 2 * TEMPORAL_CHUNK_HALO)
+        if _needs_temporal_chunk(frames, height, width)
+        else frames
+    )
     element = torch.finfo(dtype).bits // 8
-    return 4 * batch * CHANNELS * frames * height * width * element + 256 * 1024 * 1024
+    return int(2.5 * batch * CHANNELS * eff_frames * height * width * element) + 256 * 1024 * 1024

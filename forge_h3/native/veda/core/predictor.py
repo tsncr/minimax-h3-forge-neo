@@ -47,13 +47,11 @@ def pool_video_tiles(x: torch.Tensor,
     partial = layout.partial_video_tiles
     if partial.numel():
         sub = tiles.index_select(0, partial)
-        valid = (torch.arange(tiling.TILE_SIZE, device=x.device)[None, :]
-                 < layout.valid_count.index_select(0, partial)[:, None])
-        valid = valid[:, :, None, None]
+        valid = layout.partial_valid
         tmax.index_copy_(0, partial,
-                         sub.masked_fill(~valid, float('-inf')).amax(dim=1))
+                         torch.where(valid, sub, float('-inf')).amax(dim=1))
         tmin.index_copy_(0, partial,
-                         sub.masked_fill(~valid, float('inf')).amin(dim=1))
+                         torch.where(valid, sub, float('inf')).amin(dim=1))
     feats = torch.cat([mean, tmax.float(), tmin.float()], dim=-1)
     # where, not multiply: -inf * 0 would be NaN for empty tiles.
     feats = torch.where(layout.kv_ok[:n_tiles, None, None], feats, 0.0)

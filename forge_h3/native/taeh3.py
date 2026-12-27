@@ -13,6 +13,7 @@ Which one a file holds is read from its tensor names.
 
 import logging
 import os
+import weakref
 
 import torch
 import torch.nn as nn
@@ -40,6 +41,8 @@ DEFAULT_PREVIEW_GRID = PREVIEW_GRID_2X2
 MAX_STORYBOARD_EDGE = 1024
 STORYBOARD_GAP = 2
 STORYBOARD_BG = 0.08
+MIN_STORYBOARD_VRAM_BYTES = 512 * 1024 * 1024
+MIN_PREVIEW_VRAM_BYTES = 192 * 1024 * 1024
 
 
 def conv(n_in, n_out, bias=True):
@@ -188,46 +191,57 @@ def _decode_frames_streaming(
         by_tok.setdefault(tok_idx, []).append((out_pos, temp_sub, tail_sub))
 
     if by_tok:
-        max_tok = min(max(by_tok), t_total - 1)
+        warmup_tokens = WARMUP_CHUNKS * CHUNK_TOKENS
+        sorted_toks = sorted(tok for tok in by_tok if start_token <= tok < t_total)
+        runs: list[tuple[int, int]] = []
+        for tok in sorted_toks:
+            run_start = max(start_token, tok - warmup_tokens)
+            if runs and run_start <= runs[-1][1] + 1:
+                runs[-1] = (runs[-1][0], tok)
+            else:
+                runs.append((run_start, tok))
+
         past: dict[int, torch.Tensor] = {}
         try:
-            for t in range(start_token, max_tok + 1):
-                x = latent[:, :, t]
-                k = 1
-                for idx, block in enumerate(temporal_blocks):
-                    if isinstance(block, MemBlock):
-                        frames = x.view(n, k, *x.shape[1:])
-                        prev = past.get(idx)
-                        if prev is None:
-                            prev = torch.zeros_like(frames[:, :1])
-                        past_seq = prev if k == 1 else torch.cat([prev, frames[:, :-1]], dim=1)
-                        past[idx] = frames[:, -1:]
-                        x = block(x, past_seq.reshape(x.shape))
-                        del frames, past_seq
-                    else:
-                        x = block(x)
-                        if isinstance(block, TGrow):
-                            k *= block.stride
-                targets_here = by_tok.get(t)
-                if targets_here is not None:
-                    x_temp = x.view(n, k, *x.shape[1:])
-                    by_temp: dict[int, list[tuple[int, int]]] = {}
-                    for out_pos, temp_sub, tail_sub in targets_here:
-                        by_temp.setdefault(temp_sub, []).append((out_pos, tail_sub))
-                    for temp_sub, tail_targets in by_temp.items():
-                        y = x_temp[:, temp_sub]
-                        for block in tail_blocks:
-                            y = block(y)
-                        y = y.view(n, up_tail, *y.shape[1:])
-                        for out_pos, tail_sub in tail_targets:
-                            frame = F.pixel_shuffle(y[:, tail_sub], PATCH_SIZE).clamp(0, 1)
-                            if on_frame is not None:
-                                on_frame(out_pos, frame)
-                            else:
-                                results[out_pos] = frame
-                        del y
-                    del x_temp
-                del x
+            for run_start, run_end in runs:
+                past.clear()
+                for t in range(run_start, run_end + 1):
+                    x = latent[:, :, t]
+                    k = 1
+                    for idx, block in enumerate(temporal_blocks):
+                        if isinstance(block, MemBlock):
+                            frames = x.view(n, k, *x.shape[1:])
+                            prev = past.get(idx)
+                            if prev is None:
+                                prev = torch.zeros_like(frames[:, :1])
+                            past_seq = prev if k == 1 else torch.cat([prev, frames[:, :-1]], dim=1)
+                            past[idx] = frames[:, -1:]
+                            x = block(x, past_seq.reshape(x.shape))
+                            del frames, past_seq
+                        else:
+                            x = block(x)
+                            if isinstance(block, TGrow):
+                                k *= block.stride
+                    targets_here = by_tok.get(t)
+                    if targets_here is not None:
+                        x_temp = x.view(n, k, *x.shape[1:])
+                        by_temp: dict[int, list[tuple[int, int]]] = {}
+                        for out_pos, temp_sub, tail_sub in targets_here:
+                            by_temp.setdefault(temp_sub, []).append((out_pos, tail_sub))
+                        for temp_sub, tail_targets in by_temp.items():
+                            y = x_temp[:, temp_sub]
+                            for block in tail_blocks:
+                                y = block(y)
+                            y = y.view(n, up_tail, *y.shape[1:])
+                            for out_pos, tail_sub in tail_targets:
+                                frame = F.pixel_shuffle(y[:, tail_sub], PATCH_SIZE).clamp(0, 1)
+                                if on_frame is not None:
+                                    on_frame(out_pos, frame)
+                                else:
+                                    results[out_pos] = frame
+                            del y
+                        del x_temp
+                    del x
         finally:
             past.clear()
 
@@ -297,8 +311,10 @@ def _storyboard_tile_size(
 def _resize_tile(frame: torch.Tensor, tile_h: int, tile_w: int) -> torch.Tensor:
     if frame.shape[-2:] == (tile_h, tile_w):
         return frame
-    # Cast to float32 so area interpolation works reliably on CPU float16/bfloat16 tensors.
-    return F.interpolate(frame.float(), size=(tile_h, tile_w), mode="area").clamp(0, 1).to(frame.dtype)
+    # CPU area interpolation does not reliably support float16/bfloat16; CUDA supports them natively.
+    if frame.device.type == "cpu" and frame.dtype != torch.float32:
+        return F.interpolate(frame.float(), size=(tile_h, tile_w), mode="area").clamp(0, 1).to(frame.dtype)
+    return F.interpolate(frame, size=(tile_h, tile_w), mode="area").clamp(0, 1)
 
 
 def _alloc_storyboard_canvas(
@@ -388,6 +404,53 @@ def _select_load_dtype(target_device: torch.device, ckpt_dtype: torch.dtype | No
     return None
 
 
+def _free_cuda_vram(device: torch.device) -> int | None:
+    """Return live free CUDA bytes for `device`, or None when not on CUDA / unavailable."""
+    if device.type != "cuda":
+        return None
+    try:
+        if not torch.cuda.is_available():
+            return None
+        free_bytes, _total = torch.cuda.mem_get_info(device)
+        return int(free_bytes)
+    except Exception:
+        return None
+
+
+_cached_decoders: list[weakref.ref["PreviewDecoder"]] = []
+
+
+def register_cached(decoder: "PreviewDecoder") -> "PreviewDecoder":
+    """Register a cached PreviewDecoder so OOM recovery can offload its weights to CPU."""
+    alive = [ref for ref in _cached_decoders if ref() is not None]
+    if not any(ref() is decoder for ref in alive):
+        alive.append(weakref.ref(decoder))
+    _cached_decoders[:] = alive
+    return decoder
+
+
+def offload_cached_to_cpu() -> int:
+    """Offload all registered cached PreviewDecoders off CUDA onto CPU to free VRAM on OOM/unload."""
+    moved = 0
+    alive = []
+    for ref in _cached_decoders:
+        dec = ref()
+        if dec is None:
+            continue
+        alive.append(ref)
+        dec._last_preview = None
+        dec._last_preview_shapes = None
+        try:
+            first_param = next(dec.parameters(), None)
+            if first_param is not None and first_param.device.type != "cpu":
+                dec.to(device="cpu")
+                moved += 1
+        except Exception:
+            pass
+    _cached_decoders[:] = alive
+    return moved
+
+
 class PreviewDecoder(nn.Module):
     """Packed H3 latent [1, 1, 1, N] -> middle frame or storyboard grid [1, 3, H, W] in [0, 1]."""
 
@@ -397,18 +460,48 @@ class PreviewDecoder(nn.Module):
         self.decoder = video_decoder() if temporal else decoder()
         self.shapes_of = shapes_of  # () -> the current generation's StreamShapes, or None
         self.grid_of = grid_of  # optional () -> live preview layout setting string; None keeps single middle frame
+        self._preferred_device: torch.device | None = None
+        self._last_preview: torch.Tensor | None = None
+        self._last_preview_shapes = None
         self._last_error: str | None = None
+
+    def _skip_preview(self, shapes) -> torch.Tensor:
+        if self._last_preview is not None and self._last_preview_shapes == shapes:
+            return self._last_preview.to(dtype=torch.float32).clone()
+        return torch.full((1, 3, 16, 16), STORYBOARD_BG, dtype=torch.float32)
+
+    def _guard_cuda_vram(self, rows: int, cols: int, shapes) -> tuple[int, int, torch.Tensor | None]:
+        """Downgrade storyboard to middle frame or skip preview safely when CUDA free VRAM is low."""
+        weight = self.decoder[1].weight
+        active_device = self._preferred_device or weight.device
+        free_vram = _free_cuda_vram(active_device)
+        if free_vram is None:
+            return rows, cols, None
+        if free_vram < MIN_PREVIEW_VRAM_BYTES:
+            if weight.device.type != "cpu":
+                self.to(device="cpu")
+            return 1, 1, self._skip_preview(shapes)
+        if free_vram < MIN_STORYBOARD_VRAM_BYTES:
+            if weight.device.type == "cpu" and active_device.type == "cuda":
+                return 1, 1, self._skip_preview(shapes)
+            return 1, 1, None
+        if weight.device.type == "cpu" and active_device.type == "cuda":
+            self.to(device=active_device)
+        return rows, cols, None
 
     @torch.no_grad()
     def forward(self, sample):
         # Use no_grad() rather than inference_mode() so Forge's taesd_decode (.mul_(2).sub_(1)) can mutate the output.
         from . import oom_diag
         from .streams import preview_frame
-        weight = self.decoder[1].weight
         shapes = self.shapes_of()
         rows, cols = parse_preview_grid(self.grid_of()) if self.grid_of is not None else (1, 1)
         if not self.temporal:
             try:
+                rows, cols, skipped = self._guard_cuda_vram(rows, cols, shapes)
+                if skipped is not None:
+                    return skipped
+                weight = self.decoder[1].weight
                 with oom_diag.phase("taeh3_preview"):
                     if (
                         rows * cols > 1
@@ -425,10 +518,14 @@ class PreviewDecoder(nn.Module):
                                     canvas, tile_h, tile_w = _alloc_storyboard_canvas(frame, rows, cols)
                                 _place_tile(canvas, frame, cell_idx, cols, tile_h, tile_w, STORYBOARD_GAP)
                             self._last_error = None
+                            self._last_preview = canvas.detach().to(device="cpu", dtype=torch.float16)
+                            self._last_preview_shapes = shapes
                             return canvas
                     frame = preview_frame(sample, shapes)
                     out = self.decoder(frame.to(weight.device, weight.dtype)).clamp(0, 1)
                 self._last_error = None
+                self._last_preview = out.detach().to(device="cpu", dtype=torch.float16)
+                self._last_preview_shapes = shapes
                 return out
             except ValueError:
                 raise
@@ -443,6 +540,10 @@ class PreviewDecoder(nn.Module):
         if shapes is None or sample.shape[-1] != shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod()):
             raise ValueError("[MiniMax H3] the preview latent does not belong to the current H3 generation")
         try:
+            rows, cols, skipped = self._guard_cuda_vram(rows, cols, shapes)
+            if skipped is not None:
+                return skipped
+            weight = self.decoder[1].weight
             with oom_diag.phase("taeh3_preview"):
                 video, _ = shapes.unpack(sample[:1])
                 video = video.to(weight.device, weight.dtype)
@@ -451,6 +552,8 @@ class PreviewDecoder(nn.Module):
                 else:
                     out = decode_middle(self.decoder, video)
             self._last_error = None
+            self._last_preview = out.detach().to(device="cpu", dtype=torch.float16)
+            self._last_preview_shapes = shapes
             return out
         except ValueError:
             raise
@@ -476,6 +579,7 @@ def load(path: str, shapes_of, device=None, grid_of=None) -> PreviewDecoder:
     target_device = torch.device(device or "cpu")
     target_dtype = _select_load_dtype(target_device, ckpt_dtype)
     model = model.eval().requires_grad_(False)
+    model._preferred_device = target_device
     if target_dtype is not None:
         return model.to(device=target_device, dtype=target_dtype)
     return model.to(device=target_device)

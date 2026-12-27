@@ -296,6 +296,7 @@ def convert_lora(lora: dict) -> tuple[dict, dict]:
 
 
 _lora_patches_cache: dict[tuple[str, int, int], dict] = {}
+_MAX_LORA_CACHE = 1
 
 
 def clear_lora_cache() -> None:
@@ -304,7 +305,7 @@ def clear_lora_cache() -> None:
 
 
 def lora_patches(path: str) -> dict:
-    """The LoRA as Forge's patch dict for the extension's DiT (cached per file stat across windows)."""
+    """The LoRA as Forge's patch dict for the extension's DiT (capped to 1 entry in RAM)."""
     import torch
     from backend.patcher.lora import load_lora
     from backend.utils import load_torch_file
@@ -327,23 +328,34 @@ def lora_patches(path: str) -> dict:
     if unmatched:
         print(f"[MiniMax H3] Regenerate 2K LoRA: {len(unmatched)} tensors not used")
     if cache_key is not None:
+        while len(_lora_patches_cache) >= _MAX_LORA_CACHE:
+            _lora_patches_cache.pop(next(iter(_lora_patches_cache)))
         _lora_patches_cache[cache_key] = patches
     return patches
 
 
-def apply_lora(engine, path: str) -> int:
-    """Adds the LoRA to this pass's copy of the UNet patcher, as Forge adds a prompt's LoRA; the next generation starts
-    from Forge's own patcher again. Returns the number of patched weights."""
+def apply_lora_to_unet(unet, path: str):
+    """Return `(patched_unet, count)` with the Regenerate 2K LoRA applied to a cloned UNet patcher.
+
+    Multi-window jobs can call this once on `base_unet` and reuse `patched_unet` across windows.
+    """
     try:
         from backend.args import dynamic_args
         online = bool(getattr(dynamic_args, "online_lora", False))
     except ImportError:
         online = False
-    unet = engine.forge_objects.unet.clone()
-    loaded = unet.add_patches(filename=path, patches=lora_patches(path), strength_patch=1.0, online_mode=online)
-    engine.forge_objects.unet = unet
+    patched = unet.clone()
+    loaded = patched.add_patches(filename=path, patches=lora_patches(path), strength_patch=1.0, online_mode=online)
     print(f"[MiniMax H3] Regenerate 2K LoRA {Path(path).name}: {len(loaded)} weights for the detail pass")
-    return len(loaded)
+    return patched, len(loaded)
+
+
+def apply_lora(engine, path: str) -> int:
+    """Adds the LoRA to this pass's copy of the UNet patcher, as Forge adds a prompt's LoRA; the next generation starts
+    from Forge's own patcher again. Returns the number of patched weights."""
+    patched, count = apply_lora_to_unet(engine.forge_objects.unet, path)
+    engine.forge_objects.unet = patched
+    return count
 
 
 def upscaler_folder() -> str:
@@ -398,7 +410,7 @@ def _upscaler_model(path: str):
     from backend.patcher.base import ModelPatcher
     from backend.utils import load_torch_file
 
-    from .native import latent_upscaler
+    from .native import filebacked, latent_upscaler
     if _upscaler.get("path") != path:
         _upscaler.clear()
         device = memory_management.get_torch_device()
@@ -406,7 +418,14 @@ def _upscaler_model(path: str):
         dtype = torch.bfloat16 if use_bf16 else torch.float16
         # Exit inference_mode so ModelPatcher parameters keep valid version counters across sample()/postprocess().
         with torch.inference_mode(False):
-            model = latent_upscaler.build(load_torch_file(path), dtype)
+            state_dict = load_torch_file(path)
+            storages = filebacked.file_storages(state_dict)
+            model = latent_upscaler.build(state_dict, dtype)
+            del state_dict
+            try:
+                filebacked.keep_file_backed(model, storages)
+            except Exception:
+                pass
             patcher = ModelPatcher(model, load_device=device,
                                    offload_device=memory_management.unet_offload_device())
         _upscaler.update(path=path, patcher=patcher)

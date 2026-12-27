@@ -7,6 +7,7 @@ returns the packed noise; the transformer unpacks it every step; decode_first_st
 frames and the waveform for the script, and hands Forge the first frame.
 """
 
+import inspect
 import math
 import os
 from fractions import Fraction
@@ -77,11 +78,24 @@ STILL_TEXT_TOKENS = 1024
 # the image VAEs decode in 256-pixel tiles, up to four at a time (~128 MB each), into a float32 canvas
 STILL_DECODE_TILES = 4 * 128 * 1024 * 1024
 STILL_DECODE_FIXED = 256 * 1024 * 1024
-# MiniMaxH3VideoVAE.decode_temporal decodes 7-token (28-frame) temporal chunks in 256-pixel tiles;
-# keep enough VRAM free for the 3D tile activations plus two float32 chunk buffers (clip_dec + dec_overlap)
-# so Forge partially unloads KModel before decoding instead of OOM'ing on 24 GB GPUs.
-VIDEO_DECODE_TILES = 1536 * 1024 * 1024
+# MiniMaxH3VideoVAE.decode_temporal decodes 7-token (28-frame) temporal chunks in 256-pixel tiles with
+# sliced _finalize_pixels; keep enough VRAM free for 3D tile activations + overlap without over-evicting KModel.
+VIDEO_DECODE_TILES = 1280 * 1024 * 1024
 VIDEO_DECODE_FIXED = 512 * 1024 * 1024
+# Audio VAE decode working VRAM reserve (320 MiB) for fp32 BigVGAN chunk activations.
+AUDIO_DECODE_MEMORY = 320 * 1024 * 1024
+
+
+def _accepts_keep_frame_indices(decode_fn) -> bool:
+    """Return True only when decode_fn explicitly declares a `keep_frame_indices` keyword parameter."""
+    try:
+        param = inspect.signature(decode_fn).parameters.get("keep_frame_indices")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _rows(latent) -> int:
@@ -698,7 +712,18 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     generation.video_latent = video.detach().cpu().float()
                 generation.audio_latent = None
 
+            hold_map = getattr(generation, "hold_map", None)
+            fps_mult = max(1, int(getattr(generation, "output_fps_multiplier", 1) or 1))
+            starts = None
+            if hold_map and generation.shapes.video[2] > 1:
+                from ..temporal_desmear import hold_map_frame_indices
+
+                starts = hold_map_frame_indices(hold_map, multiplier=fps_mult)
+                if not starts:
+                    raise H3Error("Temporal De-Smear hold map expects 0 frames, but VAE decoded 0.")
+
             video_vae = self.forge_objects.vae
+            sliced_in_vae = False
             if self.steppe is not None and generation.shapes.video[2] == 1:
                 frames = self._steppe_decode(video)
             else:
@@ -715,9 +740,23 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                 else:
                     base_mem = video_decode_memory(generation.shapes)
 
+                pass_keep = bool(starts) and _accepts_keep_frame_indices(video_vae.first_stage_model.decode)
+                if pass_keep:
+                    shape_fn = getattr(video_vae.first_stage_model, "decode_output_shape", None)
+                    if callable(shape_fn):
+                        expected_t = int(shape_fn(video.shape)[2])
+                        if starts[-1] >= expected_t:
+                            raise H3Error(
+                                f"Temporal De-Smear hold map expects {starts[-1] + 1} frames, "
+                                f"but VAE decoded {expected_t}."
+                            )
+
                 def _decode_video():
                     with oom_diag.phase("video_vae_decode"):
-                        return video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
+                        video_in = video.to(video_vae.device, video_vae.vae_dtype)
+                        if pass_keep:
+                            return video_vae.first_stage_model.decode(video_in, keep_frame_indices=starts)
+                        return video_vae.first_stage_model.decode(video_in)  # [1, 3, T, H, W] in [0, 1]
 
                 pixels = oom_recovery.run_vae_decode(
                     "video_vae_decode",
@@ -731,18 +770,22 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
                 frames = pixels[0].float()
-            hold_map = getattr(generation, "hold_map", None)
-            fps_mult = max(1, int(getattr(generation, "output_fps_multiplier", 1) or 1))
-            if hold_map and generation.shapes.video[2] > 1:
-                from ..temporal_desmear import hold_map_frame_indices
+                sliced_in_vae = pass_keep
 
-                starts = hold_map_frame_indices(hold_map, multiplier=fps_mult)
-                if not starts or starts[-1] >= frames.shape[1]:
-                    raise H3Error(
-                        f"Temporal De-Smear hold map expects {starts[-1] + 1 if starts else 0} frames, "
-                        f"but VAE decoded {frames.shape[1]}."
-                    )
-                frames = frames[:, starts].contiguous()
+            if starts is not None:
+                if sliced_in_vae:
+                    if frames.shape[1] != len(starts):
+                        raise H3Error(
+                            f"Temporal De-Smear hold map expects {len(starts)} frames, "
+                            f"but VAE decoded {frames.shape[1]}."
+                        )
+                else:
+                    if starts[-1] >= frames.shape[1]:
+                        raise H3Error(
+                            f"Temporal De-Smear hold map expects {starts[-1] + 1} frames, "
+                            f"but VAE decoded {frames.shape[1]}."
+                        )
+                    frames = frames[:, starts].contiguous()
             elif fps_mult > 1 and generation.shapes.video[2] > 1:
                 frames = frames.repeat_interleave(fps_mult, dim=1).contiguous()
             if generation.shapes.video[2] == 1:
@@ -757,18 +800,21 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                 if capture and not skip_capture:
                     generation.audio_latent = audio.detach().cpu().float()
 
-                def _decode_audio():
-                    with oom_diag.phase("audio_vae_decode"):
-                        return self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
+                if not getattr(generation, "skip_audio_decode", False):
+                    def _decode_audio():
+                        with oom_diag.phase("audio_vae_decode"):
+                            return self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
 
-                waveform = oom_recovery.run_vae_decode(
-                    "audio_vae_decode",
-                    self.audio_vae.patcher,
-                    0,
-                    _decode_audio,
-                    allow_tile_cap=False,
-                    mm=memory_management,
-                )
-                generation.waveform = waveform[0].float().cpu()
+                    waveform = oom_recovery.run_vae_decode(
+                        "audio_vae_decode",
+                        self.audio_vae.patcher,
+                        AUDIO_DECODE_MEMORY,
+                        _decode_audio,
+                        allow_tile_cap=False,
+                        mm=memory_management,
+                    )
+                    generation.waveform = waveform[0].float().cpu()
+                else:
+                    generation.waveform = None
 
             return generation.frames[:1].mul(2.0).sub(1.0)

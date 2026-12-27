@@ -163,9 +163,22 @@ def restore_continuation_sampler(p) -> None:
         sampler.sample = call["restore"]
 
 
-def frames_to_uint8(frames):
+def frames_to_uint8(frames, *, chunk_size: int = 16):
+    import numpy as np
     import torch
-    return frames.clamp(0, 1).mul(255).round().to(torch.uint8).permute(0, 2, 3, 1).contiguous().numpy()
+
+    n = int(frames.shape[0])
+    c = int(frames.shape[1])
+    h = int(frames.shape[2])
+    w = int(frames.shape[3])
+    out = np.empty((n, h, w, c), dtype=np.uint8)
+    step = max(1, int(chunk_size))
+    for start in range(0, n, step):
+        end = min(n, start + step)
+        buf = frames[start:end].detach().float().clamp(0.0, 1.0)
+        buf.mul_(255.0).round_()
+        out[start:end] = buf.to(dtype=torch.uint8, device="cpu").permute(0, 2, 3, 1).contiguous().numpy()
+    return out
 
 
 def waveform_to_numpy(waveform):
@@ -328,13 +341,71 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
     orig_prompt = p.prompt
     orig_seeds = list(p.seeds)
     orig_rng = p.rng
-    prev_prompt = prompts[0]
+    prev_prompt_text = extend.strip_lora_tags(prompts[0])
     prev_has_first = engine.first_frame is not None
     prev_has_last = engine.last_frame is not None
+    neg_prompt_text = getattr(p, "negative_prompt", "")
     cont_source = getattr(p, "h3_continuation_source", None)
     is_backward = bool(continuation.is_backward and cont_source is not None)
     base_window_index = cont_source.window_index if cont_source is not None else 0
     orig_guide = getattr(engine, "guide", None)
+
+    cond_cache: dict[tuple[str, bool, bool], object] = {(prev_prompt_text, prev_has_first, prev_has_last): cur_c}
+    uc_cache: dict[tuple[str, bool, bool], object] = {(neg_prompt_text, prev_has_first, prev_has_last): cur_uc}
+
+    def _preencode_remaining_prompts(start_idx: int) -> None:
+        from .native import oom_recovery
+
+        missing_cond: list[tuple[str, bool, bool]] = []
+        seen_c = set(cond_cache)
+        missing_uc: list[tuple[str, bool, bool]] = []
+        seen_uc = set(uc_cache)
+        use_cfg = getattr(p, "cfg_scale", 1.0) != 1.0
+        for j in range(start_idx, continuation.windows):
+            j_is_last = j == continuation.windows - 1
+            j_prompt_text = extend.strip_lora_tags(prompts[j])
+            if is_backward:
+                j_has_first = deferred_first is not None if j_is_last else False
+                j_has_last = False
+            else:
+                j_has_first = False
+                j_has_last = deferred_last is not None if j_is_last else False
+            ck = (j_prompt_text, j_has_first, j_has_last)
+            if ck not in seen_c:
+                seen_c.add(ck)
+                missing_cond.append(ck)
+            if use_cfg:
+                uk = (neg_prompt_text, j_has_first, j_has_last)
+                if uk not in seen_uc:
+                    seen_uc.add(uk)
+                    missing_uc.append(uk)
+        if not missing_cond and not missing_uc:
+            return
+        saved_first = engine.first_frame
+        saved_last = engine.last_frame
+        try:
+            for p_text, w_first, w_last in missing_cond:
+                engine.first_frame = deferred_first if w_first else None
+                engine.last_frame = deferred_last if w_last else None
+                cond_cache[(p_text, w_first, w_last)] = oom_recovery.run_window_stage(
+                    "text_encode",
+                    lambda pt=p_text: encode_window_conditioning(p, engine, pt, negative=False),
+                )
+            for n_text, w_first, w_last in missing_uc:
+                engine.first_frame = deferred_first if w_first else None
+                engine.last_frame = deferred_last if w_last else None
+                uc_cache[(n_text, w_first, w_last)] = oom_recovery.run_window_stage(
+                    "text_encode",
+                    lambda nt=n_text: encode_window_conditioning(p, engine, nt, negative=True),
+                )
+        finally:
+            engine.first_frame = saved_first
+            engine.last_frame = saved_last
+        if len(missing_cond) > 1:
+            print(
+                f"[MiniMax H3] Pre-encoded {len(missing_cond)} unique prompt(s) for remaining windows "
+                "(avoids reloading text encoder)"
+            )
 
     base_unet = (
         engine.forge_objects.unet
@@ -370,6 +441,7 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             is_last = idx == continuation.windows - 1
             win_seed = base_seed + idx
             win_prompt = prompts[idx]
+            win_prompt_text = extend.strip_lora_tags(win_prompt)
             if is_backward:
                 guide_latents = extend.slice_head(
                     last_video_latent, last_audio_latent, continuation.overlap_frames, request.frames
@@ -391,12 +463,15 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             engine.set_capture_latents(True)
             has_first = engine.first_frame is not None
             has_last = engine.last_frame is not None
-            images_changed = has_first != prev_has_first or has_last != prev_has_last
-            if win_prompt != prev_prompt or images_changed:
-                cur_c = encode_window_conditioning(p, engine, win_prompt, negative=False)
-                if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
-                    cur_uc = encode_window_conditioning(p, engine, getattr(p, "negative_prompt", ""), negative=True)
-                prev_prompt, prev_has_first, prev_has_last = win_prompt, has_first, has_last
+            c_key = (win_prompt_text, has_first, has_last)
+            if c_key not in cond_cache:
+                _preencode_remaining_prompts(idx)
+            cur_c = cond_cache[c_key]
+            if getattr(p, "cfg_scale", 1.0) != 1.0:
+                uc_key = (neg_prompt_text, has_first, has_last)
+                if uc_key not in uc_cache:
+                    _preencode_remaining_prompts(idx)
+                cur_uc = uc_cache.get(uc_key, cur_uc)
             vh = getattr(p, "h3_video_hires", None)
             vh_draft = getattr(p, "h3_video_hires_draft", None)
             win_saved_vh = None
@@ -530,6 +605,24 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             )
             last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
             completed += 1
+            # Release per-window intermediates before the next window loads models.
+            samples = None
+            win_noise = None
+            call_args = None
+            call_kwargs = None
+            p_win = None
+            win_frames = None
+            win_audio = None
+            gen.frames = None
+            gen.waveform = None
+            gen.pinned_audio = None
+            try:
+                import torch as _torch
+
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+            except Exception:
+                pass
             if last_video_latent is not None:
                 win_spec = [
                     extend.window_spec_entry(
@@ -580,6 +673,12 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             engine.stage2_hook = None
         if orig_guide is not None:
             _set_engine_guide(engine, orig_guide)
+        try:
+            from . import detail
+
+            detail.clear_lora_cache()
+        except Exception:
+            pass
 
     p.h3_continuation_full_result = (full_video_latent, full_audio_latent, window_specs)
     return (acc_frames, acc_audio, last_video_latent, last_audio_latent,
@@ -667,17 +766,35 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
             bridge_in = output_path
 
         if prev_video_path and end_video_path:
-            mid_tmp = _temp_sibling(output_path, "bridge-mid")
-            stitch_videos_fn(
-                prev_video_path, bridge_in, mid_tmp,
-                crossfade_frames=b_start, first_frames=prev_total_frames,
-                ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-            )
-            final_video_path = stitch_videos_fn(
-                mid_tmp, end_video_path, stitched_target,
-                crossfade_frames=b_end, first_frames=prev_total_frames + export_base_frames + b_end,
-                ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-            )
+            from . import media as _media
+
+            if stitch_videos_fn is _media.stitch_videos and (b_start > 0 or b_end > 0):
+                final_video_path = _media.stitch_three_videos(
+                    prev_video_path,
+                    bridge_in,
+                    end_video_path,
+                    stitched_target,
+                    crossfade_first=b_start,
+                    crossfade_second=b_end,
+                    first_frames=prev_total_frames,
+                    middle_frames=export_base_frames + b_start + b_end,
+                    ffmpeg=ffmpeg,
+                    infotext=info_text,
+                    cancelled=cancelled,
+                    **fps_kw,
+                )
+            else:
+                mid_tmp = _temp_sibling(output_path, "bridge-mid")
+                stitch_videos_fn(
+                    prev_video_path, bridge_in, mid_tmp,
+                    crossfade_frames=b_start, first_frames=prev_total_frames,
+                    ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                )
+                final_video_path = stitch_videos_fn(
+                    mid_tmp, end_video_path, stitched_target,
+                    crossfade_frames=b_end, first_frames=prev_total_frames + export_base_frames + b_end,
+                    ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                )
             total_frames = prev_total_frames + export_base_frames + end_total_frames
             stitched_prev = prev_video_path
         elif prev_video_path:

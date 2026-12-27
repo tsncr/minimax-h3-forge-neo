@@ -395,6 +395,7 @@ class MiniMaxH3Model(nn.Module):
 
         shift_v, shift_a = self._shifts(transformer_options)
         sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
+        transformer_options["minimax_h3_sigma"] = float(sigma_v)
         t_v = float(1.0 - sigma_v)
         t_a = float(1.0 - time_shift_sigma(sigma_v, shift_v, shift_a))
         seg_t, video_rows_t, audio_rows_t = self._segment_timesteps(layout, sigma_v, t_v, t_a, payload,
@@ -465,6 +466,23 @@ class MiniMaxH3Model(nn.Module):
         return [-video_out.to(video_x.dtype), audio_out]
 
     @staticmethod
+    def _rle_mod_segments(a, b, mod_idx, max_runs=32):
+        """Run-length-encode per-token mod indices into scalar segments when run count <= `max_runs`."""
+        flat = mod_idx.view(-1)
+        if flat.numel() == 0:
+            return []
+        vals, counts = torch.unique_consecutive(flat, return_counts=True)
+        if vals.numel() <= max_runs:
+            out = []
+            pos = a
+            for val, cnt in zip(vals.tolist(), counts.tolist()):
+                step = int(cnt)
+                out.append((pos, pos + step, int(val)))
+                pos += step
+            return out
+        return [(a, b, mod_idx)]
+
+    @staticmethod
     def _mod_segments(layout, seg_t, t_row, text_tags, video_rows_t, audio_rows_t, rows_to_mod_index):
         mod_segments = []
         for a, b, kind in layout.segments:
@@ -478,9 +496,13 @@ class MiniMaxH3Model(nn.Module):
                         mod_segments.append((a + run_start, a + i, row_base + int(tags[run_start])))
                         run_start = i
             elif kind == "video" and video_rows_t is not None:
-                mod_segments.append((a, b, rows_to_mod_index(video_rows_t, SEGMENT_TAG[kind])))
+                mod_segments.extend(
+                    MiniMaxH3Model._rle_mod_segments(a, b, rows_to_mod_index(video_rows_t, SEGMENT_TAG[kind]))
+                )
             elif kind == "audio" and audio_rows_t is not None:
-                mod_segments.append((a, b, rows_to_mod_index(audio_rows_t, SEGMENT_TAG[kind])))
+                mod_segments.extend(
+                    MiniMaxH3Model._rle_mod_segments(a, b, rows_to_mod_index(audio_rows_t, SEGMENT_TAG[kind]))
+                )
             else:
                 mod_segments.append((a, b, row_base + SEGMENT_TAG[kind]))
         return mod_segments

@@ -8,6 +8,7 @@ FastH3 checkpoints, trained with Video Sparse Attention, use the VSA tiling and 
 The DiT's attention asks this object first (dit.Attention.forward); everything it declines runs dense.
 """
 
+import contextlib
 import weakref
 
 import torch
@@ -188,6 +189,8 @@ class SparseAttention:
         else:
             sink, sink_q = self.sinks(transformer_options.get("minimax_h3_layout"), n_tokens)
 
+        from .dit import _stage_chunked_layers, chunked_linear
+
         def chunks():
             for i in range(0, n, PRODUCER_CHUNK):
                 if plan is None:
@@ -199,11 +202,14 @@ class SparseAttention:
                     extra["coarse_gate"].view(n, heads * head_dim)[i:i + xc.shape[0]] = gate(xc)
                 yield attn.qkv_proj(xc)
 
-        out, kmean, vscale = ck.sol_attn_chunked(
-            chunks, n, heads, freqs, (qw, kw),
-            kmean=None if first else pooled[0], vscale=None if first else pooled[1],
-            tau=self.tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens,
-            sink_blocks=list(sink), sink_q=list(sink_q), rope_eps=attn.q_norm.eps, **extra)
+        stage_mods = (attn.qkv_proj, gate) if gate is not None else (attn.qkv_proj,)
+        stage_ctx = _stage_chunked_layers(stage_mods, x.device, x.dtype) if n > PRODUCER_CHUNK else contextlib.nullcontext()
+        with stage_ctx:
+            out, kmean, vscale = ck.sol_attn_chunked(
+                chunks, n, heads, freqs, (qw, kw),
+                kmean=None if first else pooled[0], vscale=None if first else pooled[1],
+                tau=self.tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens,
+                sink_blocks=list(sink), sink_q=list(sink_q), rope_eps=attn.q_norm.eps, **extra)
         pooled[0].copy_(kmean)
         pooled[1].copy_(vscale)
         self.pooled[key] = pooled
@@ -212,7 +218,6 @@ class SparseAttention:
         out = out.view(n, heads * head_dim)
         if plan is not None:
             out = out[plan["inv"]]
-        from .dit import chunked_linear
         return chunked_linear(attn.out_proj, out)
 
 

@@ -406,6 +406,77 @@ class Layer2DiTStepTests(unittest.TestCase):
             integration._reserve_video(p)
         self.assertEqual(added[0] - added_base[0], 3 * 2**30)
 
+    def test_reserve_video_idempotent_across_window_retries(self):
+        from forge_h3 import integration
+
+        class _CloneUnet:
+            def __init__(self, preserved=0):
+                self.extra_preserved_memory_during_sampling = preserved
+                self.model = types.SimpleNamespace(memory_required=lambda _s: 2 * 2**30)
+
+            def clone(self):
+                return _CloneUnet(self.extra_preserved_memory_during_sampling)
+
+            def add_extra_preserved_memory_during_sampling(self, amount):
+                self.extra_preserved_memory_during_sampling += amount
+
+        gen = types.SimpleNamespace(
+            shapes=types.SimpleNamespace(video=(1, 24, 12, 32, 32), video_size=24 * 12 * 32 * 32, audio=(1, 32, 2, 65)),
+            keyframes=(),
+            refs=(),
+            vision_spans=(),
+            veda=None,
+            sparse=None,
+        )
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            sd_model=types.SimpleNamespace(generation=gen, forge_objects=types.SimpleNamespace(unet=_CloneUnet())),
+        )
+        fake_engine = types.SimpleNamespace(video_sampling_memory=lambda *_a, **_k: 5 * 2**30)
+        fake_shared = types.SimpleNamespace(batch_cond_uncond=True)
+        fake_modules = types.SimpleNamespace(shared=fake_shared)
+        attempts = 0
+        stubs, _mm = _fake_backend_mm([])
+
+        def flaky_window():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise _cuda_oom("window retry OOM")
+            return "ok"
+
+        with patch.dict(
+            sys.modules,
+            {
+                **stubs,
+                "modules": fake_modules,
+                "modules.shared": fake_shared,
+                "forge_h3.native.engine": fake_engine,
+            },
+        ):
+            integration._reserve_video(p)
+            self.assertEqual(p.sd_model.forge_objects.unet.extra_preserved_memory_during_sampling, 3 * 2**30)
+            result = self.rec.run_window_stage(
+                "window_test",
+                flaky_window,
+                on_retry=lambda _a: integration._reserve_video(p),
+            )
+            self.assertEqual(result, "ok")
+            # Initial 3 GiB + 1.5 GiB bump = 4.5 GiB (NOT 3 + 4.5 = 7.5 GiB!).
+            self.assertEqual(
+                p.sd_model.forge_objects.unet.extra_preserved_memory_during_sampling,
+                3 * 2**30 + 1536 * 2**20,
+            )
+
+    def test_unload_all_models_offloads_taeh3(self):
+        from forge_h3.native import taeh3
+
+        offloaded = []
+        fake_mm = types.SimpleNamespace(unload_all_models=lambda: None)
+        with patch.object(taeh3, "offload_cached_to_cpu", side_effect=lambda: offloaded.append(True) or 1):
+            self.rec.unload_all_models(mm=fake_mm)
+        self.assertEqual(offloaded, [True])
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class Layer3VaeAndUpscalerTests(unittest.TestCase):

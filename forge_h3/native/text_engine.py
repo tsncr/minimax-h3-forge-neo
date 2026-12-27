@@ -19,9 +19,9 @@ from .ph3 import HIDDEN_STATES, edit_prompt
 PAD = 151643
 VISION_START = 151652
 VISION_END = 151653
-# Extra VRAM headroom for GGUF Qwen3-VL dequantization buffers so 24 GB cards partial-offload a few TE layers
-# instead of full-loading ~17 GiB and OOMing inside JointTextEncoder (the DiT still keeps the full VRAM budget).
-GGUF_PROMPT_RESERVE = 8 * 1024**3
+# Extra VRAM headroom for GGUF Qwen3-VL dequantization buffers; 3 GiB suffices now that plain_embeddings
+# eliminates the 5.8 GiB fp32 embed_tokens spike, keeping ~17 GiB Qwen3-VL 32B resident in VRAM on 24 GB cards.
+GGUF_PROMPT_RESERVE = 3 * 1024**3
 # MiniMax-H3-Image labels the pictures before the prompt "Picture 1: " (ComfyUI MiniMaxH3ImageConditioning)
 H3_IMAGE_PICTURE_LABEL = "Picture {}: "
 

@@ -52,14 +52,15 @@ class Stats:
     work actually done.
     """
 
-    def __init__(self):
+    def __init__(self, verbose: bool = False):
+        self.verbose = bool(verbose)
         self.kept = None
         self.video_pairs = 0
-        self.work = None
+        self._global_work = 0
         self.dense_work = 0.0
-        # Tiles kept per query row, accumulated on the device: the spread
-        # is what tells a stable selection from one that swings between
-        # neighbouring rows, which is what makes a video flicker.
+        # Tiles kept per query row, accumulated on the device when verbose=True:
+        # the spread is what tells a stable selection from one that swings
+        # between neighbouring rows, which is what makes a video flicker.
         self.row_min = None
         self.row_max = None
         self.row_sum = None
@@ -67,20 +68,21 @@ class Stats:
 
     def add(self, keep: torch.Tensor, layout: tiling.TileLayout) -> None:
         heads = keep.shape[0]
-        per_row = keep.sum(-1)
-        low, high, total = per_row.min(), per_row.max(), per_row.sum()
-        self.row_min = low if self.row_min is None else torch.minimum(
-            self.row_min, low)
-        self.row_max = high if self.row_max is None else torch.maximum(
-            self.row_max, high)
-        self.row_sum = total if self.row_sum is None else self.row_sum + total
-        self.rows += per_row.numel()
-        kept = keep.sum()
+        if self.verbose:
+            per_row = keep.sum(-1)
+            low, high, kept = per_row.min(), per_row.max(), per_row.sum()
+            self.row_min = low if self.row_min is None else torch.minimum(
+                self.row_min, low)
+            self.row_max = high if self.row_max is None else torch.maximum(
+                self.row_max, high)
+            self.row_sum = kept if self.row_sum is None else self.row_sum + kept
+            self.rows += per_row.numel()
+        else:
+            kept = keep.sum()
+        self.kept = kept if self.kept is None else self.kept + kept
         global_blocks = layout.n_global_tiles * (layout.n_tiles
                                                  + layout.n_video_tiles)
-        work = kept + heads * global_blocks
-        self.kept = kept if self.kept is None else self.kept + kept
-        self.work = work if self.work is None else self.work + work
+        self._global_work += heads * global_blocks
         self.video_pairs += heads * layout.n_video_tiles ** 2
         self.dense_work += heads * (layout.seq_len / tiling.TILE_SIZE) ** 2
 
@@ -99,9 +101,9 @@ class Stats:
 
     def compute_fraction(self) -> float | None:
         """Share of full-attention work done (all rows, all tokens)."""
-        if self.work is None or not self.dense_work:
+        if self.kept is None or not self.dense_work:
             return None
-        return min(1.0, float(self.work) / self.dense_work)
+        return min(1.0, (float(self.kept) + self._global_work) / self.dense_work)
 
 
 class PhaseTimer:
@@ -142,17 +144,20 @@ class VedaEngine:
             ways), which is also what happens when the layout has none.
         backend: A `backends.base.Backend`.
         device: The device of q / k / v.
+        verbose: When True, collect per-row min/max/mean stats in `Stats`.
     """
 
     def __init__(self, bundle: veda_bundle.PredictorBundle,
                  generated: selection.Budget, reference: selection.Budget,
-                 backend, device: torch.device):
+                 backend, device: torch.device,
+                 verbose: bool = False):
         self.bundle = bundle
         self.generated = generated
         self.reference = reference
         self.backend = backend
         self.device = device
-        self.stats = Stats()
+        self._verbose = bool(verbose)
+        self.stats = Stats(verbose=self._verbose)
         self.timer = _no_timer
         # Last call's chunking, for diagnostics: free memory, heads per
         # chunk, chunks per layer.
@@ -160,6 +165,7 @@ class VedaEngine:
         self._specs = weakref.WeakKeyDictionary()
         self._tile_layouts: dict[tuple, tiling.TileLayout] = {}
         self._pinned = device.type == 'cuda'
+        self._total_memory: int | None = None
 
     def enable_timing(self) -> PhaseTimer | None:
         """Times every phase from now on; returns the timer, or None off
@@ -225,7 +231,11 @@ class VedaEngine:
 
     def _chunk_bytes(self) -> int:
         if self.device.type == 'cuda':
-            free, _ = torch.cuda.mem_get_info(self.device)
+            if self._total_memory is None:
+                self._total_memory = torch.cuda.get_device_properties(
+                    self.device).total_memory
+            free = max(0, self._total_memory
+                       - torch.cuda.memory_reserved(self.device))
             self.chunking['free_bytes'] = free
             return int(min(max(free // _CHUNK_SHARE, _MIN_CHUNK_BYTES),
                            _MAX_CHUNK_BYTES))
@@ -235,7 +245,7 @@ class VedaEngine:
         """Drops per-geometry caches (between sampling runs)."""
         self._tile_layouts.clear()
         self._specs = weakref.WeakKeyDictionary()
-        self.stats = Stats()
+        self.stats = Stats(verbose=self._verbose)
 
     # -- the call -------------------------------------------------------
 
@@ -265,6 +275,8 @@ class VedaEngine:
         dtype = q.dtype
         if dtype not in self.backend.dtypes:
             q, k, v = (t.to(self.backend.dtypes[0]) for t in (q, k, v))
+        attend_sparse = getattr(self.backend, 'attend_sparse', None)
+        v_dtype = getattr(self.backend, 'v_dtype', None)
         chunks = 0
         self.chunking['heads_per_chunk'] = 0
         # Veda's own transient, measured rather than derived: the bytes
@@ -306,16 +318,21 @@ class VedaEngine:
                     index, keep = selection.select(scores, layout, blocks)
                     del scores
                     self.stats.add(keep, layout)
-                    mask = selection.block_mask(index, keep, layout)
+                    mask = None if attend_sparse is not None else selection.block_mask(
+                        index, keep, layout)
                 with timer('gather'):
-                    v_t = tiling.gather_tiles(v, layout, heads_chunk)
+                    v_t = tiling.gather_tiles(v, layout, heads_chunk,
+                                              out_dtype=v_dtype)
                 with timer('attend'):
-                    o_t = self.backend.attend(q_t, k_t, v_t, mask, layout)
+                    if attend_sparse is not None:
+                        o_t = attend_sparse(q_t, k_t, v_t, index, keep, layout)
+                    else:
+                        o_t = self.backend.attend(q_t, k_t, v_t, mask, layout)
                 if measuring:
                     self.chunking['workspace_bytes'] = max(
                         self.chunking.get('workspace_bytes', 0),
                         torch.cuda.memory_allocated(self.device) - base)
-                del q_t, k_t, v_t, mask
+                del q_t, k_t, v_t, index, keep, mask
                 with timer('scatter'):
                     tiling.scatter_tiles_(out, o_t, layout, heads_chunk)
                 del o_t

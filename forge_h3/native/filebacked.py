@@ -12,8 +12,17 @@ the usual way. Quantized weights (comfy-kitchen's QuantizedTensor, as in the INT
 their packed data, and Forge replaces their Parameter objects on every move, so the original object is kept whole.
 """
 
+from typing import NamedTuple
+
 import torch
 import torch.nn as nn
+
+
+class _SavedWeight(NamedTuple):
+    original: torch.Tensor
+    raw_data: torch.Tensor | None
+    storage: int
+    keep_whole: bool
 
 
 def _payload(tensor: torch.Tensor) -> torch.Tensor:
@@ -34,6 +43,15 @@ def _size(tensor: torch.Tensor) -> int:
     return payload.numel() * payload.element_size()
 
 
+def _keep_whole(tensor: torch.Tensor) -> bool:
+    """True for quantized, GGUF, or custom Parameter subclasses whose whole wrapper object must be preserved."""
+    return (
+        hasattr(tensor, "_qdata")
+        or hasattr(tensor, "gguf_cls")
+        or (isinstance(tensor, nn.Parameter) and type(tensor) is not nn.Parameter)
+    )
+
+
 def file_storages(state_dict: dict) -> set[int]:
     """The storages of a loaded state dict's CPU tensors: views of the mapped file, for the loaders Forge uses."""
     storages = set()
@@ -45,47 +63,133 @@ def file_storages(state_dict: dict) -> set[int]:
     return storages
 
 
-def _probe(fn, tensor: torch.Tensor) -> torch.Tensor:
-    """What fn does to an empty tensor like this one: the target device and dtype of the move."""
+def _is_cpu_move(fn, tensor: torch.Tensor) -> bool:
+    """True when fn is a pure move to CPU preserving tensor.dtype (not a cast, arithmetic op, or GPU move)."""
+    probe_device = tensor.device if tensor.device.type != "cpu" else torch.device("meta")
     try:
-        return fn(torch.empty(0, dtype=tensor.dtype, device=tensor.device))
+        probe = fn(torch.empty(0, dtype=tensor.dtype, device=probe_device))
     except NotImplementedError:
-        # meta tensors (the CPU tests' stand-in for VRAM) cannot be copied out; the target is the same from the CPU
-        return fn(torch.empty(0, dtype=tensor.dtype))
+        # meta tensors (and CPU tests' stand-in for VRAM) cannot be copied out; the target is the same from CPU
+        try:
+            probe = fn(torch.empty(0, dtype=tensor.dtype))
+        except (RuntimeError, NotImplementedError):
+            return False
+    except RuntimeError:
+        # CPU-only ops like share_memory() or pin_memory() reject meta tensors; they are not device moves
+        return False
+    return probe.device.type == "cpu" and probe.dtype == tensor.dtype
 
 
-def _restore(module: nn.Module, saved: dict[str, torch.Tensor], fn) -> None:
-    for name, original in saved.items():
-        tensor = module._parameters.get(name) if name in module._parameters else module._buffers.get(name)
-        if tensor is None or tensor.device.type == "cpu":
+def _restore(
+    module: nn.Module,
+    saved: dict[str, _SavedWeight],
+    fn,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    restored_params: dict[str, torch.Tensor] = {}
+    restored_buffers: dict[str, torch.Tensor] = {}
+    for name, entry in saved.items():
+        is_param = name in module._parameters
+        tensor = module._parameters.get(name) if is_param else module._buffers.get(name)
+        if tensor is None:
             continue
-        if tensor.shape != original.shape or tensor.dtype != original.dtype:
+        ref = entry.raw_data if entry.raw_data is not None else entry.original
+        if tensor.shape != ref.shape or tensor.dtype != ref.dtype:
             continue
         # a pure move to the CPU (not a cast): the file view replaces the copy that fn would make
-        probe = _probe(fn, tensor)
-        if probe.device.type != "cpu" or probe.dtype != tensor.dtype:
+        if not _is_cpu_move(fn, tensor):
             continue
-        if original is not tensor and hasattr(original, "_qdata"):
-            # a quantized weight: Forge registered a new Parameter on the way out, the original one is intact
-            (module._parameters if name in module._parameters else module._buffers)[name] = original
-        elif name in module._parameters:
+        if tensor.device.type == "cpu":
+            # Already on CPU with its file-backed storage: shield from original_apply re-copying it.
+            if _storage(tensor) == entry.storage:
+                if is_param:
+                    if getattr(tensor, "grad", None) is None:
+                        restored_params[name] = tensor
+                else:
+                    restored_buffers[name] = tensor
+            continue
+
+        restored: torch.Tensor | None = None
+        if entry.keep_whole:
+            if entry.original is not tensor:
+                # QuantizedTensor / ParameterGGUF: restore the original wrapper object intact.
+                if entry.raw_data is not None and entry.original.device.type != "cpu":
+                    try:
+                        entry.original.data = entry.raw_data
+                    except RuntimeError:
+                        continue
+                (module._parameters if is_param else module._buffers)[name] = entry.original
+                restored = entry.original
+            elif entry.raw_data is not None:
+                # Same Parameter subclass instance mutated in-place on GPU move: restore its CPU mmap data.
+                try:
+                    tensor.data = entry.raw_data
+                    restored = tensor
+                except RuntimeError:
+                    continue
+        elif is_param:
             parameter = module._parameters[name]
             try:
-                parameter.data = original
+                parameter.data = entry.original
+                restored = parameter
             except RuntimeError:
                 # torch refuses some device pairs (meta to CPU); a plain Parameter can be swapped instead
                 if type(parameter) is nn.Parameter:
-                    module._parameters[name] = nn.Parameter(original, requires_grad=parameter.requires_grad)
+                    swapped = nn.Parameter(entry.original, requires_grad=parameter.requires_grad)
+                    module._parameters[name] = swapped
+                    restored = swapped
         else:
-            module._buffers[name] = original
+            module._buffers[name] = entry.original
+            restored = entry.original
+
+        if restored is not None:
+            if is_param:
+                if getattr(restored, "grad", None) is None:
+                    restored_params[name] = restored
+            else:
+                restored_buffers[name] = restored
+
+    return restored_params, restored_buffers
 
 
-def _remember(module: nn.Module, saved: dict[str, torch.Tensor]) -> None:
+def _remember(module: nn.Module, saved: dict[str, _SavedWeight]) -> None:
     original_apply = module._apply
+    is_std_apply = getattr(original_apply, "__func__", None) is nn.Module._apply
 
     def _apply(fn, recurse=True):
-        _restore(module, saved, fn)
-        return original_apply(fn, recurse)
+        restored_params, restored_buffers = _restore(module, saved, fn)
+        if not restored_params and not restored_buffers:
+            return original_apply(fn, recurse)
+        if is_std_apply:
+            # Hide restored file-backed tensors from nn.Module._apply so fn cannot re-copy them into anonymous RAM.
+            for name in restored_params:
+                module._parameters[name] = None
+            for name in restored_buffers:
+                module._buffers[name] = None
+            try:
+                return original_apply(fn, recurse)
+            finally:
+                for name, value in restored_params.items():
+                    module._parameters[name] = value
+                for name, value in restored_buffers.items():
+                    module._buffers[name] = value
+
+        # Custom _apply hook (e.g. Forge's quantized/GGUF apply): skip fn on restored storages and re-bind wrappers.
+        restored_storages = {
+            s for s in (_storage(v) for v in (*restored_params.values(), *restored_buffers.values())) if s
+        }
+
+        def _guarded_fn(t):
+            if isinstance(t, torch.Tensor) and t.device.type == "cpu" and _storage(t) in restored_storages:
+                return t
+            return fn(t)
+
+        try:
+            return original_apply(_guarded_fn, recurse)
+        finally:
+            for name, value in restored_params.items():
+                module._parameters[name] = value
+            for name, value in restored_buffers.items():
+                module._buffers[name] = value
 
     module._apply = _apply
 
@@ -96,13 +200,20 @@ def keep_file_backed(model: nn.Module, storages: set[int]) -> tuple[int, int]:
     Returns (file-backed bytes, all bytes) for the console."""
     backed = total = 0
     for module in model.modules():
-        saved = {}
+        saved: dict[str, _SavedWeight] = {}
         for name, tensor in [*module._parameters.items(), *module._buffers.items()]:
             if tensor is None:
                 continue
             total += _size(tensor)
-            if tensor.device.type == "cpu" and _storage(tensor) in storages:
-                saved[name] = tensor if hasattr(tensor, "_qdata") else tensor.data
+            storage = _storage(tensor) if tensor.device.type == "cpu" else None
+            if storage is not None and storage in storages:
+                whole = _keep_whole(tensor)
+                if whole:
+                    raw_data = None if hasattr(tensor, "_qdata") else tensor.data
+                    saved[name] = _SavedWeight(tensor, raw_data, storage, True)
+                else:
+                    raw_data = tensor.data
+                    saved[name] = _SavedWeight(raw_data, raw_data, storage, False)
                 backed += _size(tensor)
         if saved:
             _remember(module, saved)

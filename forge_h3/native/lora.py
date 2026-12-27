@@ -25,10 +25,12 @@ import torch
 import torch.nn.functional as F
 
 _applied_log = set()
-# Token rows per piece of a low-rank update: the update of a whole clip is tokens x output rows (32 000 x 28 672 for
-# mlp.fc1 at 1344x768, 124 frames: 1.8 GB in bf16), next to the layer's own output of the same size; in pieces of this many
-# rows it stays under half a gigabyte, which the script reserves (integration._reserve_low_rank).
-ROWS = 8192
+# Token rows per piece of a low-rank update fallback path (aligned with PROJ_CHUNK / MLP_CHUNK).
+ROWS = 4096
+# Fused addmm_ writes directly into the layer output without materializing a full-width (ROWS, out_features) buffer,
+# so workspace reservation only needs room for the low-rank intermediate (ROWS x rank) rather than ~940 MiB.
+_MAX_PIECE_BYTES = 16 * 1024 * 1024
+_PINNED_ALIGN = 64
 # 24 GiB baseline unique LoRA weight budget (at compute precision) allowed to stay cached in GPU VRAM.
 # Scales dynamically with GPU VRAM via `cache_budget_bytes()` (e.g. 5 GiB @ 32 GiB, 13 GiB @ 48 GiB).
 CACHE_BUDGET_BYTES = 1024 * 1024 * 1024
@@ -39,9 +41,11 @@ _MAX_CACHE_BUDGET_BYTES = 16 * 1024 * 1024 * 1024
 FREE_VRAM_FLOOR_BYTES = 1024 * 1024 * 1024
 ACTIVATION_SAFETY_PAD_BYTES = 512 * 1024 * 1024
 PREFETCH_MIN_FREE_BYTES = 256 * 1024 * 1024
+_VRAM_REQUERY_MARGIN_BYTES = 256 * 1024 * 1024
 
 _ACTIVE_HOOKS: weakref.WeakSet = weakref.WeakSet()
 _ACTIVE_PREFETCHERS: weakref.WeakSet = weakref.WeakSet()
+_STREAM_RESOURCES: dict = {}
 _EVICTION_COUNT = 0
 _LAST_STATS: dict[str, int | bool] = {}
 
@@ -93,6 +97,38 @@ def _free_vram_bytes(device) -> int | None:
         return None
 
 
+class _VramEstimate:
+    """Per-step free-VRAM estimator anchored to one driver query and adjusted by `memory_allocated()` deltas.
+
+    Avoids per-layer `torch.cuda.mem_get_info` driver ioctls while still re-querying the driver whenever the
+    estimated headroom approaches the requested floor.
+    """
+
+    def __init__(self, device: torch.device, initial_free: int):
+        self.device = device
+        self.base_free = int(initial_free)
+        self.base_alloc = self._allocated(device)
+
+    @staticmethod
+    def _allocated(device: torch.device) -> int:
+        try:
+            return int(torch.cuda.memory_allocated(device))
+        except Exception:
+            return 0
+
+    def free_bytes(self, floor_bytes: int) -> int | None:
+        cur_alloc = self._allocated(self.device)
+        est = self.base_free - (cur_alloc - self.base_alloc)
+        if est >= floor_bytes + _VRAM_REQUERY_MARGIN_BYTES:
+            return est
+        fresh = _free_vram_bytes(self.device)
+        if fresh is None:
+            return est
+        self.base_free = fresh
+        self.base_alloc = self._allocated(self.device)
+        return fresh
+
+
 def _is_oom_error(exc: BaseException) -> bool:
     oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
     if oom_cls is not None and isinstance(exc, oom_cls):
@@ -124,14 +160,29 @@ def cache_budget_bytes(vram_bytes: int | None = None, *, device=None) -> int:
     return max(_MIN_CACHE_BUDGET_BYTES, min(_MAX_CACHE_BUDGET_BYTES, scaled))
 
 
+def _release_stream_resources() -> None:
+    """Synchronize and free persistent CUDA prefetch streams/events and pinned staging buffers."""
+    for _stream, slot_events, event_recorded in list(_STREAM_RESOURCES.values()):
+        for idx, event in enumerate(slot_events):
+            if event_recorded[idx]:
+                try:
+                    event.synchronize()
+                except Exception:
+                    pass
+                event_recorded[idx] = False
+    _STREAM_RESOURCES.clear()
+    _PINNED_POOL.clear()
+
+
 def evict_all_caches(*, clear_cuda: bool = False) -> int:
-    """Evict all cached GPU LoRA weights and async prefetch buffers; returns bytes evicted."""
+    """Evict all cached GPU LoRA weights, persistent prefetch streams/events, and pinned staging buffers."""
     evicted = 0
     for prefetcher in list(_ACTIVE_PREFETCHERS):
         try:
             prefetcher.clear()
         except Exception:
             pass
+    _release_stream_resources()
     for hook in list(_ACTIVE_HOOKS):
         evicted += hook.evict()
         if hook.active:
@@ -146,14 +197,26 @@ def evict_all_caches(*, clear_cuda: bool = False) -> int:
 
 
 def piece_bytes(out_features: int, element_size: int = 2) -> int:
-    """The working memory of one piece of a low-rank update for a layer with this many output rows."""
-    return ROWS * int(out_features) * int(element_size)
+    """Working memory of one piece of a low-rank update, capped because fused `addmm_` needs no full-width buffer."""
+    return min(ROWS * int(out_features) * int(element_size), _MAX_PIECE_BYTES)
 
 
 def _add_update(out, low, up, scale, row):
     """out (the layer's output, a fresh tensor) += scale * up(low), on rows row..row + len(up) of its last axis or all of
-    them, in pieces of ROWS tokens and scaled in place, so the update never holds a whole clip at once."""
+    them, using zero-allocation fused `addmm_` when compatible and falling back to row pieces otherwise."""
     target = out if row is None else out[..., row:row + up.shape[0]]
+    if target.numel() == 0:
+        return out
+    if (
+        low.dtype == out.dtype
+        and up.dtype == out.dtype
+        and target.dim() == 2
+        and low.dim() == 2
+        and target.stride(-1) == 1
+        and target.stride(0) >= target.shape[1]
+    ):
+        target.addmm_(low, up.t(), beta=1.0, alpha=float(scale))
+        return out
     if target.dim() != 2 or target.shape[0] <= ROWS:
         target += F.linear(low, up).mul_(scale).to(out.dtype)
         return out
@@ -274,7 +337,7 @@ def _fits(term, module):
 
 
 def _plain_loras(functions, module=None):
-    """(key, terms) for a weight_function made only of plain LoRAs, or None. The key changes with the LoRA set."""
+    """(key, terms) for a weight_function made only of plain LoRAs, or None. Keyed on underlying tensor identities."""
     key, terms = [], []
     for function in functions:
         entries = _patch_entries(function)
@@ -284,58 +347,128 @@ def _plain_loras(functions, module=None):
             term = _plain_lora(entry)
             if term is None or not all(_fits(t, module) for t in term):
                 return None
+            orig_up, orig_down = entry[1].weights[0], entry[1].weights[1]
+            is_swap = isinstance(entry[4], SwapHalves)
+            for down, up, scale, row in term:
+                key.append(
+                    (id(orig_up), id(orig_down), scale, row, "swap")
+                    if is_swap
+                    else (id(up), id(down), scale, row)
+                )
             terms += term
-        key.append((id(function),) + tuple((id(entry[1]), entry[0], entry[2]) for entry in entries))
     return tuple(key), terms
 
 
+def _align_up(nbytes: int, align: int = _PINNED_ALIGN) -> int:
+    return (nbytes + align - 1) & ~(align - 1)
+
+
 class _PinnedStagingPool:
-    """Two-slot reusable pinned host buffer pool (keeps pinned RAM bounded to ~2 LoRA layers)."""
+    """Two-slot flat pinned byte-buffer pool (strictly bounded to 2x max single-layer LoRA bytes)."""
 
     def __init__(self):
-        self._slots: list[dict[int, torch.Tensor]] = [{}, {}]
+        self._buffers: list[torch.Tensor | None] = [None, None]
+        self._offsets: list[int] = [0, 0]
 
-    def stage(self, slot_idx: int, tensor: torch.Tensor, dtype) -> torch.Tensor:
-        slot = self._slots[slot_idx]
-        tid = id(tensor)
-        buf = slot.get(tid)
-        if buf is None or buf.shape != tensor.shape or buf.dtype != dtype:
-            buf = torch.empty(tensor.shape, dtype=dtype, device="cpu", pin_memory=True)
-            slot[tid] = buf
-        buf.copy_(tensor, non_blocking=False)
+    def _ensure_capacity(self, slot_idx: int, min_bytes: int) -> torch.Tensor:
+        need = max(_PINNED_ALIGN, int(min_bytes))
+        buf = self._buffers[slot_idx]
+        if buf is None or buf.numel() < need:
+            buf = torch.empty(need, dtype=torch.uint8, device="cpu", pin_memory=True)
+            self._buffers[slot_idx] = buf
         return buf
 
+    def begin_slot(self, slot_idx: int, total_bytes: int) -> None:
+        self._offsets[slot_idx] = 0
+        if total_bytes > 0:
+            self._ensure_capacity(slot_idx, total_bytes)
+
+    def stage(self, slot_idx: int, tensor: torch.Tensor, dtype) -> torch.Tensor:
+        elem_size = _dtype_itemsize(dtype)
+        nbytes = int(tensor.numel()) * elem_size
+        offset = self._offsets[slot_idx]
+        end = offset + nbytes
+        buf = self._buffers[slot_idx]
+        if buf is None or buf.numel() < end:
+            # Standalone callers (without begin_slot) or unexpected growth: allocate a fresh larger buffer
+            # so any already-sliced views from an earlier buffer keep their own storage alive.
+            new_buf = torch.empty(max(_PINNED_ALIGN, end), dtype=torch.uint8, device="cpu", pin_memory=True)
+            self._buffers[slot_idx] = new_buf
+            offset = 0
+            end = nbytes
+            buf = new_buf
+        view = buf[offset:end].view(dtype).view(tensor.shape)
+        view.copy_(tensor, non_blocking=False)
+        self._offsets[slot_idx] = _align_up(end)
+        return view
+
+    def total_pinned_bytes(self) -> int:
+        return sum(int(buf.numel()) for buf in self._buffers if buf is not None)
+
     def clear(self) -> None:
-        self._slots = [{}, {}]
+        self._buffers = [None, None]
+        self._offsets = [0, 0]
+
+
+_PINNED_POOL = _PinnedStagingPool()
+
+
+def _get_stream_resources(device: torch.device):
+    """Return persistent `(stream, slot_events, event_recorded)` for `device` (reused across steps)."""
+    res_key = (device, id(torch.cuda.Stream), id(torch.cuda.Event))
+    entry = _STREAM_RESOURCES.get(res_key)
+    if entry is None:
+        stream = torch.cuda.Stream(device=device)
+        slot_events = [torch.cuda.Event(), torch.cuda.Event()]
+        event_recorded = [False, False]
+        entry = (stream, slot_events, event_recorded)
+        _STREAM_RESOURCES[res_key] = entry
+    return entry
 
 
 class _StreamPrefetcher:
-    """Double-buffered async H2D prefetcher for streamed LoRA layers on a dedicated CUDA stream."""
+    """Double-buffered async H2D prefetcher for streamed LoRA layers on a persistent CUDA stream."""
 
-    def __init__(self, hooks: list, device: torch.device):
+    def __init__(self, hooks: list, device: torch.device, vram_est: _VramEstimate | None = None):
         self._hooks = list(hooks)
         self._index_by_hook = {hook: idx for idx, hook in enumerate(self._hooks)}
         self._device = device
-        self._stream = torch.cuda.Stream(device=device)
-        self._slot_events = [torch.cuda.Event(), torch.cuda.Event()]
-        self._event_recorded = [False, False]
-        self._pool = _PinnedStagingPool()
+        self._vram_est = vram_est
+        self._stream, self._slot_events, self._event_recorded = _get_stream_resources(device)
+        self._pool = _PINNED_POOL
         self._slot_cursor = 0
         self._pending: dict = {}
         _ACTIVE_PREFETCHERS.add(self)
 
-    def prefetch_next(self, current_hook, device: torch.device, dtype) -> None:
-        idx = self._index_by_hook.get(current_hook)
-        if idx is None or idx + 1 >= len(self._hooks):
-            return
-        next_hook = self._hooks[idx + 1]
-        if next_hook in self._pending or next_hook.cache_on_device or not next_hook.terms:
+    def _free_vram(self, device: torch.device, floor_bytes: int) -> int | None:
+        if self._vram_est is not None and self._vram_est.device == device:
+            return self._vram_est.free_bytes(floor_bytes)
+        return _free_vram_bytes(device)
+
+    @staticmethod
+    def _staged_bytes_for_terms(terms, dtype) -> int:
+        elem_size = _dtype_itemsize(dtype)
+        seen_downs: set[int] = set()
+        total = 0
+        for down, up, _scale, _row in terms:
+            down_id = id(down)
+            if down_id not in seen_downs:
+                seen_downs.add(down_id)
+                if down.device.type == "cpu":
+                    total += _align_up(int(down.numel()) * elem_size)
+            if up.device.type == "cpu":
+                total += _align_up(int(up.numel()) * elem_size)
+        return total
+
+    def prefetch_hook(self, target_hook, device: torch.device, dtype) -> None:
+        if target_hook in self._pending or target_hook.cache_on_device or not target_hook.terms:
             return
         if device != self._device:
             return
-        avail = _free_vram_bytes(device)
-        next_bytes = _terms_weight_bytes(next_hook.terms, element_size=_dtype_itemsize(dtype))
-        if avail is not None and avail < max(PREFETCH_MIN_FREE_BYTES, next_bytes * 2):
+        next_bytes = _terms_weight_bytes(target_hook.terms, element_size=_dtype_itemsize(dtype))
+        min_free = max(PREFETCH_MIN_FREE_BYTES, next_bytes * 2)
+        avail = self._free_vram(device, min_free)
+        if avail is not None and avail < min_free:
             return
         slot_idx = self._slot_cursor % 2
         self._slot_cursor += 1
@@ -343,12 +476,15 @@ class _StreamPrefetcher:
         try:
             if self._event_recorded[slot_idx]:
                 event.synchronize()
+                self._event_recorded[slot_idx] = False
+            staged_bytes = self._staged_bytes_for_terms(target_hook.terms, dtype)
+            self._pool.begin_slot(slot_idx, staged_bytes)
             moved_downs: dict[int, torch.Tensor] = {}
             moved_terms = []
             unique_gpu: list[torch.Tensor] = []
             seen_gpu: set[int] = set()
             with torch.cuda.stream(self._stream):
-                for down, up, scale, row in next_hook.terms:
+                for down, up, scale, row in target_hook.terms:
                     down_id = id(down)
                     g_down = moved_downs.get(down_id)
                     if g_down is None:
@@ -366,9 +502,15 @@ class _StreamPrefetcher:
                     moved_terms.append((g_down, g_up, scale, row))
                 event.record(self._stream)
                 self._event_recorded[slot_idx] = True
-            self._pending[next_hook] = (device, dtype, moved_terms, event, unique_gpu)
+            self._pending[target_hook] = (device, dtype, moved_terms, event, unique_gpu)
         except RuntimeError:
-            self._pending.pop(next_hook, None)
+            self._pending.pop(target_hook, None)
+
+    def prefetch_next(self, current_hook, device: torch.device, dtype) -> None:
+        idx = self._index_by_hook.get(current_hook)
+        if idx is None or idx + 1 >= len(self._hooks):
+            return
+        self.prefetch_hook(self._hooks[idx + 1], device, dtype)
 
     def take(self, hook, device: torch.device, dtype):
         entry = self._pending.pop(hook, None)
@@ -393,7 +535,6 @@ class _StreamPrefetcher:
                     pass
                 self._event_recorded[idx] = False
         self._pending.clear()
-        self._pool.clear()
         self._hooks.clear()
         self._index_by_hook.clear()
 
@@ -404,14 +545,17 @@ class LowRankForward:
     def __init__(self, module):
         self.original = module.forward
         self.module = module
-        self.key = None     # identities of the patches (and LoRA entries) the terms come from
+        self.key = None     # identities of the underlying LoRA tensors the terms come from
         self.terms = []     # (down, up, scale, row) as Forge stores them; row None for every output row
         self.active = False
         self.cache_on_device = True
         self.cached_bytes = 0
         self.min_free_bytes = FREE_VRAM_FLOOR_BYTES
         self.prefetcher = None
+        self._vram_est = None
         self._cache = {}    # (device, dtype) -> [(down, up, scale, row)] ready for the input
+        self._staged_key = None
+        self._staged_terms = None
         _ACTIVE_HOOKS.add(self)
 
     def set_terms(self, key, terms):
@@ -423,7 +567,14 @@ class LowRankForward:
         freed = self.cached_bytes if self._cache else 0
         self._cache = {}
         self.cached_bytes = 0
+        self._staged_key = None
+        self._staged_terms = None
         return freed
+
+    def _free_vram(self, device: torch.device, floor_bytes: int) -> int | None:
+        if self._vram_est is not None and self._vram_est.device == device:
+            return self._vram_est.free_bytes(floor_bytes)
+        return _free_vram_bytes(device)
 
     def _apply_terms(self, out, x, terms):
         projected = {}  # the fused q/k/v terms and the two halves of a SwapHalves share their down projection
@@ -436,13 +587,13 @@ class LowRankForward:
         return out
 
     def __call__(self, x, *args, **kwargs):
-        if self.active and not self.cache_on_device and self.prefetcher is not None:
-            self.prefetcher.prefetch_next(self, x.device, x.dtype)
         out = self.original(x, *args, **kwargs)
         if not self.active:
             return out
         key = (x.device, x.dtype)
         try:
+            if self._staged_terms is not None and self._staged_key == key:
+                return self._apply_terms(out, x, self._staged_terms)
             terms = self._cache.get(key)
             if terms is None:
                 if not self.cache_on_device and self.prefetcher is not None:
@@ -452,12 +603,14 @@ class LowRankForward:
                 # Offloaded layers and oversized LoRAs stream weights per call instead of pinning them in VRAM.
                 weight = getattr(self.module, "weight", None)
                 if self.cache_on_device and (weight is None or weight.device == x.device):
-                    avail = _free_vram_bytes(x.device)
+                    avail = self._free_vram(x.device, self.min_free_bytes)
                     if avail is None or avail >= self.min_free_bytes:
                         self._cache = {key: terms}
                         self.cached_bytes = _terms_weight_bytes(self.terms, element_size=_dtype_itemsize(x.dtype))
                     else:
                         self.cache_on_device = False
+            if not self.cache_on_device and self.prefetcher is not None:
+                self.prefetcher.prefetch_next(self, x.device, x.dtype)
             return self._apply_terms(out, x, terms)
         except RuntimeError as exc:
             if not _is_oom_error(exc):
@@ -470,14 +623,72 @@ class LowRankForward:
             return self._apply_terms(out, x, terms)
 
 
+@contextlib.contextmanager
+def stage_chunked(modules, device, dtype):
+    """Stage streamed `LowRankForward` weights onto `(device, dtype)` once across a chunked linear loop.
+
+    On entry, calls `take()` / `_move_terms()` once per uncached active hook so chunk loops don't
+    re-transfer LoRA weights `ceil(S / chunk)` times; on exit, releases the staged tensors and kicks
+    off `prefetch_next()` for the next layer.
+    """
+    if isinstance(modules, torch.nn.Module):
+        modules = (modules,)
+    key = (device, dtype)
+    staged: list[LowRankForward] = []
+    ok = False
+    try:
+        for mod in modules:
+            if mod is None:
+                continue
+            hook = mod.__dict__.get("forward")
+            if not isinstance(hook, LowRankForward) or not hook.active or not hook.terms:
+                continue
+            if hook._staged_terms is not None or key in hook._cache:
+                continue
+            weight = getattr(mod, "weight", None)
+            if hook.cache_on_device and (weight is None or weight.device == device):
+                # Resident cached hook will populate hook._cache on the first chunk and reuse it.
+                continue
+            try:
+                if not hook.cache_on_device and hook.prefetcher is not None:
+                    terms = hook.prefetcher.take(hook, device, dtype)
+                else:
+                    terms = _move_terms(hook.terms, device, dtype)
+            except RuntimeError as exc:
+                if not _is_oom_error(exc):
+                    raise
+                for prev in staged:
+                    prev._staged_terms = None
+                    prev._staged_key = None
+                staged.clear()
+                global _EVICTION_COUNT
+                _EVICTION_COUNT += 1
+                evict_all_caches(clear_cuda=True)
+                break
+            hook._staged_key = key
+            hook._staged_terms = terms
+            staged.append(hook)
+        yield
+        ok = True
+    finally:
+        last_prefetch_hook = None
+        for hook in staged:
+            hook._staged_terms = None
+            hook._staged_key = None
+            if ok and hook.active and not hook.cache_on_device and hook.prefetcher is not None:
+                last_prefetch_hook = hook
+        if last_prefetch_hook is not None:
+            last_prefetch_hook.prefetcher.prefetch_next(last_prefetch_hook, device, dtype)
+
+
 def _quantized_layers(diffusion_model):
     return [m for m in diffusion_model.modules() if hasattr(m, "weight_function") and getattr(m, "layout_type", None) is not None]
 
 
 def reserve_bytes(unet) -> int:
-    """Working memory to reserve for on-the-fly low-rank LoRA updates on quantized layers: two activation pieces of
-    the widest patched quantized layer, plus either the full unique LoRA weights (when within `CACHE_BUDGET_BYTES`) or
-    the single largest layer's weights (when streaming)."""
+    """Working memory to reserve for on-the-fly low-rank LoRA updates on quantized layers: two capped low-rank
+    working pieces, plus either the full unique LoRA weights (when within `CACHE_BUDGET_BYTES`) or the single
+    largest layer's weights (when streaming)."""
     diffusion_model = getattr(getattr(unet, "model", None), "diffusion_model", None)
     wrapper_patches = getattr(unet, "weight_wrapper_patches", None) or {}
     model_patches = getattr(unet, "patches", None) or {}
@@ -511,6 +722,18 @@ def reserve_bytes(unet) -> int:
     budget = cache_budget_bytes(device=getattr(unet, "load_device", None))
     weight_reserve = total_lora_bytes if total_lora_bytes <= budget else max_layer_bytes
     return 2 * piece_bytes(widest) + weight_reserve
+
+
+def _infer_prime_dtype(diffusion_model, swapped):
+    for attr in ("computation_dtype", "dtype"):
+        dt = getattr(diffusion_model, attr, None)
+        if isinstance(dt, torch.dtype) and dt in (torch.bfloat16, torch.float16, torch.float32):
+            return dt
+    for mod, _, _ in swapped:
+        w = getattr(mod, "weight", None)
+        if isinstance(w, torch.Tensor) and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            return w.dtype
+    return torch.bfloat16
 
 
 @contextlib.contextmanager
@@ -562,14 +785,17 @@ def low_rank(diffusion_model):
         else:
             required_floor = FREE_VRAM_FLOOR_BYTES
             mid_pass_floor = FREE_VRAM_FLOOR_BYTES
-        if dev is not None and CACHE_BUDGET_BYTES == _DEFAULT_CACHE_BUDGET_BYTES:
+        vram_est = None
+        if dev is not None:
             avail = _free_vram_bytes(dev)
             if avail is not None:
-                currently_cached = sum(hook.cached_bytes for _, _, hook in swapped if hook._cache)
-                effective_budget = min(
-                    _MAX_CACHE_BUDGET_BYTES,
-                    max(0, avail + currently_cached - required_floor),
-                )
+                vram_est = _VramEstimate(dev, avail)
+                if CACHE_BUDGET_BYTES == _DEFAULT_CACHE_BUDGET_BYTES:
+                    currently_cached = sum(hook.cached_bytes for _, _, hook in swapped if hook._cache)
+                    effective_budget = min(
+                        _MAX_CACHE_BUDGET_BYTES,
+                        max(0, avail + currently_cached - required_floor),
+                    )
         try:
             from . import oom_recovery
 
@@ -584,6 +810,7 @@ def low_rank(diffusion_model):
         streamed_hooks = []
         for module, _functions, hook in swapped:
             hook.min_free_bytes = mid_pass_floor
+            hook._vram_est = vram_est
             weight = getattr(module, "weight", None)
             offloaded = weight is not None and dev is not None and weight.device != dev
             if offloaded:
@@ -607,9 +834,11 @@ def low_rank(diffusion_model):
         if streamed_hooks and dev is not None and dev.type == "cuda":
             try:
                 if torch.cuda.is_available():
-                    prefetcher = _StreamPrefetcher(streamed_hooks, dev)
+                    prefetcher = _StreamPrefetcher(streamed_hooks, dev, vram_est=vram_est)
                     for hook in streamed_hooks:
                         hook.prefetcher = prefetcher
+                    prime_dtype = _infer_prime_dtype(diffusion_model, swapped)
+                    prefetcher.prefetch_hook(streamed_hooks[0], dev, prime_dtype)
             except Exception:
                 prefetcher = None
 
@@ -643,6 +872,9 @@ def low_rank(diffusion_model):
         for module, functions, hook in swapped:
             module.weight_function = functions
             hook.prefetcher = None
+            hook._vram_est = None
+            hook._staged_terms = None
+            hook._staged_key = None
             hook.min_free_bytes = FREE_VRAM_FLOOR_BYTES
             hook.active = False
 

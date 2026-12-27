@@ -2012,6 +2012,245 @@ class FullLatentTests(unittest.TestCase):
         self.assertEqual(tuple(pre_v.shape), (1, 24, 17, 8, 8))
         self.assertEqual([(s["start_lat"], s["end_lat"], s["overlap_frames"]) for s in pre_specs], [(0, 12, 0), (5, 17, 22)])
 
+    def test_frames_to_uint8_sliced_parity_and_non_mutating(self):
+        from forge_h3 import continuation_runner
+
+        gen = torch.Generator().manual_seed(123)
+        raw = torch.randn((37, 3, 24, 32), generator=gen, dtype=torch.float32) * 0.75 + 0.5
+        snapshot = raw.clone()
+        expected = raw.clamp(0, 1).mul(255).round().to(torch.uint8).permute(0, 2, 3, 1).contiguous().numpy()
+
+        for chunk in (16, 7, 1, 64):
+            got = continuation_runner.frames_to_uint8(raw, chunk_size=chunk)
+            self.assertEqual(got.dtype, np.uint8)
+            self.assertEqual(got.shape, expected.shape)
+            self.assertTrue(np.array_equal(got, expected))
+        # Input tensor must not be mutated in-place
+        self.assertTrue(torch.equal(raw, snapshot))
+
+        # Empty frame tensor
+        empty = torch.zeros((0, 3, 16, 16), dtype=torch.float32)
+        got_empty = continuation_runner.frames_to_uint8(empty)
+        self.assertEqual(got_empty.shape, (0, 16, 16, 3))
+        self.assertEqual(got_empty.dtype, np.uint8)
+
+    def test_run_continuation_windows_batch_prompt_cache_and_cleanup(self):
+        from forge_h3 import detail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "batch_cache.h3cont.safetensors"
+            shapes = _stream_shapes(22, 128, 128, audio=True)
+            timeline = []
+            gens = []
+
+            class FakeSdCond(list):
+                def __init__(self, items, is_negative_prompt=False):
+                    super().__init__(items)
+                    self.is_negative_prompt = is_negative_prompt
+
+            class FakeEngine:
+                def __init__(self):
+                    self.first_frame = None
+                    self.last_frame = None
+                    self.guide = None
+                    self.guide_latents = None
+                    self.capture_latents = False
+                    self.generation = _Generation(shapes=shapes, seed=10, audio_scale=4.0)
+
+                def set_guide(self, g):
+                    self.guide = g
+
+                def set_guide_latents(self, gl):
+                    self.guide_latents = gl
+
+                def set_capture_latents(self, enabled):
+                    self.capture_latents = enabled
+
+                def get_learned_conditioning(self, prompts):
+                    is_neg = getattr(prompts, "is_negative_prompt", False)
+                    text = list(prompts)[0]
+                    timeline.append(("encode", is_neg, text, self.first_frame is not None, self.last_frame is not None))
+                    return (is_neg, text, self.last_frame is not None)
+
+                def prepare(self, frames, width, height, seed):
+                    g = _Generation(shapes=shapes, seed=seed, audio_scale=4.0)
+                    g.pinned_audio = torch.zeros(1)
+                    self.generation = g
+                    gens.append(g)
+                    return (1, 1, shapes.video_size + shapes.audio[1] * shapes.audio[2] * shapes.audio[3])
+
+                def decode_first_stage(self, samples):
+                    self.generation.frames = torch.full((22, 3, 128, 128), 0.5)
+                    self.generation.waveform = torch.zeros((2, round(22 / 24 * 32000)))
+                    self.generation.video_latent = torch.randn(*shapes.video)
+                    self.generation.audio_latent = torch.randn(*shapes.audio)
+
+            fake_parser = SimpleNamespace(
+                SdConditioning=FakeSdCond,
+                get_learned_conditioning=lambda eng, prompts, steps: eng.get_learned_conditioning(prompts),
+                get_multicond_learned_conditioning=lambda eng, prompts, steps: eng.get_learned_conditioning(prompts),
+            )
+            engine = FakeEngine()
+            deferred_last = torch.ones(1, 128, 128, 3)
+            # 5 windows: Beat A (win 1 already encoded), Beat B, Beat C, Beat B (repeat), <lora> Beat C (final with last_frame)
+            settings = extend.ContinuationSettings(
+                save_latent=True,
+                windows=5,
+                overlap_frames=5,
+                crossfade_frames=2,
+                window_prompts="Beat B\n---\nBeat C\n---\nBeat B\n---\n<lora:demo:0.8> Beat C",
+            )
+            request = GenerationRequest(width=128, height=128, frames=22, mode="fl2va", last_frame=True)
+
+            def fake_sample(p_arg, x, c, uc):
+                timeline.append(("sample", p_arg.seeds[0], c, uc))
+                return torch.zeros_like(x)
+
+            fake_p = SimpleNamespace(
+                prompt="Beat A",
+                negative_prompt="bad",
+                seeds=[10],
+                steps=4,
+                cfg_scale=2.0,
+                rng=None,
+                h3_continuation_deferred_last=deferred_last,
+                h3_continuation_sample_call={
+                    "fn": fake_sample,
+                    "args": (None, torch.zeros(1, 1, 1, 10), "c1", "uc1"),
+                    "kwargs": {},
+                },
+            )
+            clear_calls = []
+            with (
+                _patch_loop_env(extra_modules={"prompt_parser": fake_parser}),
+                mock.patch.object(detail, "clear_lora_cache", side_effect=lambda: clear_calls.append(1)),
+            ):
+                _frames, _audio, _v, _a, completed, last_seed, was_interrupted = integration._run_continuation_windows(
+                    fake_p, request, settings, engine,
+                    np.zeros((22, 128, 128, 3), dtype=np.uint8),
+                    np.zeros((2, round(22 / 24 * 32000)), dtype=np.float32),
+                    torch.randn(*shapes.video), torch.randn(*shapes.audio), ckpt,
+                )
+
+            self.assertEqual(completed, 5)
+            self.assertEqual(last_seed, 14)
+            self.assertFalse(was_interrupted)
+            self.assertEqual(len(clear_calls), 1)
+
+            # All encodes must occur in one contiguous batch BEFORE any Window 2..5 sampling!
+            kinds = [entry[0] for entry in timeline]
+            first_sample_idx = kinds.index("sample")
+            self.assertTrue(all(k == "encode" for k in kinds[:first_sample_idx]))
+            self.assertTrue(all(k == "sample" for k in kinds[first_sample_idx:]))
+
+            encode_events = [entry for entry in timeline if entry[0] == "encode"]
+            # Unique missing positive prompts: (Beat B, F, F), (Beat C, F, F), (Beat C, F, T)
+            # Unique missing negative prompts: (bad, F, T) (since (bad, F, F) was cached from Window 1!)
+            self.assertEqual(
+                encode_events,
+                [
+                    ("encode", False, "Beat B", False, False),
+                    ("encode", False, "Beat C", False, False),
+                    ("encode", False, "Beat C", False, True),
+                    ("encode", True, "bad", False, True),
+                ],
+            )
+
+            # Every window generation had its intermediates released
+            self.assertEqual(len(gens), 4)
+            for g in gens:
+                self.assertIsNone(g.frames)
+                self.assertIsNone(g.waveform)
+                self.assertIsNone(g.pinned_audio)
+
+    def test_blend_video_append_prepend_parity_and_latent_prefix_cache(self):
+        rng = np.random.default_rng(77)
+        a = rng.integers(0, 256, size=(28, 16, 20, 3), dtype=np.uint8)
+        b = rng.integers(0, 256, size=(28, 16, 20, 3), dtype=np.uint8)
+
+        # Reference blend_video_append (crossfade=6)
+        blend = 6
+        ov = 12
+        alpha = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1))[:, None, None, None]
+        ref_mix = np.clip(
+            np.rint(a[-blend:].astype(np.float32) * (1.0 - alpha) + b[ov - blend:ov].astype(np.float32) * alpha),
+            0,
+            255,
+        ).astype(np.uint8)
+        ref_append = np.concatenate([a[:-blend], ref_mix, b[ov:]], axis=0)
+        got_append = extend.blend_video_append(a, b, overlap_frames=ov, crossfade_frames=blend)
+        self.assertTrue(np.array_equal(got_append, ref_append))
+
+        # Reference blend_video_prepend (crossfade=6)
+        ov_start = len(a) - ov
+        ref_pre_mix = np.clip(
+            np.rint(a[ov_start:ov_start + blend].astype(np.float32) * (1.0 - alpha) + b[:blend].astype(np.float32) * alpha),
+            0,
+            255,
+        ).astype(np.uint8)
+        ref_prepend = np.concatenate([a[:ov_start], ref_pre_mix, b[blend:]], axis=0)
+        got_prepend = extend.blend_video_prepend(a, b, overlap_frames=ov, crossfade_frames=blend)
+        self.assertTrue(np.array_equal(got_prepend, ref_prepend))
+
+        # Verify finite-verified prefix cache skips redundant amax/amin scans across chained windows
+        w1 = torch.randn(1, 24, 12, 4, 4)
+        w2 = torch.randn(1, 24, 12, 4, 4)
+        w3 = torch.randn(1, 24, 12, 4, 4)
+        w4 = torch.randn(1, 24, 12, 4, 4)
+        spec1 = [extend.window_spec_entry(0, 12, overlap_frames=0, prompt="p1", seed=1)]
+
+        amax_shapes = []
+        real_amax = torch.Tensor.amax
+
+        def _spy_amax(self_t, *args, **kwargs):
+            amax_shapes.append(tuple(self_t.shape))
+            return real_amax(self_t, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "amax", _spy_amax):
+            acc, _, specs = extend.stitch_latent_and_specs(
+                w1, None, spec1, w2, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+            )
+            acc, _, specs = extend.stitch_latent_and_specs(
+                acc, None, specs, w3, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+            )
+            acc, _, specs = extend.stitch_latent_and_specs(
+                acc, None, specs, w4, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+            )
+
+        # Only single-window 12-frame tensors were scanned (w1, w2, w3, w4); NEVER the 17- or 22-frame prefixes!
+        self.assertEqual(amax_shapes, [(1, 24, 12, 4, 4)] * 4)
+        self.assertEqual(int(acc.shape[2]), 27)
+
+        # Newly appended NaN window is still caught
+        bad_w = torch.randn(1, 24, 12, 4, 4)
+        bad_w[0, 0, 0, 0, 0] = float("nan")
+        with self.assertRaises(H3Error):
+            extend.blend_video_latent_append(acc, bad_w, overlap_frames=22)
+
+        # In-place mutation of an already-verified accumulated tensor invalidates its cached _version
+        acc[0, 0, 0, 0, 0] = float("inf")
+        with self.assertRaises(H3Error):
+            extend.blend_video_latent_append(acc, torch.randn(1, 24, 12, 4, 4), overlap_frames=22)
+
+    def test_validate_and_stitch_under_inference_mode(self):
+        with torch.inference_mode():
+            v1 = torch.randn(1, 24, 12, 4, 4)
+            v2 = torch.randn(1, 24, 12, 4, 4)
+            a1 = torch.randn(1, 32, 2, 60)
+            a2 = torch.randn(1, 32, 2, 60)
+            self.assertTrue(v1.is_inference())
+            extend.validate_video_latent(v1)
+            extend.validate_audio_latent(a1)
+            out_v, out_a = extend.append_latent_window(v1, a1, v2, a2, overlap_frames=22)
+            self.assertEqual(tuple(out_v.shape), (1, 24, 17, 4, 4))
+            self.assertIsNotNone(out_a)
+            # Inference tensors must never be falsely cached
+            self.assertFalse(extend._is_finite_verified(v1))
+            bad = torch.randn(1, 24, 12, 4, 4)
+            bad[0, 0, 0, 0, 0] = float("nan")
+            with self.assertRaises(H3Error):
+                extend.validate_video_latent(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

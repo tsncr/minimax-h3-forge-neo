@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import wave
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,6 +23,101 @@ from .contracts import FPS, SAMPLE_RATE, GenerationCancelled, H3Error
 
 # front left/right plus the center (a mono file's only channel), renormalized so nothing clips
 MIX_TO_STEREO = "pan=stereo|FL<FL+FC|FR<FR+FC"
+
+_NVENC_CACHE: dict[str, bool] = {}
+_REAL_POPEN = subprocess.Popen
+_NVENC_MAX_DIM = 4096
+_NVENC_ARGS = ("-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18")
+_X264_FALLBACK_ARGS = ("-c:v", "libx264", "-preset", "fast", "-crf", "18")
+
+
+def _nvenc_disabled() -> bool:
+    return os.environ.get("H3_DISABLE_NVENC", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _probe_process(command: list[str], *, input_bytes: bytes | None = None, timeout: int = 15) -> tuple[int, bytes]:
+    """Run a quick probe subprocess using the unbound Popen so test mocks on subprocess.Popen/run stay unaffected."""
+    try:
+        proc = _REAL_POPEN(
+            command,
+            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return -1, b""
+    try:
+        stdout, _ = proc.communicate(input=input_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return -1, b""
+    except (OSError, subprocess.SubprocessError):
+        return -1, b""
+    return int(proc.returncode or 0), stdout or b""
+
+
+def _detect_nvenc(ffmpeg: str = "") -> bool:
+    """Return True iff `h264_nvenc` is both listed and actually functional in this environment.
+
+    Result is cached per resolved FFmpeg executable path; set `H3_DISABLE_NVENC=1` to force CPU x264.
+    """
+    if _nvenc_disabled():
+        return False
+    try:
+        executable = find_ffmpeg(ffmpeg) if not ffmpeg else str(ffmpeg)
+    except H3Error:
+        return False
+    cached = _NVENC_CACHE.get(executable)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        rc, out = _probe_process([executable, "-hide_banner", "-encoders"], timeout=10)
+        if rc == 0 and b"h264_nvenc" in out:
+            # Verify runtime GPU/driver support with a 1-frame 64x64 null encode.
+            null_cmd = [
+                executable, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x64", "-framerate", str(FPS),
+                "-i", "pipe:0",
+                "-frames:v", "1", *_NVENC_ARGS,
+                "-pix_fmt", "yuv420p", "-f", "null", "-",
+            ]
+            rc_enc, _ = _probe_process(null_cmd, input_bytes=bytes(64 * 64 * 3), timeout=15)
+            ok = rc_enc == 0
+    except OSError:
+        ok = False
+    _NVENC_CACHE[executable] = ok
+    return ok
+
+
+def _video_encoder_args(
+    ffmpeg: str = "",
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    allow_nvenc: bool = True,
+) -> list[str]:
+    """Select H.264 encoder flags: NVENC (`p4`, `cq 18`) when working and <=4096px, else `libx264 -preset fast -crf 18`."""
+    if (
+        allow_nvenc
+        and (width is None or int(width) <= _NVENC_MAX_DIM)
+        and (height is None or int(height) <= _NVENC_MAX_DIM)
+        and _detect_nvenc(ffmpeg)
+    ):
+        return list(_NVENC_ARGS)
+    return list(_X264_FALLBACK_ARGS)
+
+
+def _swap_nvenc_for_x264(command: list[str]) -> list[str]:
+    """Replace `_NVENC_ARGS` slice in an FFmpeg command with `_X264_FALLBACK_ARGS`."""
+    nv = list(_NVENC_ARGS)
+    n = len(nv)
+    for i in range(len(command) - n + 1):
+        if command[i : i + n] == nv:
+            return command[:i] + list(_X264_FALLBACK_ARGS) + command[i + n :]
+    return command
 
 
 def find_ffmpeg(configured=""):
@@ -186,7 +282,7 @@ def read_frame(path, *, which: str = "first", frame_index: int | None = None, ff
     raise H3Error(f"FFmpeg could not read the {which} frame of {name}: {last_err}")
 
 
-def _write_wave(audio, path, samples):
+def _write_wave(audio, path, samples, sample_rate: int = SAMPLE_RATE):
     if hasattr(audio, "detach"):
         audio = audio.detach().float().cpu().numpy()
     audio = np.asarray(audio, dtype=np.float32)
@@ -196,6 +292,7 @@ def _write_wave(audio, path, samples):
         raise H3Error("H3 audio must have shape [channels, samples] with one or two channels.")
     if not np.isfinite(audio).all():
         raise H3Error("H3 audio has NaN or Inf samples. Turn off Include generated audio to keep the video.")
+    sr = max(1, int(sample_rate or SAMPLE_RATE))
     aligned = np.zeros((audio.shape[0], samples), dtype=np.float32)
     count = min(samples, audio.shape[1])
     aligned[:, :count] = audio[:, :count]
@@ -203,7 +300,7 @@ def _write_wave(audio, path, samples):
     with wave.open(str(path), "wb") as writer:
         writer.setnchannels(pcm.shape[1])
         writer.setsampwidth(2)
-        writer.setframerate(SAMPLE_RATE)
+        writer.setframerate(sr)
         writer.writeframes(pcm.tobytes())
 
 
@@ -243,6 +340,19 @@ def _scratch_folder(parent, prefix):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _make_scratch_dir(parent: Path | None, prefix: str) -> Path:
+    if parent is None:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        folder = parent / f"{prefix}{secrets.token_hex(6)}"
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            continue
+
+
 def export_video(frames, audio, output, *, ffmpeg="", infotext="", cancelled=lambda: False, transform=None,
                  fps: int = FPS):
     """frames: [T, H, W, 3] uint8 or PIL images; audio: [channels, samples] at 32 kHz, cut or padded to the clip's
@@ -258,55 +368,339 @@ def export_video(frames, audio, output, *, ffmpeg="", infotext="", cancelled=lam
     target = Path(output).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     executable = find_ffmpeg(ffmpeg)
+    encoder_args = _video_encoder_args(executable, width=width, height=height)
     with _scratch_folder(target.parent, ".h3-export-") as scratch:
         encoded = scratch / "result.mp4"
-        command = [executable, "-hide_banner", "-loglevel", "error", "-y",
-                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-framerate", str(out_fps),
-                   "-i", "pipe:0"]
+        base_prefix = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-framerate", str(out_fps),
+                       "-i", "pipe:0"]
         if audio is not None:
             _write_wave(audio, scratch / "audio.wav", round(count / out_fps * SAMPLE_RATE))
-            command += ["-i", str(scratch / "audio.wav"), "-map", "0:v:0", "-map", "1:a:0",
-                        "-c:a", "aac", "-b:a", "192k"]
+            base_prefix += ["-i", str(scratch / "audio.wav"), "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:a", "aac", "-b:a", "192k"]
         else:
-            command += ["-an"]
-        command += ["-frames:v", str(count), "-c:v", "libx264", "-crf", "18",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                    "-metadata", "comment=" + infotext, str(encoded)]
+            base_prefix += ["-an"]
         errors = scratch / "ffmpeg.log"
-        try:
-            with open(errors, "wb") as log:
-                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                try:
-                    for n, frame in enumerate(array):
-                        if cancelled():
-                            raise GenerationCancelled("H3 export cancelled.")
-                        if transform and n:
-                            frame = np.ascontiguousarray(transform(frame))
-                            if frame.shape != first.shape:
-                                raise H3Error("H3 frames must have equal, even dimensions.")
-                        process.stdin.write((first if n == 0 else frame).tobytes())
-                    process.stdin.close()
-                    process.wait(timeout=600)
-                except BaseException:
-                    process.kill()
-                    process.wait()
+
+        attempts = [encoder_args]
+        if "h264_nvenc" in encoder_args:
+            attempts.append(list(_X264_FALLBACK_ARGS))
+
+        for attempt_idx, enc_args in enumerate(attempts):
+            command = [
+                *base_prefix, "-frames:v", str(count), *enc_args,
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "-metadata", "comment=" + infotext, str(encoded),
+            ]
+            process = None
+            try:
+                with open(errors, "wb") as log:
+                    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log,
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     try:
+                        for n, frame in enumerate(array):
+                            if cancelled():
+                                raise GenerationCancelled("H3 export cancelled.")
+                            if transform and n:
+                                frame = np.ascontiguousarray(transform(frame))
+                                if frame.shape != first.shape:
+                                    raise H3Error("H3 frames must have equal, even dimensions.")
+                            out_frame = first if n == 0 else frame
+                            if not out_frame.flags.c_contiguous:
+                                out_frame = np.ascontiguousarray(out_frame)
+                            process.stdin.write(memoryview(out_frame).cast("B"))
                         process.stdin.close()
-                    except OSError:
-                        pass
-                    raise
-        except BrokenPipeError:
-            pass  # FFmpeg stopped reading: its own error is in the log
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise H3Error(f"H3 video export failed: {exc}") from exc
-        if process.returncode or not encoded.is_file():
+                        process.wait(timeout=600)
+                    except BaseException:
+                        process.kill()
+                        process.wait()
+                        try:
+                            process.stdin.close()
+                        except OSError:
+                            pass
+                        raise
+            except BrokenPipeError:
+                pass  # FFmpeg stopped reading: its own error is in the log
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise H3Error(f"H3 video export failed: {exc}") from exc
+            if process is not None and not process.returncode and encoded.is_file():
+                break
+            if attempt_idx + 1 < len(attempts) and not cancelled():
+                encoded.unlink(missing_ok=True)
+                continue
             message = errors.read_text(encoding="utf-8", errors="replace")[-2000:] if errors.is_file() else ""
             raise H3Error("H3 video export failed: " + message)
         if cancelled():
             raise GenerationCancelled("H3 export cancelled.")
         os.replace(encoded, target)
     return str(target)
+
+
+class StreamingVideoWriter:
+    """Stream `[N, H, W, 3]` uint8 RGB frame chunks directly to FFmpeg without buffering the full clip in RAM.
+
+    Opens a video-only FFmpeg ``Popen`` pipe on the first non-empty ``write_frames`` call and writes each frame via
+    zero-copy ``memoryview``. ``finalize`` closes the pipe and performs a fast ``-c:v copy`` remux with optional
+    AAC audio, ``+faststart``, and metadata into an atomic output file. Always call ``abort()`` (or use ``with``)
+    on error or cancellation to terminate FFmpeg and clean up scratch files.
+    """
+
+    def __init__(
+        self,
+        *,
+        fps: int = FPS,
+        ffmpeg: str = "",
+        scratch_parent: str | Path | None = None,
+        cancelled=None,
+    ):
+        self.fps = max(1, int(fps or FPS))
+        self._ffmpeg_configured = ffmpeg
+        self._ffmpeg: str = ""
+        self._scratch_parent = Path(scratch_parent).resolve() if scratch_parent else None
+        self._cancelled = cancelled if callable(cancelled) else (lambda: False)
+        self._scratch_dir: Path | None = None
+        self._video_tmp: Path | None = None
+        self._log_path: Path | None = None
+        self._log_file = None
+        self._proc: subprocess.Popen | None = None
+        self._width: int = 0
+        self._height: int = 0
+        self._frame_count: int = 0
+        self._closed: bool = False
+        self._aborted: bool = False
+
+    @property
+    def frame_count(self) -> int:
+        return self._frame_count
+
+    @property
+    def width(self) -> int:
+        return self._width
+
+    @property
+    def height(self) -> int:
+        return self._height
+
+    def __enter__(self) -> "StreamingVideoWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self._closed:
+            self.abort()
+
+    def _start(self, width: int, height: int) -> None:
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise H3Error("H3 frames must have equal, even dimensions.")
+        self._ffmpeg = find_ffmpeg(self._ffmpeg_configured)
+        encoder_args = _video_encoder_args(self._ffmpeg, width=width, height=height)
+        self._scratch_dir = _make_scratch_dir(self._scratch_parent, ".h3-stream-")
+        self._video_tmp = self._scratch_dir / "video_only.mp4"
+        self._log_path = self._scratch_dir / "ffmpeg.log"
+        command = [
+            self._ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{width}x{height}", "-framerate", str(self.fps),
+            "-i", "pipe:0",
+            "-an",
+            *encoder_args,
+            "-pix_fmt", "yuv420p",
+            str(self._video_tmp),
+        ]
+        try:
+            self._log_file = open(self._log_path, "wb")
+            self._proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=self._log_file,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            self.abort()
+            raise H3Error(f"H3 video export failed: {exc}") from exc
+        self._width = width
+        self._height = height
+
+    def _read_log_tail(self) -> str:
+        if self._log_file is not None:
+            try:
+                self._log_file.flush()
+            except OSError:
+                pass
+        if self._log_path is not None and self._log_path.is_file():
+            return self._log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        return ""
+
+    def write_frames(self, frames_uint8: np.ndarray) -> int:
+        """Write a `[N, H, W, 3]` uint8 RGB array chunk zero-copy to FFmpeg's stdin pipe."""
+        if self._closed or self._aborted:
+            raise H3Error("StreamingVideoWriter is already closed.")
+        if not isinstance(frames_uint8, np.ndarray):
+            raise H3Error("H3 frames must be RGB images.")
+        if frames_uint8.ndim != 4 or frames_uint8.shape[-1] != 3 or frames_uint8.dtype != np.uint8:
+            raise H3Error("H3 frames must be RGB images.")
+        count = int(frames_uint8.shape[0])
+        if count == 0:
+            return 0
+        height, width = int(frames_uint8.shape[1]), int(frames_uint8.shape[2])
+        if height % 2 or width % 2:
+            self.abort()
+            raise H3Error("H3 frames must have equal, even dimensions.")
+        if self._proc is None:
+            self._start(width, height)
+        elif height != self._height or width != self._width:
+            self.abort()
+            raise H3Error("H3 frames must have equal, even dimensions.")
+
+        assert self._proc is not None and self._proc.stdin is not None
+        written = 0
+        try:
+            for idx in range(count):
+                if self._cancelled():
+                    self.abort()
+                    raise GenerationCancelled("H3 export cancelled.")
+                frame = frames_uint8[idx]
+                if not frame.flags.c_contiguous:
+                    frame = np.ascontiguousarray(frame)
+                self._proc.stdin.write(memoryview(frame).cast("B"))
+                written += 1
+                self._frame_count += 1
+        except GenerationCancelled:
+            raise
+        except BrokenPipeError:
+            try:
+                self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            message = self._read_log_tail()
+            self.abort()
+            raise H3Error("H3 video export failed: " + message) from None
+        except OSError as exc:
+            message = self._read_log_tail()
+            self.abort()
+            raise H3Error(f"H3 video export failed: {message or exc}") from exc
+        return written
+
+    def finalize(
+        self,
+        output_path,
+        audio=None,
+        *,
+        sample_rate: int = SAMPLE_RATE,
+        metadata: dict[str, str] | str | None = None,
+    ) -> str:
+        """Close the video pipe and perform a fast `-c:v copy` mux with optional AAC audio, `+faststart`, and metadata."""
+        if self._closed or self._aborted:
+            raise H3Error("StreamingVideoWriter is already closed.")
+        if self._proc is None or self._frame_count == 0 or self._video_tmp is None:
+            self.abort()
+            raise H3Error("The H3 backend returned no frames.")
+
+        target = Path(output_path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sr = max(1, int(sample_rate or SAMPLE_RATE))
+        try:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.wait(timeout=600)
+            except subprocess.TimeoutExpired as exc:
+                self._proc.kill()
+                self._proc.wait()
+                raise H3Error(f"H3 video export failed: {exc}") from exc
+            if self._log_file is not None:
+                try:
+                    self._log_file.close()
+                except OSError:
+                    pass
+                self._log_file = None
+            if self._proc.returncode or not self._video_tmp.is_file():
+                message = self._read_log_tail()
+                raise H3Error("H3 video export failed: " + message)
+            if self._cancelled():
+                raise GenerationCancelled("H3 export cancelled.")
+
+            with _scratch_folder(target.parent, ".h3-mux-") as mux_scratch:
+                muxed = mux_scratch / "result.mp4"
+                mux_cmd = [
+                    self._ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(self._video_tmp),
+                ]
+                if audio is not None:
+                    wav_path = mux_scratch / "audio.wav"
+                    _write_wave(audio, wav_path, round(self._frame_count / self.fps * sr), sample_rate=sr)
+                    mux_cmd += [
+                        "-i", str(wav_path),
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy",
+                        "-c:a", "aac", "-b:a", "192k",
+                    ]
+                else:
+                    mux_cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
+                mux_cmd += ["-movflags", "+faststart"]
+                if isinstance(metadata, dict):
+                    for key, val in metadata.items():
+                        mux_cmd += ["-metadata", f"{key}={val}"]
+                elif isinstance(metadata, str):
+                    mux_cmd += ["-metadata", f"comment={metadata}"]
+                mux_cmd.append(str(muxed))
+
+                try:
+                    result = subprocess.run(
+                        mux_cmd,
+                        capture_output=True,
+                        check=False,
+                        timeout=600,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise H3Error(f"H3 video mux failed: {exc}") from exc
+                if result.returncode != 0 or not muxed.is_file():
+                    detail = result.stderr.decode("utf-8", "replace")[-2000:]
+                    raise H3Error("H3 video mux failed: " + detail)
+                if self._cancelled():
+                    raise GenerationCancelled("H3 export cancelled.")
+                os.replace(muxed, target)
+            self._closed = True
+            return str(target)
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+            self._log_file = None
+        if self._scratch_dir is not None:
+            shutil.rmtree(self._scratch_dir, ignore_errors=True)
+            self._scratch_dir = None
+        self._video_tmp = None
+        self._log_path = None
+
+    def abort(self) -> None:
+        """Terminate any active FFmpeg process and remove scratch files cleanly (idempotent)."""
+        self._aborted = True
+        self._closed = True
+        self._cleanup()
 
 
 def export_still(image, output, infotext):
@@ -319,6 +713,32 @@ def export_still(image, output, infotext):
         image.save(candidate, format="PNG", pnginfo=info)
         os.replace(candidate, target)
     return str(target)
+
+
+def _run_stitch_command(command: list[str], encoded: Path, *, cancelled) -> None:
+    attempts = [command]
+    if "h264_nvenc" in command:
+        attempts.append(_swap_nvenc_for_x264(command))
+    for idx, cmd in enumerate(attempts):
+        if cancelled():
+            raise GenerationCancelled("H3 stitch cancelled.")
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                check=False,
+                timeout=600,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise H3Error(f"H3 video stitch failed: {exc}") from exc
+        if result.returncode == 0 and encoded.is_file():
+            return
+        if idx + 1 < len(attempts) and not cancelled():
+            encoded.unlink(missing_ok=True)
+            continue
+        detail = result.stderr.decode("utf-8", "replace")[-2000:]
+        raise H3Error("H3 video stitch failed: " + detail)
 
 
 def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
@@ -347,9 +767,12 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
         )
     if one_sided_audio:
         raise H3Error("Cannot stitch a video with audio to a silent video segment.")
+    max_w = max(first_info.width, second_info.width)
+    max_h = max(first_info.height, second_info.height)
     with _scratch_folder(target.parent, ".h3-stitch-") as scratch:
         encoded = scratch / "stitched.mp4"
         if use_xfade:
+            encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             offset = max(0.0, first_dur - fade)
             if out_fps != FPS:
                 v_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
@@ -363,9 +786,10 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
                        "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
-                       "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                       *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                        "-metadata", "comment=" + infotext, str(encoded)]
         elif out_fps != FPS:
+            encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             if both_audio:
                 filter_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]"
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
@@ -374,7 +798,7 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
                        "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
-                       "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                       *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                        "-metadata", "comment=" + infotext, str(encoded)]
         else:
             listing = scratch / "concat.txt"
@@ -385,16 +809,121 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                        "-f", "concat", "-safe", "0", "-i", str(listing),
                        "-c", "copy", "-movflags", "+faststart",
                        "-metadata", "comment=" + infotext, str(encoded)]
+        _run_stitch_command(command, encoded, cancelled=cancelled)
         if cancelled():
             raise GenerationCancelled("H3 stitch cancelled.")
-        try:
-            result = subprocess.run(command, capture_output=True, check=False, timeout=600,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise H3Error(f"H3 video stitch failed: {exc}") from exc
-        if result.returncode != 0 or not encoded.is_file():
-            detail = result.stderr.decode("utf-8", "replace")[-2000:]
-            raise H3Error("H3 video stitch failed: " + detail)
+        os.replace(encoded, target)
+    return str(target)
+
+
+def stitch_three_videos(
+    first_path,
+    middle_path,
+    third_path,
+    output,
+    *,
+    crossfade_first: int = 0,
+    crossfade_second: int = 0,
+    first_frames: int | None = None,
+    middle_frames: int | None = None,
+    ffmpeg: str = "",
+    infotext: str = "",
+    cancelled=lambda: False,
+    fps: int = FPS,
+) -> str:
+    """Concatenate three same-size H3 MP4 segments (start + bridge + end) in a single FFmpeg pass."""
+    out_fps = max(1, int(fps or FPS))
+    first = Path(first_path).resolve()
+    middle = Path(middle_path).resolve()
+    third = Path(third_path).resolve()
+    if not first.is_file() or not middle.is_file() or not third.is_file():
+        raise H3Error("All three video segments must exist to stitch a bridge continuation video.")
+    target = Path(output).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    executable = find_ffmpeg(ffmpeg)
+    first_info = probe_video(first, executable)
+    middle_info = probe_video(middle, executable)
+    third_info = probe_video(third, executable)
+    audio_flags = (first_info.has_audio, middle_info.has_audio, third_info.has_audio)
+    if len(set(audio_flags)) > 1:
+        raise H3Error("Cannot stitch a video with audio to a silent video segment.")
+    all_audio = all(audio_flags)
+
+    fade1 = max(0, int(crossfade_first)) / FPS
+    fade2 = max(0, int(crossfade_second)) / FPS
+    d0 = min(first_frames / FPS, first_info.seconds) if first_frames and first_frames > 0 else first_info.seconds
+    d1 = min(middle_frames / FPS, middle_info.seconds) if middle_frames and middle_frames > 0 else middle_info.seconds
+    d2 = third_info.seconds
+
+    use_xfade1 = crossfade_first > 0 and d0 > fade1 and d1 > fade1
+    if crossfade_first > 0 and not use_xfade1:
+        raise H3Error(
+            f"Cannot crossfade {crossfade_first} frames across segments of {d0:.2f} s and {d1:.2f} s."
+        )
+    d01 = (d0 + d1 - fade1) if use_xfade1 else (d0 + d1)
+    use_xfade2 = crossfade_second > 0 and d01 > fade2 and d2 > fade2
+    if crossfade_second > 0 and not use_xfade2:
+        raise H3Error(
+            f"Cannot crossfade {crossfade_second} frames across segments of {d01:.2f} s and {d2:.2f} s."
+        )
+
+    max_w = max(first_info.width, middle_info.width, third_info.width)
+    max_h = max(first_info.height, middle_info.height, third_info.height)
+    with _scratch_folder(target.parent, ".h3-stitch-") as scratch:
+        encoded = scratch / "stitched.mp4"
+        if not use_xfade1 and not use_xfade2 and out_fps == FPS:
+            listing = scratch / "concat.txt"
+            lines = []
+            for seg in (first, middle, third):
+                escaped = str(seg).replace("'", "'\\''")
+                lines.append(f"file '{escaped}'")
+            listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            command = [
+                executable, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(listing),
+                "-c", "copy", "-movflags", "+faststart",
+                "-metadata", "comment=" + infotext, str(encoded),
+            ]
+        else:
+            encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
+            parts: list[str] = [
+                f"[0:v]fps={out_fps},settb=AVTB[v0]",
+                f"[1:v]fps={out_fps},settb=AVTB[v1]",
+                f"[2:v]fps={out_fps},settb=AVTB[v2]",
+            ]
+            if use_xfade1:
+                offset1 = max(0.0, d0 - fade1)
+                parts.append(f"[v0][v1]xfade=transition=fade:duration={fade1:.6f}:offset={offset1:.6f}[v01]")
+            else:
+                parts.append("[v0][v1]concat=n=2:v=1:a=0,settb=AVTB[v01]")
+            if use_xfade2:
+                offset2 = max(0.0, d01 - fade2)
+                parts.append(f"[v01][v2]xfade=transition=fade:duration={fade2:.6f}:offset={offset2:.6f}[v]")
+            else:
+                parts.append("[v01][v2]concat=n=2:v=1:a=0[v]")
+
+            if all_audio:
+                if use_xfade1:
+                    parts.append(f"[0:a][1:a]acrossfade=d={fade1:.6f}:c1=tri:c2=tri[a01]")
+                else:
+                    parts.append("[0:a][1:a]concat=n=2:v=0:a=1[a01]")
+                if use_xfade2:
+                    parts.append(f"[a01][2:a]acrossfade=d={fade2:.6f}:c1=tri:c2=tri[a]")
+                else:
+                    parts.append("[a01][2:a]concat=n=2:v=0:a=1[a]")
+                maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                maps = ["-map", "[v]", "-an"]
+
+            filter_graph = ";".join(parts)
+            command = [
+                executable, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(first), "-i", str(middle), "-i", str(third),
+                "-filter_complex", filter_graph, *maps,
+                *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "-metadata", "comment=" + infotext, str(encoded),
+            ]
+        _run_stitch_command(command, encoded, cancelled=cancelled)
         if cancelled():
             raise GenerationCancelled("H3 stitch cancelled.")
         os.replace(encoded, target)

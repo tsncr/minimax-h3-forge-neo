@@ -14,6 +14,7 @@ import ntpath
 import os
 import re
 import secrets
+import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
@@ -179,9 +180,66 @@ def check_head_phase_alignment(source_latent_t: int, head_latent_t: int, target_
         )
 
 
+_FINITE_VERIFIED: dict[int, tuple[weakref.ReferenceType, int]] = {}
+
+
+def _evict_finite_verified(tid: int, ref: weakref.ReferenceType) -> None:
+    entry = _FINITE_VERIFIED.get(tid)
+    if entry is not None and entry[0] is ref:
+        _FINITE_VERIFIED.pop(tid, None)
+
+
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    if not isinstance(tensor, torch.Tensor):
+        return None
+    if getattr(tensor, "is_inference", None) is not None and tensor.is_inference():
+        return None
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
+
+
+def _is_finite_verified(tensor: torch.Tensor) -> bool:
+    ver = _tensor_version(tensor)
+    if ver is None:
+        return False
+    entry = _FINITE_VERIFIED.get(id(tensor))
+    if entry is None:
+        return False
+    ref, cached_ver = entry
+    return ref() is tensor and cached_ver == ver
+
+
+def _mark_finite_verified(tensor: torch.Tensor) -> None:
+    ver = _tensor_version(tensor)
+    if ver is None:
+        return
+    tid = id(tensor)
+    existing = _FINITE_VERIFIED.get(tid)
+    if existing is not None and existing[0]() is tensor:
+        _FINITE_VERIFIED[tid] = (existing[0], ver)
+        return
+    try:
+        ref = weakref.ref(tensor)
+        _FINITE_VERIFIED[tid] = (ref, ver)
+        weakref.finalize(tensor, _evict_finite_verified, tid, ref)
+    except TypeError:
+        pass
+
+
+def _to_cpu_float(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.device.type == "cpu" and tensor.dtype == torch.float32 and not tensor.requires_grad:
+        return tensor
+    return tensor.detach().cpu().float()
+
+
 def _ensure_finite(tensor: torch.Tensor, label: str) -> None:
-    if tensor.numel() and not (bool(torch.isfinite(tensor.amax())) and bool(torch.isfinite(tensor.amin()))):
+    if not tensor.numel() or _is_finite_verified(tensor):
+        return
+    if not (bool(torch.isfinite(tensor.amax())) and bool(torch.isfinite(tensor.amin()))):
         raise H3Error(f"{label} contains NaN or Inf values.")
+    _mark_finite_verified(tensor)
 
 
 # Linear crossfade widths for latent seam stitching (audio: 8 steps = 0.2 s at 40 Hz).
@@ -954,15 +1012,26 @@ def load_checkpoint(path: str | Path) -> ContinuationState:
     return _read_checkpoint(path, load_tensors=True)
 
 
-def _mix_video_seam(prev_region: np.ndarray, next_region: np.ndarray) -> np.ndarray:
+def _mix_video_seam(
+    prev_region: np.ndarray,
+    next_region: np.ndarray,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     blend = len(prev_region)
-    # Interior linear ramp endpoints stay strictly inside (0, 1) so every blended frame contributes.
-    alpha = (np.arange(1, blend + 1, dtype=np.float32) / float(blend + 1))[:, None, None, None]
-    return np.clip(
-        np.rint(prev_region.astype(np.float32) * (1.0 - alpha) + next_region.astype(np.float32) * alpha),
-        0,
-        255,
-    ).astype(np.uint8)
+    dst = out if out is not None else np.empty(prev_region.shape, dtype=np.uint8)
+    denom = np.float32(blend + 1)
+    for i in range(blend):
+        # Interior linear ramp endpoints stay strictly inside (0, 1) so every blended frame contributes.
+        a = np.float32(i + 1) / denom
+        one_minus_a = np.float32(1.0) - a
+        buf = prev_region[i].astype(np.float32)
+        buf *= one_minus_a
+        buf += next_region[i].astype(np.float32) * a
+        np.rint(buf, out=buf)
+        np.clip(buf, 0.0, 255.0, out=buf)
+        dst[i] = buf.astype(np.uint8)
+    return dst
 
 
 def _mix_audio_seam(prev_region: np.ndarray, next_region: np.ndarray) -> np.ndarray:
@@ -989,12 +1058,23 @@ def blend_video_append(accumulated: np.ndarray, next_frames: np.ndarray, overlap
         raise H3Error("Cannot stitch H3 continuation windows with mismatched frame shapes.")
     if overlap_frames < 0 or overlap_frames >= len(next_frames):
         raise H3Error(f"Invalid overlap ({overlap_frames}) for window with {len(next_frames)} frames.")
-    blend = max(0, min(int(crossfade_frames), overlap_frames, len(accumulated)))
+    acc_len = len(accumulated)
+    blend = max(0, min(int(crossfade_frames), overlap_frames, acc_len))
     tail_new = next_frames[overlap_frames:]
-    if blend == 0:
-        return np.concatenate([accumulated, tail_new], axis=0)
-    mixed = _mix_video_seam(accumulated[-blend:], next_frames[overlap_frames - blend:overlap_frames])
-    return np.concatenate([accumulated[:-blend], mixed, tail_new], axis=0)
+    total = acc_len + len(tail_new)
+    out = np.empty((total, *accumulated.shape[1:]), dtype=accumulated.dtype)
+    keep_prefix = acc_len - blend
+    if keep_prefix > 0:
+        out[:keep_prefix] = accumulated[:keep_prefix]
+    if blend > 0:
+        _mix_video_seam(
+            accumulated[keep_prefix:acc_len],
+            next_frames[overlap_frames - blend:overlap_frames],
+            out=out[keep_prefix:acc_len],
+        )
+    if len(tail_new) > 0:
+        out[acc_len:] = tail_new
+    return out
 
 
 def blend_audio_append(accumulated: np.ndarray | None, next_audio: np.ndarray | None, overlap_samples: int,
@@ -1043,12 +1123,20 @@ def blend_video_prepend(prev_frames: np.ndarray, accumulated: np.ndarray, overla
     if overlap_frames < 0 or overlap_frames >= len(prev_frames):
         raise H3Error(f"Invalid overlap ({overlap_frames}) for window with {len(prev_frames)} frames.")
     ov_start = len(prev_frames) - overlap_frames
-    head_new = prev_frames[:ov_start]
-    blend = max(0, min(int(crossfade_frames), overlap_frames, len(accumulated)))
-    if blend == 0:
-        return np.concatenate([head_new, accumulated], axis=0)
-    mixed = _mix_video_seam(prev_frames[ov_start:ov_start + blend], accumulated[:blend])
-    return np.concatenate([head_new, mixed, accumulated[blend:]], axis=0)
+    acc_len = len(accumulated)
+    blend = max(0, min(int(crossfade_frames), overlap_frames, acc_len))
+    out = np.empty((ov_start + acc_len, *accumulated.shape[1:]), dtype=accumulated.dtype)
+    if ov_start > 0:
+        out[:ov_start] = prev_frames[:ov_start]
+    if blend > 0:
+        _mix_video_seam(
+            prev_frames[ov_start:ov_start + blend],
+            accumulated[:blend],
+            out=out[ov_start:ov_start + blend],
+        )
+    if acc_len > blend:
+        out[ov_start + blend:] = accumulated[blend:]
+    return out
 
 
 def blend_audio_prepend(prev_audio: np.ndarray | None, accumulated: np.ndarray | None, overlap_samples: int,
@@ -1093,11 +1181,21 @@ def _latent_blend_weights(count: int, device: torch.device, ndim: int) -> torch.
     return alpha.view(shape)
 
 
-def blend_video_latent_append(accumulated: torch.Tensor, next_latent: torch.Tensor,
-                              overlap_frames: int) -> torch.Tensor:
+def blend_video_latent_append(
+    accumulated: torch.Tensor,
+    next_latent: torch.Tensor,
+    overlap_frames: int,
+    *,
+    validate_accumulated: bool = True,
+) -> torch.Tensor:
     """Append next_latent [1, 24, T, H, W] onto accumulated, keeping 5K + 2 phase alignment."""
-    acc = validate_video_latent(accumulated, "Accumulated video latent").detach().cpu().float()
-    nxt = validate_video_latent(next_latent, "Next video latent").detach().cpu().float()
+    if validate_accumulated:
+        validate_video_latent(accumulated, "Accumulated video latent")
+    else:
+        _validate_video_shape(tuple(accumulated.shape), "Accumulated video latent")
+    validate_video_latent(next_latent, "Next video latent")
+    acc = _to_cpu_float(accumulated)
+    nxt = _to_cpu_float(next_latent)
     if acc.shape[3:] != nxt.shape[3:]:
         raise H3Error(
             f"Cannot stitch video latents with mismatched spatial sizes: {tuple(acc.shape[3:])} vs {tuple(nxt.shape[3:])}."
@@ -1109,32 +1207,59 @@ def blend_video_latent_append(accumulated: torch.Tensor, next_latent: torch.Tens
     blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, acc.device, 5)
     mixed = acc[:, :, -blend_lat:] * (1.0 - alpha) + nxt[:, :, ov_lat - blend_lat:ov_lat] * alpha
-    return torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
+    result = torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
+    if validate_accumulated or _is_finite_verified(accumulated):
+        _mark_finite_verified(result)
+    return result
 
 
-def blend_audio_latent_append(accumulated: torch.Tensor | None, next_audio: torch.Tensor | None,
-                              overlap_frames: int) -> torch.Tensor | None:
+def blend_audio_latent_append(
+    accumulated: torch.Tensor | None,
+    next_audio: torch.Tensor | None,
+    overlap_frames: int,
+    *,
+    validate_accumulated: bool = True,
+) -> torch.Tensor | None:
     """Append stereo audio latent [1, 32, 2, T] onto accumulated with a short linear seam blend."""
     if accumulated is None or next_audio is None:
         return None
-    acc = validate_audio_latent(accumulated, "Accumulated audio latent").detach().cpu().float()
-    nxt = validate_audio_latent(next_audio, "Next audio latent").detach().cpu().float()
+    if validate_accumulated:
+        validate_audio_latent(accumulated, "Accumulated audio latent")
+    else:
+        _validate_audio_shape(tuple(accumulated.shape), "Accumulated audio latent")
+    validate_audio_latent(next_audio, "Next audio latent")
+    acc = _to_cpu_float(accumulated)
+    nxt = _to_cpu_float(next_audio)
     ov_at = overlap_audio_t(overlap_frames)
     if nxt.shape[-1] <= ov_at:
         raise H3Error(f"Next audio latent ({nxt.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
-        return torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
-    alpha = _latent_blend_weights(blend_at, acc.device, 4)
-    mixed = acc[..., -blend_at:] * (1.0 - alpha) + nxt[..., ov_at - blend_at:ov_at] * alpha
-    return torch.cat([acc[..., :-blend_at], mixed, nxt[..., ov_at:]], dim=-1).contiguous()
+        result = torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
+    else:
+        alpha = _latent_blend_weights(blend_at, acc.device, 4)
+        mixed = acc[..., -blend_at:] * (1.0 - alpha) + nxt[..., ov_at - blend_at:ov_at] * alpha
+        result = torch.cat([acc[..., :-blend_at], mixed, nxt[..., ov_at:]], dim=-1).contiguous()
+    if validate_accumulated or _is_finite_verified(accumulated):
+        _mark_finite_verified(result)
+    return result
 
 
-def blend_video_latent_prepend(prev_latent: torch.Tensor, accumulated: torch.Tensor,
-                               overlap_frames: int) -> torch.Tensor:
+def blend_video_latent_prepend(
+    prev_latent: torch.Tensor,
+    accumulated: torch.Tensor,
+    overlap_frames: int,
+    *,
+    validate_accumulated: bool = True,
+) -> torch.Tensor:
     """Prepend prev_latent [1, 24, T, H, W] before accumulated, keeping 5K + 2 phase alignment."""
-    prev = validate_video_latent(prev_latent, "Previous video latent").detach().cpu().float()
-    acc = validate_video_latent(accumulated, "Accumulated video latent").detach().cpu().float()
+    validate_video_latent(prev_latent, "Previous video latent")
+    if validate_accumulated:
+        validate_video_latent(accumulated, "Accumulated video latent")
+    else:
+        _validate_video_shape(tuple(accumulated.shape), "Accumulated video latent")
+    prev = _to_cpu_float(prev_latent)
+    acc = _to_cpu_float(accumulated)
     if prev.shape[3:] != acc.shape[3:]:
         raise H3Error(
             f"Cannot stitch video latents with mismatched spatial sizes: {tuple(prev.shape[3:])} vs {tuple(acc.shape[3:])}."
@@ -1147,51 +1272,92 @@ def blend_video_latent_prepend(prev_latent: torch.Tensor, accumulated: torch.Ten
     blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, prev.device, 5)
     mixed = prev[:, :, ov_start:ov_start + blend_lat] * (1.0 - alpha) + acc[:, :, :blend_lat] * alpha
-    return torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
+    result = torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
+    if validate_accumulated or _is_finite_verified(accumulated):
+        _mark_finite_verified(result)
+    return result
 
 
-def blend_audio_latent_prepend(prev_audio: torch.Tensor | None, accumulated: torch.Tensor | None,
-                               overlap_frames: int) -> torch.Tensor | None:
+def blend_audio_latent_prepend(
+    prev_audio: torch.Tensor | None,
+    accumulated: torch.Tensor | None,
+    overlap_frames: int,
+    *,
+    validate_accumulated: bool = True,
+) -> torch.Tensor | None:
     """Prepend stereo audio latent [1, 32, 2, T] before accumulated with a short linear seam blend."""
     if prev_audio is None or accumulated is None:
         return None
-    prev = validate_audio_latent(prev_audio, "Previous audio latent").detach().cpu().float()
-    acc = validate_audio_latent(accumulated, "Accumulated audio latent").detach().cpu().float()
+    validate_audio_latent(prev_audio, "Previous audio latent")
+    if validate_accumulated:
+        validate_audio_latent(accumulated, "Accumulated audio latent")
+    else:
+        _validate_audio_shape(tuple(accumulated.shape), "Accumulated audio latent")
+    prev = _to_cpu_float(prev_audio)
+    acc = _to_cpu_float(accumulated)
     ov_at = overlap_audio_t(overlap_frames)
     if prev.shape[-1] <= ov_at:
         raise H3Error(f"Previous audio latent ({prev.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     ov_start = prev.shape[-1] - ov_at
     blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
-        return torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
-    alpha = _latent_blend_weights(blend_at, prev.device, 4)
-    mixed = prev[..., ov_start:ov_start + blend_at] * (1.0 - alpha) + acc[..., :blend_at] * alpha
-    return torch.cat([prev[..., :ov_start], mixed, acc[..., blend_at:]], dim=-1).contiguous()
+        result = torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
+    else:
+        alpha = _latent_blend_weights(blend_at, prev.device, 4)
+        mixed = prev[..., ov_start:ov_start + blend_at] * (1.0 - alpha) + acc[..., :blend_at] * alpha
+        result = torch.cat([prev[..., :ov_start], mixed, acc[..., blend_at:]], dim=-1).contiguous()
+    if validate_accumulated or _is_finite_verified(accumulated):
+        _mark_finite_verified(result)
+    return result
 
 
-def append_latent_window(acc_v: torch.Tensor | None, acc_a: torch.Tensor | None,
-                         next_v: torch.Tensor, next_a: torch.Tensor | None, *,
-                         overlap_frames: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+def append_latent_window(
+    acc_v: torch.Tensor | None,
+    acc_a: torch.Tensor | None,
+    next_v: torch.Tensor,
+    next_a: torch.Tensor | None,
+    *,
+    overlap_frames: int,
+    validate_accumulated: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Append a video/audio latent window onto an accumulated full-clip latent."""
     if acc_v is None:
-        return next_v.detach().cpu().float().contiguous(), (
-            next_a.detach().cpu().float().contiguous() if next_a is not None else None
-        )
-    video = blend_video_latent_append(acc_v, next_v, overlap_frames)
-    audio = blend_audio_latent_append(acc_a, next_a, overlap_frames)
+        validate_video_latent(next_v, "Next video latent")
+        out_v = _to_cpu_float(next_v).contiguous()
+        _mark_finite_verified(out_v)
+        out_a = None
+        if next_a is not None:
+            validate_audio_latent(next_a, "Next audio latent")
+            out_a = _to_cpu_float(next_a).contiguous()
+            _mark_finite_verified(out_a)
+        return out_v, out_a
+    video = blend_video_latent_append(acc_v, next_v, overlap_frames, validate_accumulated=validate_accumulated)
+    audio = blend_audio_latent_append(acc_a, next_a, overlap_frames, validate_accumulated=validate_accumulated)
     return video, audio
 
 
-def prepend_latent_window(acc_v: torch.Tensor | None, acc_a: torch.Tensor | None,
-                          prev_v: torch.Tensor, prev_a: torch.Tensor | None, *,
-                          overlap_frames: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+def prepend_latent_window(
+    acc_v: torch.Tensor | None,
+    acc_a: torch.Tensor | None,
+    prev_v: torch.Tensor,
+    prev_a: torch.Tensor | None,
+    *,
+    overlap_frames: int,
+    validate_accumulated: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Prepend an earlier video/audio latent window before an accumulated full-clip latent."""
     if acc_v is None:
-        return prev_v.detach().cpu().float().contiguous(), (
-            prev_a.detach().cpu().float().contiguous() if prev_a is not None else None
-        )
-    video = blend_video_latent_prepend(prev_v, acc_v, overlap_frames)
-    audio = blend_audio_latent_prepend(prev_a, acc_a, overlap_frames)
+        validate_video_latent(prev_v, "Previous video latent")
+        out_v = _to_cpu_float(prev_v).contiguous()
+        _mark_finite_verified(out_v)
+        out_a = None
+        if prev_a is not None:
+            validate_audio_latent(prev_a, "Previous audio latent")
+            out_a = _to_cpu_float(prev_a).contiguous()
+            _mark_finite_verified(out_a)
+        return out_v, out_a
+    video = blend_video_latent_prepend(prev_v, acc_v, overlap_frames, validate_accumulated=validate_accumulated)
+    audio = blend_audio_latent_prepend(prev_a, acc_a, overlap_frames, validate_accumulated=validate_accumulated)
     return video, audio
 
 
@@ -1238,19 +1404,28 @@ def stitch_latent_and_specs(
     *,
     overlap_frames: int,
     prepend: bool = False,
+    validate_accumulated: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[dict]]:
     """Combine two overlapping video/audio latents and align their window_specs metadata."""
     acc_list = [dict(item) for item in acc_specs]
     other_list = [dict(item) for item in other_specs]
     if prepend:
-        video, audio = prepend_latent_window(acc_v, acc_a, other_v, other_a, overlap_frames=overlap_frames)
+        video, audio = prepend_latent_window(
+            acc_v, acc_a, other_v, other_a,
+            overlap_frames=overlap_frames,
+            validate_accumulated=validate_accumulated,
+        )
         # Derive delta from the stitched tensor in case prepend_latent_window clamped overlap.
         delta = int(video.shape[2]) - int(acc_v.shape[2])
         shifted = shift_window_specs(acc_list, delta)
         if shifted:
             shifted[0]["overlap_frames"] = int(overlap_frames)
         return video, audio, other_list + shifted
-    video, audio = append_latent_window(acc_v, acc_a, other_v, other_a, overlap_frames=overlap_frames)
+    video, audio = append_latent_window(
+        acc_v, acc_a, other_v, other_a,
+        overlap_frames=overlap_frames,
+        validate_accumulated=validate_accumulated,
+    )
     delta = int(video.shape[2]) - int(other_v.shape[2])
     shifted = shift_window_specs(other_list, delta)
     if shifted:

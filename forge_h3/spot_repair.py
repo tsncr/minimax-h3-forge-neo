@@ -384,6 +384,92 @@ def _parse_keyframes(keyframes_map: dict | None, width: int, height: int) -> lis
     return sorted(parsed.items(), key=lambda item: item[0])
 
 
+def iter_mask_frames(
+    keyframes_map: dict | None,
+    total_frames: int,
+    width: int,
+    height: int,
+    *,
+    in_frame: int,
+    out_frame: int,
+    grow_px: int = 0,
+    feather_px: int = 0,
+    temporal_fade: int = 0,
+    invert: bool = False,
+):
+    """Yield `(frame_idx, mask_hw_float32)` ONLY for active frames inside `[in_frame, out_frame]`.
+
+    Materializes at most one refined `[H, W]` frame at a time instead of a full `[T, H, W]` volume.
+    Yielded arrays must be treated as read-only by callers because static keyframes may be reused.
+    """
+    t_total = max(0, int(total_frames))
+    h = max(1, int(height))
+    w = max(1, int(width))
+    if t_total == 0:
+        return
+
+    lo = max(0, min(t_total - 1, int(in_frame)))
+    hi = max(0, min(t_total - 1, int(out_frame)))
+    if hi < lo:
+        return
+
+    keyframes = _parse_keyframes(keyframes_map, w, h)
+    if not keyframes:
+        if invert:
+            base = apply_spatial_refinement(
+                np.zeros((h, w), dtype=np.float32), grow_px=0, feather_px=0, invert=True
+            )
+            for f in range(lo, hi + 1):
+                yield f, base
+        return
+
+    fade = max(0, int(temporal_fade or 0))
+    span_len = hi - lo + 1
+    if len(keyframes) == 1:
+        refined = apply_spatial_refinement(
+            keyframes[0][1], grow_px=grow_px, feather_px=feather_px, invert=invert
+        )
+        for f in range(lo, hi + 1):
+            weight = _temporal_fade_weight(f, lo, hi, fade, span_len)
+            if weight > 0.0:
+                yield f, (refined if weight == 1.0 else (refined * weight))
+        return
+
+    kf_indices = [idx for idx, _ in keyframes]
+    first_refined: np.ndarray | None = None
+    last_refined: np.ndarray | None = None
+    for f in range(lo, hi + 1):
+        weight = _temporal_fade_weight(f, lo, hi, fade, span_len)
+        if weight <= 0.0:
+            continue
+        if f <= kf_indices[0]:
+            if first_refined is None:
+                first_refined = apply_spatial_refinement(
+                    keyframes[0][1], grow_px=grow_px, feather_px=feather_px, invert=invert
+                )
+            refined = first_refined
+        elif f >= kf_indices[-1]:
+            if last_refined is None:
+                last_refined = apply_spatial_refinement(
+                    keyframes[-1][1], grow_px=grow_px, feather_px=feather_px, invert=invert
+                )
+            refined = last_refined
+        else:
+            raw_m = keyframes[-1][1]
+            for pos in range(len(keyframes) - 1):
+                i0, m0 = keyframes[pos]
+                i1, m1 = keyframes[pos + 1]
+                if i0 <= f <= i1:
+                    if i1 == i0:
+                        raw_m = m0
+                    else:
+                        alpha = (f - i0) / float(i1 - i0)
+                        raw_m = _morph_blend_masks(m0, m1, alpha)
+                    break
+            refined = apply_spatial_refinement(raw_m, grow_px=grow_px, feather_px=feather_px, invert=invert)
+        yield f, (refined if weight == 1.0 else (refined * weight))
+
+
 def interpolate_mask_sequence(
     keyframes_map: dict | None,
     total_frames: int,
@@ -404,52 +490,19 @@ def interpolate_mask_sequence(
     seq = np.zeros((t_total, h, w), dtype=np.float32)
     if t_total == 0:
         return seq
-
-    lo = max(0, min(t_total - 1, int(in_frame)))
-    hi = max(0, min(t_total - 1, int(out_frame)))
-    if hi < lo:
-        return seq
-
-    keyframes = _parse_keyframes(keyframes_map, w, h)
-    if not keyframes:
-        if invert:
-            base = apply_spatial_refinement(np.zeros((h, w), dtype=np.float32), grow_px=0, feather_px=0, invert=True)
-            seq[lo : hi + 1] = base
-        return seq
-
-    # Pre-refine single keyframe fast path, or refine interpolated masks when multiple exist.
-    fade = max(0, int(temporal_fade or 0))
-    span_len = hi - lo + 1
-    if len(keyframes) == 1:
-        refined = apply_spatial_refinement(keyframes[0][1], grow_px=grow_px, feather_px=feather_px, invert=invert)
-        for f in range(lo, hi + 1):
-            weight = _temporal_fade_weight(f, lo, hi, fade, span_len)
-            if weight > 0.0:
-                seq[f] = refined * weight
-        return seq
-
-    kf_indices = [idx for idx, _ in keyframes]
-    for f in range(lo, hi + 1):
-        if f <= kf_indices[0]:
-            raw_m = keyframes[0][1]
-        elif f >= kf_indices[-1]:
-            raw_m = keyframes[-1][1]
-        else:
-            raw_m = keyframes[-1][1]
-            for pos in range(len(keyframes) - 1):
-                i0, m0 = keyframes[pos]
-                i1, m1 = keyframes[pos + 1]
-                if i0 <= f <= i1:
-                    if i1 == i0:
-                        raw_m = m0
-                    else:
-                        alpha = (f - i0) / float(i1 - i0)
-                        raw_m = _morph_blend_masks(m0, m1, alpha)
-                    break
-        refined = apply_spatial_refinement(raw_m, grow_px=grow_px, feather_px=feather_px, invert=invert)
-        weight = _temporal_fade_weight(f, lo, hi, fade, span_len)
-        if weight > 0.0:
-            seq[f] = refined * weight
+    for f, mask_hw in iter_mask_frames(
+        keyframes_map,
+        t_total,
+        w,
+        h,
+        in_frame=in_frame,
+        out_frame=out_frame,
+        grow_px=grow_px,
+        feather_px=feather_px,
+        temporal_fade=temporal_fade,
+        invert=invert,
+    ):
+        seq[f] = mask_hw
     return seq
 
 
@@ -473,6 +526,140 @@ def compute_mask_area_pct(pixel_masks_thw: np.ndarray, in_frame: int, out_frame:
     return float((window > 0.05).mean() * 100.0)
 
 
+def compute_mask_area_pct_from_keyframes(
+    keyframes_map: dict | None,
+    total_frames: int,
+    width: int,
+    height: int,
+    *,
+    in_frame: int,
+    out_frame: int,
+    grow_px: int = 0,
+    feather_px: int = 0,
+    temporal_fade: int = 0,
+    invert: bool = False,
+) -> float:
+    """Streaming equivalent of `compute_mask_area_pct` without allocating a `[T, H, W]` buffer."""
+    t_total = max(0, int(total_frames))
+    if t_total == 0:
+        return 0.0
+    lo = max(0, min(t_total - 1, int(in_frame)))
+    hi = max(lo, min(t_total - 1, int(out_frame)))
+    span = hi - lo + 1
+    if span <= 0:
+        return 0.0
+    acc = 0.0
+    for f, mask_hw in iter_mask_frames(
+        keyframes_map,
+        t_total,
+        width,
+        height,
+        in_frame=in_frame,
+        out_frame=out_frame,
+        grow_px=grow_px,
+        feather_px=feather_px,
+        temporal_fade=temporal_fade,
+        invert=invert,
+    ):
+        if lo <= f <= hi:
+            acc += float((mask_hw > 0.05).mean())
+    return float(acc / float(span) * 100.0)
+
+
+def _downsample_frame_to_latent(mask_hw: np.ndarray, lh: int, lw: int) -> torch.Tensor:
+    """Downsample a single `[H, W]` float32 mask to `[lh, lw]` via area pooling."""
+    t_frame = torch.from_numpy(np.asarray(mask_hw, dtype=np.float32)).clamp(0.0, 1.0)
+    if t_frame.shape[0] != lh or t_frame.shape[1] != lw:
+        t_frame = F.interpolate(t_frame.unsqueeze(0).unsqueeze(0), size=(lh, lw), mode="area")[0, 0]
+    return t_frame
+
+
+def compile_latent_mask_from_keyframes(
+    keyframes_map: dict | None,
+    total_frames: int,
+    width: int,
+    height: int,
+    latent_t: int,
+    lat_h: int,
+    lat_w: int,
+    *,
+    in_frame: int,
+    out_frame: int,
+    grow_px: int = 0,
+    feather_px: int = 0,
+    temporal_fade: int = 0,
+    invert: bool = False,
+) -> torch.Tensor:
+    """Stream keyframe masks directly onto `[1, 1, latent_t, lat_h, lat_w]` without materializing `[T, H, W]`.
+
+    Peak RAM stays bounded to a single `[H, W]` pixel mask plus the tiny `[1, 1, latent_t, lat_h, lat_w]`
+    output (< 20 MiB at 2K), with numerical parity to `compile_latent_mask(interpolate_mask_sequence(...))`.
+    """
+    lt = max(1, int(latent_t))
+    lh = max(1, int(lat_h))
+    lw = max(1, int(lat_w))
+    t_total = max(0, int(total_frames))
+    out = torch.zeros((1, 1, lt, lh, lw), dtype=torch.float32)
+    if t_total == 0:
+        return out
+
+    spans = temporal_desmear.token_frame_spans(lt)
+    frame_to_tok: dict[int, int] = {}
+    span_counts: list[int] = [0] * lt
+    for tok_idx, (f_start, f_end) in enumerate(spans):
+        if f_start >= t_total:
+            continue
+        hi = min(t_total - 1, f_end)
+        if hi < f_start:
+            continue
+        span_counts[tok_idx] = hi - f_start + 1
+        for f in range(f_start, hi + 1):
+            frame_to_tok[f] = tok_idx
+
+    if not frame_to_tok:
+        return out
+
+    tok_active = [False] * lt
+    # Fast cache: hold a live reference so CPython cannot reuse the object's address across frames.
+    last_src_ref: np.ndarray | None = None
+    last_src_lat: torch.Tensor | None = None
+    for f, mask_hw in iter_mask_frames(
+        keyframes_map,
+        t_total,
+        width,
+        height,
+        in_frame=in_frame,
+        out_frame=out_frame,
+        grow_px=grow_px,
+        feather_px=feather_px,
+        temporal_fade=temporal_fade,
+        invert=invert,
+    ):
+        tok_idx = frame_to_tok.get(f)
+        if tok_idx is None:
+            continue
+        if mask_hw is last_src_ref and last_src_lat is not None:
+            lat_frame = last_src_lat
+        else:
+            if float(mask_hw.max()) <= 0.0:
+                continue
+            lat_frame = _downsample_frame_to_latent(mask_hw, lh, lw)
+            last_src_ref = mask_hw
+            last_src_lat = lat_frame
+        if float(lat_frame.max()) <= 0.0:
+            continue
+        out[0, 0, tok_idx].add_(lat_frame)
+        tok_active[tok_idx] = True
+
+    for tok_idx, is_active in enumerate(tok_active):
+        if not is_active:
+            continue
+        denom = float(span_counts[tok_idx])
+        if denom > 0.0:
+            out[0, 0, tok_idx].div_(denom).clamp_(0.0, 1.0)
+    return out
+
+
 def compile_latent_mask(
     pixel_masks_thw: np.ndarray,
     latent_t: int,
@@ -487,17 +674,11 @@ def compile_latent_mask(
     lt = max(1, int(latent_t))
     lh = max(1, int(lat_h))
     lw = max(1, int(lat_w))
-    arr = np.asarray(pixel_masks_thw, dtype=np.float32)
+    arr = np.asarray(pixel_masks_thw)
     if arr.ndim != 3 or arr.shape[0] == 0:
         return torch.zeros((1, 1, lt, lh, lw), dtype=torch.float32)
 
     t_pix = arr.shape[0]
-    t_tensor = torch.from_numpy(np.clip(arr, 0.0, 1.0)).unsqueeze(1)  # [T, 1, H, W]
-    if t_tensor.shape[-2] != lh or t_tensor.shape[-1] != lw:
-        spatial = F.interpolate(t_tensor, size=(lh, lw), mode="area")
-    else:
-        spatial = t_tensor
-
     spans = temporal_desmear.token_frame_spans(lt)
     out = torch.zeros((1, 1, lt, lh, lw), dtype=torch.float32)
     for tok_idx, (f_start, f_end) in enumerate(spans):
@@ -507,11 +688,16 @@ def compile_latent_mask(
         hi = min(t_pix - 1, f_end)
         if hi < f_start:
             continue
-        chunk = spatial[f_start : hi + 1]  # [span, 1, lh, lw]
-        if float(chunk.max()) <= 0.0:
+        chunk_np = arr[f_start : hi + 1]
+        if float(chunk_np.max()) <= 0.0:
             # Wholly outside active [in_frame, out_frame] -> exact 0.0!
             continue
-        out[0, 0, tok_idx] = chunk.mean(dim=0)[0].clamp(0.0, 1.0)
+        chunk_t = torch.from_numpy(np.asarray(chunk_np, dtype=np.float32)).clamp(0.0, 1.0).unsqueeze(1)
+        if chunk_t.shape[-2] != lh or chunk_t.shape[-1] != lw:
+            chunk_t = F.interpolate(chunk_t, size=(lh, lw), mode="area")
+        if float(chunk_t.max()) <= 0.0:
+            continue
+        out[0, 0, tok_idx] = chunk_t.mean(dim=0)[0].clamp(0.0, 1.0)
     return out
 
 
@@ -818,17 +1004,22 @@ def run_spot_repair(
     spec = job.spec
     courtesy_offload_sam3()
 
-    src_v = state.video_latent.detach().cpu().float().clone()
+    repaired_v = state.video_latent.detach().cpu().float().clone()
     src_a = state.audio_latent.detach().cpu().float().clone() if state.audio_latent is not None else None
-    total_lat_t = int(src_v.shape[2])
-    lat_h = int(src_v.shape[3])
-    lat_w = int(src_v.shape[4])
+    state.video_latent = None
+    state.audio_latent = None
+    total_lat_t = int(repaired_v.shape[2])
+    lat_h = int(repaired_v.shape[3])
+    lat_w = int(repaired_v.shape[4])
 
-    pixel_masks = interpolate_mask_sequence(
+    latent_mask = compile_latent_mask_from_keyframes(
         spec.keyframes_b64,
         state.frames,
         state.width,
         state.height,
+        total_lat_t,
+        lat_h,
+        lat_w,
         in_frame=spec.in_frame,
         out_frame=spec.out_frame,
         grow_px=spec.grow_px,
@@ -836,12 +1027,10 @@ def run_spot_repair(
         temporal_fade=spec.temporal_fade,
         invert=spec.invert,
     )
-    latent_mask = compile_latent_mask(pixel_masks, total_lat_t, lat_h, lat_w)
     windows = _plan_repair_windows(
         latent_mask, total_lat_t, state.width, state.height, max_lat_override=max_lat_override
     )
 
-    repaired_v = src_v.clone()
     runner = sampler_runner or _run_masked_spot_repair_segment
     seed = int(getattr(p, "seeds", [state.seed])[0]) if p is not None else int(state.seed)
 
@@ -873,6 +1062,7 @@ def run_spot_repair(
         # Guarantee bit-exact identity wherever seg_m == 0.
         out_seg = torch.where(seg_m > 0, blended, seg_v)
         repaired_v[:, :, start_lat:end_lat] = out_seg
+        seg_v = seg_m = seg_a = refined_v = refined_cpu = blended = out_seg = None
 
     ckpt_path = Path(job.source_path)
     out_dir = Path(output_dir).resolve() if output_dir else ckpt_path.resolve().parent
@@ -1012,22 +1202,101 @@ def _find_ffmpeg_exe(ffmpeg: str = "") -> str:
     return shutil.which("ffmpeg") or ""
 
 
+class _MaskSequenceStream:
+    """Lazy `[T, H, W]` uint8 mask frame producer that materializes at most one frame at a time."""
+
+    def __init__(
+        self,
+        keyframes_map: dict | None,
+        total_frames: int,
+        width: int,
+        height: int,
+        *,
+        in_frame: int,
+        out_frame: int,
+        grow_px: int = 0,
+        feather_px: int = 0,
+        temporal_fade: int = 0,
+        invert: bool = False,
+    ) -> None:
+        self.total_frames = max(0, int(total_frames))
+        self.height = max(1, int(height))
+        self.width = max(1, int(width))
+        self.shape = (self.total_frames, self.height, self.width)
+        self.ndim = 3
+        self._kwargs = {
+            "keyframes_map": keyframes_map,
+            "total_frames": self.total_frames,
+            "width": self.width,
+            "height": self.height,
+            "in_frame": in_frame,
+            "out_frame": out_frame,
+            "grow_px": grow_px,
+            "feather_px": feather_px,
+            "temporal_fade": temporal_fade,
+            "invert": invert,
+        }
+
+    def iter_uint8_frames(self):
+        zeros_u8 = np.zeros((self.height, self.width), dtype=np.uint8)
+        active_iter = iter_mask_frames(**self._kwargs)
+        next_active = next(active_iter, None)
+        last_src_ref: np.ndarray | None = None
+        last_u8: np.ndarray | None = None
+        for f in range(self.total_frames):
+            if next_active is not None and next_active[0] == f:
+                mask_hw = next_active[1]
+                if mask_hw is last_src_ref and last_u8 is not None:
+                    frame_u8 = last_u8
+                else:
+                    frame_u8 = _mask_hw_to_uint8(mask_hw)
+                    last_src_ref = mask_hw
+                    last_u8 = frame_u8
+                next_active = next(active_iter, None)
+                yield frame_u8
+            else:
+                yield zeros_u8
+
+
+def _mask_hw_to_uint8(mask_hw: np.ndarray) -> np.ndarray:
+    arr = np.asarray(mask_hw)
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr)
+    f32 = arr.astype(np.float32, copy=True)
+    np.clip(f32, 0.0, 1.0, out=f32)
+    f32 *= 255.0
+    np.rint(f32, out=f32)
+    return np.ascontiguousarray(f32.astype(np.uint8))
+
+
+def _iter_uint8_mask_frames(frames_source):
+    if isinstance(frames_source, _MaskSequenceStream):
+        yield from frames_source.iter_uint8_frames()
+        return
+    arr = np.asarray(frames_source)
+    for i in range(arr.shape[0]):
+        yield _mask_hw_to_uint8(arr[i])
+
+
 def export_mask_video(
-    pixel_masks_thw: np.ndarray,
+    pixel_masks_thw: np.ndarray | _MaskSequenceStream,
     output_path: str | Path,
     *,
     fps: int = DEFAULT_FPS,
     ffmpeg: str = "",
 ) -> str:
-    """Atomically write `[T, H, W]` masks (`[0, 1]` float or uint8) as an RGB H.264 MP4."""
-    arr = np.asarray(pixel_masks_thw)
-    if arr.ndim != 3 or arr.shape[0] == 0:
-        raise H3Error("Mask video export requires a non-empty [T, H, W] array.")
-    if arr.dtype != np.uint8:
-        frames_u8 = np.clip(arr.astype(np.float32) * 255.0, 0.0, 255.0).round().astype(np.uint8)
+    """Atomically write `[T, H, W]` masks (`[0, 1]` float or uint8) as an H.264 MP4 via streaming gray pipe."""
+    if isinstance(pixel_masks_thw, _MaskSequenceStream):
+        t_count, h, w = pixel_masks_thw.shape
+        if t_count == 0:
+            raise H3Error("Mask video export requires a non-empty [T, H, W] array.")
+        source = pixel_masks_thw
     else:
-        frames_u8 = arr
-    _t_count, h, w = frames_u8.shape
+        arr = np.asarray(pixel_masks_thw)
+        if arr.ndim != 3 or arr.shape[0] == 0:
+            raise H3Error("Mask video export requires a non-empty [T, H, W] array.")
+        _t_count, h, w = arr.shape
+        source = arr
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fps_val = max(1, int(fps or DEFAULT_FPS))
@@ -1038,9 +1307,9 @@ def export_mask_video(
     try:
         ff_exe = _find_ffmpeg_exe(ffmpeg)
         if ff_exe:
-            _write_mask_mp4_ffmpeg(frames_u8, tmp_path, w=w, h=h, fps=fps_val, ffmpeg=ff_exe)
+            _write_mask_mp4_ffmpeg(source, tmp_path, w=w, h=h, fps=fps_val, ffmpeg=ff_exe)
         else:
-            _write_mask_mp4_pyav(frames_u8, tmp_path, w=w, h=h, fps=fps_val)
+            _write_mask_mp4_pyav(source, tmp_path, w=w, h=h, fps=fps_val)
         os.replace(tmp_path, out_path)
         return str(out_path)
     except H3Error:
@@ -1051,10 +1320,20 @@ def export_mask_video(
         raise H3Error(f"Failed to export mask MP4 ({exc.__class__.__name__}).") from exc
 
 
-def _write_mask_mp4_ffmpeg(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: int, fps: int, ffmpeg: str) -> None:
-    rgb = np.repeat(frames_u8[..., None], 3, axis=-1)
+def _write_mask_mp4_ffmpeg(
+    frames_u8: np.ndarray | _MaskSequenceStream,
+    tmp_path: Path,
+    *,
+    w: int,
+    h: int,
+    fps: int,
+    ffmpeg: str,
+) -> None:
     cmd = [
         ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-y",
         "-f",
         "rawvideo",
@@ -1063,11 +1342,11 @@ def _write_mask_mp4_ffmpeg(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: 
         "-s",
         f"{w}x{h}",
         "-pix_fmt",
-        "rgb24",
+        "gray",
         "-r",
         str(fps),
         "-i",
-        "-",
+        "pipe:0",
     ]
     if w % 2 or h % 2:
         # H.264 yuv420p requires even dimensions; pad by 1px only if odd.
@@ -1075,18 +1354,61 @@ def _write_mask_mp4_ffmpeg(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: 
     cmd += [
         "-c:v",
         "libx264",
+        "-preset",
+        "fast",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
         str(tmp_path),
     ]
-    proc = subprocess.run(cmd, input=rgb.tobytes(), capture_output=True, check=False)
-    if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+    fd_log, log_name = tempfile.mkstemp(prefix=".h3_mask_log_", suffix=".txt", dir=str(tmp_path.parent))
+    os.close(fd_log)
+    log_path = Path(log_name)
+    proc = None
+    try:
+        with open(log_path, "wb") as log_file:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=log_file,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert proc.stdin is not None
+            try:
+                for frame_u8 in _iter_uint8_mask_frames(frames_u8):
+                    proc.stdin.write(memoryview(frame_u8).cast("B"))
+                proc.stdin.close()
+                proc.wait(timeout=600)
+            except BrokenPipeError:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.wait(timeout=30)
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                raise
+    finally:
+        log_path.unlink(missing_ok=True)
+    if proc is None or proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
         raise H3Error("FFmpeg failed to encode mask MP4.")
 
 
-def _write_mask_mp4_pyav(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: int, fps: int) -> None:
+def _write_mask_mp4_pyav(
+    frames_u8: np.ndarray | _MaskSequenceStream,
+    tmp_path: Path,
+    *,
+    w: int,
+    h: int,
+    fps: int,
+) -> None:
     try:
         import av
     except ImportError as exc:
@@ -1100,8 +1422,7 @@ def _write_mask_mp4_pyav(frames_u8: np.ndarray, tmp_path: Path, *, w: int, h: in
         stream.width = enc_w
         stream.height = enc_h
         stream.pix_fmt = "yuv420p"
-        for i in range(frames_u8.shape[0]):
-            gray = frames_u8[i]
+        for gray in _iter_uint8_mask_frames(frames_u8):
             if enc_w != w or enc_h != h:
                 padded = np.zeros((enc_h, enc_w), dtype=np.uint8)
                 padded[:h, :w] = gray
@@ -1643,7 +1964,7 @@ def inspect_latent_info(path_or_file, *, tab: str = "txt2img", allowed_roots=())
 def prepare_repair_job(path_or_file, spec: SpotRepairSpec, *, tab: str) -> ArmedSpotRepairJob:
     """Validate and arm an in-place 3D latent spot-repair job."""
     summary = extend.inspect_checkpoint(path_or_file)
-    pixel_masks = interpolate_mask_sequence(
+    area_pct = compute_mask_area_pct_from_keyframes(
         spec.keyframes_b64,
         summary.frames,
         summary.width,
@@ -1655,7 +1976,6 @@ def prepare_repair_job(path_or_file, spec: SpotRepairSpec, *, tab: str) -> Armed
         temporal_fade=spec.temporal_fade,
         invert=spec.invert,
     )
-    area_pct = compute_mask_area_pct(pixel_masks, spec.in_frame, spec.out_frame)
     job = ArmedSpotRepairJob(
         tab=normalize_tab(tab),
         source_path=str(Path(str(path_or_file)).resolve()),
@@ -1690,7 +2010,7 @@ def prepare_bridge_bg_lock_job(
         ffmpeg=ffmpeg,
         relative_paths=relative_paths,
     )
-    pixel_masks = interpolate_mask_sequence(
+    area_pct = compute_mask_area_pct_from_keyframes(
         spec.keyframes_b64,
         summary.frames,
         summary.width,
@@ -1702,7 +2022,6 @@ def prepare_bridge_bg_lock_job(
         temporal_fade=spec.temporal_fade,
         invert=spec.invert,
     )
-    area_pct = compute_mask_area_pct(pixel_masks, spec.in_frame, spec.out_frame)
     job = ArmedSpotRepairJob(
         tab=normalize_tab(tab),
         source_path=str(Path(str(path_or_file)).resolve()),
@@ -1730,7 +2049,7 @@ def prepare_controlnet_job(
     """Export mask MP4 for Fun ControlNet Union v2 inpainting and arm metadata job."""
     summary = extend.inspect_checkpoint(path_or_file)
     ckpt = Path(str(path_or_file)).resolve()
-    pixel_masks = interpolate_mask_sequence(
+    area_pct = compute_mask_area_pct_from_keyframes(
         spec.keyframes_b64,
         summary.frames,
         summary.width,
@@ -1742,7 +2061,18 @@ def prepare_controlnet_job(
         temporal_fade=spec.temporal_fade,
         invert=spec.invert,
     )
-    area_pct = compute_mask_area_pct(pixel_masks, spec.in_frame, spec.out_frame)
+    mask_stream = _MaskSequenceStream(
+        spec.keyframes_b64,
+        summary.frames,
+        summary.width,
+        summary.height,
+        in_frame=spec.in_frame,
+        out_frame=spec.out_frame,
+        grow_px=spec.grow_px,
+        feather_px=spec.feather_px,
+        temporal_fade=spec.temporal_fade,
+        invert=spec.invert,
+    )
 
     video_path, _note = extend.resolve_previous_video(summary, allowed_roots=allowed_roots)
     if video_path is None:
@@ -1753,7 +2083,7 @@ def prepare_controlnet_job(
     stem = extend._trim_base_stem(ckpt, video_path)
     mask_ckpt, _ = extend._unique_tagged_paths(out_dir, stem, "mask", ".mp4")
     mask_mp4_path = out_dir / f"{mask_ckpt.stem}.mp4"
-    exported_mask = export_mask_video(pixel_masks, mask_mp4_path, fps=DEFAULT_FPS, ffmpeg=ffmpeg)
+    exported_mask = export_mask_video(mask_stream, mask_mp4_path, fps=DEFAULT_FPS, ffmpeg=ffmpeg)
 
     models = list_fun_controlnet_models()
     chosen_model = models[0] if models else ""

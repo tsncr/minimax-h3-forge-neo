@@ -191,6 +191,17 @@ def info_label(device: torch.device) -> str:
         return str(device)
 
 
+def _current_sigma(transformer_options: dict) -> float | None:
+    """Return host-side sigma float without triggering a GPU sync when cached."""
+    sigma = transformer_options.get("minimax_h3_sigma")
+    if sigma is not None:
+        return float(sigma)
+    sigmas = transformer_options.get("sigmas")
+    if sigmas is None:
+        return None
+    return float(sigmas.flatten()[0]) if torch.is_tensor(sigmas) else float(sigmas[0])
+
+
 class VedaRunner:
     """Per-generation Veda sparse attention dispatcher called by dit.Attention.forward."""
 
@@ -215,27 +226,27 @@ class VedaRunner:
         self.verbose = bool(settings.verbose)
 
     def _resolve_step(self, transformer_options: dict) -> int:
-        sigmas = transformer_options.get("sigmas")
         sample_sigmas = transformer_options.get("sample_sigmas")
-        if sigmas is not None and sample_sigmas is not None:
-            sigma = float(sigmas.flatten()[0]) if torch.is_tensor(sigmas) else float(sigmas[0])
-            if torch.is_tensor(sample_sigmas):
-                # Cache host-side sigma list so we don't trigger a D2H sync on every block call.
-                cache_key = (id(sample_sigmas), tuple(sample_sigmas.shape))
-                if cache_key != self._cached_sigmas_key:
-                    self._cached_sigmas_key = cache_key
-                    self._cached_sigmas_list = sample_sigmas.detach().cpu().flatten().tolist()
-                sigma_list = self._cached_sigmas_list
-            else:
-                sigma_list = list(sample_sigmas)
-            idx = veda_settings.step_index(sigma, sigma_list)
-            if idx is not None:
-                return idx
+        sigma = None
+        if sample_sigmas is not None:
+            sigma = _current_sigma(transformer_options)
+            if sigma is not None:
+                if torch.is_tensor(sample_sigmas):
+                    # Cache host-side sigma list so we don't trigger a D2H sync on every block call.
+                    cache_key = (id(sample_sigmas), tuple(sample_sigmas.shape))
+                    if cache_key != self._cached_sigmas_key:
+                        self._cached_sigmas_key = cache_key
+                        self._cached_sigmas_list = sample_sigmas.detach().cpu().flatten().tolist()
+                    sigma_list = self._cached_sigmas_list
+                else:
+                    sigma_list = list(sample_sigmas)
+                idx = veda_settings.step_index(sigma, sigma_list)
+                if idx is not None:
+                    return idx
         block_index = transformer_options.get("block_index")
         if block_index == 0 and transformer_options.get("minimax_h3_item", 0) == 0:
-            sigma = None
-            if sigmas is not None:
-                sigma = float(sigmas.flatten()[0]) if torch.is_tensor(sigmas) else float(sigmas[0])
+            if sigma is None:
+                sigma = _current_sigma(transformer_options)
             if sigma is None or sigma != self._last_sigma:
                 self._step_counter += 1
                 self._last_sigma = sigma
@@ -278,6 +289,7 @@ class VedaRunner:
             self.settings.reference,
             backend,
             device,
+            verbose=self.verbose,
         )
         if self.verbose:
             engine.enable_timing()
