@@ -47,6 +47,7 @@ class DecoupledHiresCache:
     desmear_only_latent: Any = None
     desmear_orig_audio: Any = None
     desmear_stretched_audio: Any = None
+    multidiffusion_pending: bool = False
 
     def clear(self) -> None:
         self.upscaled_source = None
@@ -57,6 +58,7 @@ class DecoupledHiresCache:
         self.desmear_only_latent = None
         self.desmear_orig_audio = None
         self.desmear_stretched_audio = None
+        self.multidiffusion_pending = False
 
 
 @dataclass

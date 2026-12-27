@@ -217,7 +217,10 @@ class MiniMaxH3Model(nn.Module):
                                          generation.audio_scale)
         if generation.controls:
             payload["controls"] = generation.controls
-        options = {**transformer_options, "sample_sigmas": transformer_options.get("sampling_sigmas"),
+        sample_sigmas = getattr(generation, "sample_sigmas_override", None)
+        if sample_sigmas is None:
+            sample_sigmas = transformer_options.get("sampling_sigmas")
+        options = {**transformer_options, "sample_sigmas": sample_sigmas,
                    "_h3_dit_model": self}
         if generation.sparse is not None:
             options["minimax_h3_sparse"] = generation.sparse

@@ -237,9 +237,13 @@ def _build_decoupled_engine(*, video_vae_model=None, audio_vae_model=None, bette
         def decode_first_stage(self, samples):
             self.decode_first_stage_calls += 1
             v, a = self.generation.shapes.unpack(samples[:1].float().cpu())
-            self.generation.video_latent = v
-            pinned = getattr(self.generation, "pinned_audio", None)
-            self.generation.audio_latent = pinned if pinned is not None else a / self.generation.audio_scale
+            if getattr(self.generation, "skip_latent_capture", False):
+                self.generation.video_latent = None
+                self.generation.audio_latent = None
+            else:
+                self.generation.video_latent = v
+                pinned = getattr(self.generation, "pinned_audio", None)
+                self.generation.audio_latent = pinned if pinned is not None else a / self.generation.audio_scale
             if getattr(self.generation, "skip_video_decode", False):
                 self.generation.frames = None
                 self.generation.waveform = None
@@ -1682,7 +1686,8 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertEqual(upscale_calls[0][2], source.video_latent.shape[2])
             # Regen 2K LoRA applied ONCE across ALL 3 windows!
             self.assertEqual(len(lora_calls), 1)
-            self.assertEqual(s2_sampler.calls, 3)
+            # MultiDiffusion steps all 3 overlapping windows together across 2 Euler steps (3 * 2 = 6 calls).
+            self.assertEqual(s2_sampler.calls, 6)
             # Video VAE and Audio VAE each ran ONCE on the full stitched 22-latent (73-frame) clip!
             self.assertEqual(len(v_model.calls), 1)
             self.assertEqual(v_model.calls[0], ((1, 24, 22, 8, 8), True))
@@ -1810,7 +1815,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             with (
                 patch.dict(sys.modules, stubs),
                 patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
-                patch.object(detail, "apply_lora_to_unet", return_value=(_FakeUnet(tag="r2k"), 364)),
+                patch.object(detail, "apply_lora_to_unet", side_effect=RuntimeError("Window 1 boom")),
                 patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="cond_b"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "Window 1 boom"):

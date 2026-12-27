@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -16,9 +18,14 @@ from .video_hires_plan import (
     LatentUpscaleWindow,
     VideoHiresSettings,
     _chunk_latent_span,
+    build_stage2_sigmas,
+    can_use_multidiffusion,
+    compute_window_blend_weights,
+    detect_loaded_dit_bytes,
     max_refine_latent_frames,
     resident_video_token_budget,
     slice_source_audio_latent,
+    stage2_single_step_override,
 )
 from .video_hires_refine import (
     _accepts_kwarg,
@@ -26,11 +33,308 @@ from .video_hires_refine import (
     _build_persistent_refine_unet,
     _end_sampling,
     _extract_captured_conditioning,
+    _prepare_refine_audio,
     _reconfigure_from_latent_progress,
     _refine_video_chunked,
     _unload_upscaler,
     _upscale_or_copy,
 )
+
+
+def _run_multidiffusion_phase2(
+    p,
+    engine,
+    settings: VideoHiresSettings,
+    *,
+    windows: list[LatentUpscaleWindow],
+    prompts: list[str],
+    upscaled_source: torch.Tensor,
+    upscaled_offset: int,
+    audio_cond_source: torch.Tensor | None,
+    cond_cache: dict[tuple[str, bool, bool], object],
+    uc_cache: dict[tuple[str, bool, bool], object],
+    neg_prompt_text: str,
+    deferred_last,
+    cur_uc_default,
+    image_cond,
+    final_w: int,
+    final_h: int,
+    base_seed: int,
+    regen_unet,
+    base_unet,
+    setup_attention_fn,
+    reserve_video_fn,
+    reserve_low_rank_fn,
+    init_dev,
+    init_dtype,
+):
+    """Step all overlapping From-latent windows together per Euler sigma with cosine-feathered velocity blending."""
+    from modules import sd_samplers
+
+    from . import continuation_runner, temporal_desmear
+    from .native import oom_diag, oom_recovery, patches
+    from .native import progress as h3_progress
+    from .native.veda import bridge as veda_bridge
+
+    def _bind_generation(gen) -> None:
+        if hasattr(engine, "set_generation"):
+            engine.set_generation(gen)
+        else:
+            temporal_desmear.restore_engine_generation(engine, gen)
+
+    total_lat = int(upscaled_source.shape[2])
+    weights = compute_window_blend_weights(windows, upscaled_offset, total_lat)
+    prev_unet = engine.forge_objects.unet
+    prev_shift_v = getattr(engine, "video_shift", 12.0)
+    prev_shift_a = getattr(engine, "audio_shift", 3.0)
+    win_states: list[SimpleNamespace] = []
+    was_interrupted = False
+    full_video_latent: torch.Tensor | None = None
+    last_video_latent: torch.Tensor | None = None
+    last_audio_latent: torch.Tensor | None = None
+    refined_specs: list[dict] = []
+    completed = 0
+    last_seed = base_seed
+
+    saved_first = engine.first_frame
+    saved_last = engine.last_frame
+    saved_guide = getattr(engine, "guide", None)
+    saved_guide_latents = engine.guide_latents
+
+    try:
+        if regen_unet is not None:
+            engine.forge_objects.unet = regen_unet
+        pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+        sigmas = build_stage2_sigmas(
+            settings.refiner,
+            settings.steps,
+            settings.strength,
+            getattr(engine, "video_shift", 12.0),
+            pdd_heads=pdd_heads,
+        )
+        s2_steps = len(sigmas)
+        full_sigmas = [float(s) for s in sigmas] + [0.0]
+        full_sigmas_t = torch.tensor(full_sigmas, dtype=torch.float32)
+
+        # Pre-build per-window Generation objects once before DiT residency (encodes any deferred_last once).
+        try:
+            for idx, win in enumerate(windows):
+                is_last = idx == len(windows) - 1
+                a = int(win.start_lat) - int(upscaled_offset)
+                b = int(win.end_lat) - int(upscaled_offset)
+                win_seed = int(win.seed) if win.seed else (base_seed + idx)
+                win_prompt_text = extend.strip_lora_tags(prompts[idx])
+
+                engine.first_frame = saved_first if idx == 0 else None
+                engine.last_frame = deferred_last if is_last else None
+                continuation_runner.set_engine_guide(engine, None)
+                engine.set_guide_latents(None)
+                engine.set_capture_latents(True)
+
+                shape = engine.prepare(win.frames, final_w, final_h, win_seed)
+                gen = engine.generation
+                gen.sample_sigmas_override = full_sigmas_t
+                gen.video_denoise_mask = None
+                gen.pinned_video = None
+                win_audio = slice_source_audio_latent(audio_cond_source, win.start_lat, win.frames)
+                audio_scaled = _prepare_refine_audio(engine, win_audio, upscaled_source.dtype, settings.keep_audio)
+
+                has_first = engine.first_frame is not None
+                has_last = engine.last_frame is not None
+                cur_c = cond_cache[(win_prompt_text, has_first, has_last)]
+                cur_uc = cur_uc_default
+                if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
+                    cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc_default)
+
+                win_states.append(
+                    SimpleNamespace(
+                        win=win,
+                        prompt=prompts[idx],
+                        a=a,
+                        b=b,
+                        win_seed=win_seed,
+                        shape=shape,
+                        gen=gen,
+                        audio_scaled=audio_scaled,
+                        cur_c=cur_c,
+                        cur_uc=cur_uc,
+                        weight=weights[idx],
+                    )
+                )
+        finally:
+            engine.first_frame = saved_first
+            engine.last_frame = saved_last
+            continuation_runner.set_engine_guide(engine, saved_guide)
+            engine.set_guide_latents(saved_guide_latents)
+
+        # Configure attention and UNet VRAM reserve once using the largest window.
+        largest = max(win_states, key=lambda st: st.b - st.a)
+        _bind_generation(largest.gen)
+        setup_attention_fn(p)
+        shared_veda = getattr(largest.gen, "veda", None)
+        shared_sparse = getattr(largest.gen, "sparse", None)
+        for entry in win_states:
+            entry.gen.sparse = shared_sparse
+            if shared_veda is not None:
+                vtok = veda_bridge.generation_video_tokens(entry.gen)
+                entry.gen.veda = shared_veda if (vtok == 0 or vtok >= veda_bridge.MIN_VIDEO_TOKENS) else None
+            else:
+                entry.gen.veda = None
+        p_reserve = copy.copy(p)
+        if settings.refiner == REFINER_REGEN_2K:
+            p_reserve.cfg_scale = 1.0
+        p_reserve.width = final_w
+        p_reserve.height = final_h
+        if reserve_low_rank_fn is not None:
+            reserve_low_rank_fn(p_reserve)
+        reserve_video_fn(p_reserve)
+
+        # Single continuous noise field across the entire upscaled clip on CPU.
+        z_clean = upscaled_source.detach().cpu().float()
+        gen_rng = torch.Generator("cpu").manual_seed(int(base_seed))
+        full_noise = torch.randn(z_clean.shape, generator=gen_rng, dtype=torch.float32)
+        sigma_0 = full_sigmas[0]
+        z_cur = (1.0 - sigma_0) * z_clean + sigma_0 * full_noise
+        del full_noise
+        z_clean_est: torch.Tensor | None = None
+
+        print(
+            f"[MiniMax H3] From latent Phase 2 MultiDiffusion: {len(windows)} overlapping windows x "
+            f"{s2_steps} Euler steps at {final_w}x{final_h}, "
+            f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}"
+        )
+
+        n_win = len(win_states)
+        for s_idx in range(s2_steps):
+            sigma_cur = full_sigmas[s_idx]
+            sigma_next = full_sigmas[s_idx + 1]
+            z_acc = torch.zeros_like(z_cur)
+            w_acc = torch.zeros((1, 1, total_lat, 1, 1), dtype=torch.float32)
+            step_override = stage2_single_step_override(sigma_cur, sigma_next)
+
+            for idx, entry in enumerate(win_states):
+                if continuation_runner.is_interrupted():
+                    was_interrupted = True
+                    print(
+                        f"[MiniMax H3] From latent MultiDiffusion stopped at step {s_idx + 1}/{s2_steps}, "
+                        f"window {idx + 1}/{n_win}."
+                    )
+                    break
+                h3_progress.advance_job(min(n_win - 1, (s_idx * n_win + idx) // max(1, s2_steps)))
+                _bind_generation(entry.gen)
+                z_in = z_cur[:, :, entry.a : entry.b]
+                packed_in = entry.gen.shapes.pack(z_in, entry.audio_scaled).to(device=init_dev, dtype=init_dtype)
+
+                p_step = copy.copy(p)
+                if settings.refiner == REFINER_REGEN_2K:
+                    p_step.cfg_scale = 1.0
+                p_step.width = final_w
+                p_step.height = final_h
+                p_step.steps = 1
+                p_step.denoising_strength = 0.99
+                p_step.sampler_name = "Euler"
+                p_step.sampler_noise_scheduler_override = step_override
+                p_step.seeds = [entry.win_seed]
+                p_step.init_latent = packed_in
+
+                sampler = sd_samplers.create_sampler("Euler", engine)
+
+                def _re_reserve(_attempt: int, _ps=p_step) -> None:
+                    reserve_video_fn(_ps)
+
+                def _sample_one(_ps=p_step, _pk=packed_in, _s=sampler, _e=entry):
+                    if continuation_runner.is_interrupted():
+                        return None
+                    patches.begin_sampling()
+                    try:
+                        with oom_diag.phase("stage2_refine"):
+                            return _s.sample_img2img(
+                                _ps, _pk, _pk, _e.cur_c, _e.cur_uc,
+                                steps=1, image_conditioning=image_cond,
+                            )
+                    finally:
+                        _end_sampling(patches, evict_lora=False)
+
+                with h3_progress.stage(f"Step {s_idx + 1}/{s2_steps} · Win {idx + 1}/{n_win}"):
+                    step_out = oom_recovery.run_window_stage("stage2_refine", _sample_one, on_retry=_re_reserve)
+                if step_out is None or continuation_runner.is_interrupted():
+                    was_interrupted = True
+                    print(
+                        f"[MiniMax H3] From latent MultiDiffusion stopped at step {s_idx + 1}/{s2_steps}, "
+                        f"window {idx + 1}/{n_win}."
+                    )
+                    break
+
+                v_next, _ = entry.gen.shapes.unpack(step_out[:1].float())
+                if not bool(torch.isfinite(v_next.amax()) and torch.isfinite(v_next.amin())):
+                    raise H3Error(
+                        "H3 sampling produced NaN or Inf values: the video would come out black or as noise. "
+                        "Try another sampler, scheduler or attention option."
+                    )
+                z_acc[:, :, entry.a : entry.b] += v_next.detach().cpu().float() * entry.weight
+                w_acc[:, :, entry.a : entry.b] += entry.weight
+                del step_out, packed_in, v_next
+
+            if was_interrupted:
+                break
+            z_next = z_acc / w_acc.clamp(min=1e-6)
+            if sigma_next <= 1e-6:
+                z_clean_est = z_next
+            else:
+                denom = max(1e-6, sigma_cur - sigma_next)
+                z_clean_est = (sigma_cur * z_next - sigma_next * z_cur) / denom
+            z_cur = z_next
+
+        if not was_interrupted:
+            full_video_latent = z_cur.contiguous()
+            completed = len(windows)
+        elif z_clean_est is not None:
+            full_video_latent = z_clean_est.contiguous()
+            completed = len(windows)
+        else:
+            full_video_latent = None
+            completed = 0
+
+        if full_video_latent is not None:
+            refined_specs = [
+                extend.window_spec_entry(
+                    entry.a,
+                    entry.b,
+                    overlap_frames=entry.win.overlap_frames,
+                    prompt=entry.prompt,
+                    seed=entry.win_seed,
+                )
+                for entry in win_states
+            ]
+            last_entry = win_states[-1]
+            last_video_latent = full_video_latent[:, :, last_entry.a : last_entry.b].contiguous()
+            last_audio_latent = slice_source_audio_latent(
+                audio_cond_source, last_entry.win.start_lat, last_entry.win.frames
+            )
+            last_seed = last_entry.win_seed
+    finally:
+        seen_veda: set[int] = set()
+        for entry in win_states:
+            entry.gen.sample_sigmas_override = None
+            entry.gen.pinned_audio = None
+            runner = getattr(entry.gen, "veda", None)
+            if runner is not None and id(runner) not in seen_veda:
+                seen_veda.add(id(runner))
+                veda_bridge.finish_if_active(entry.gen)
+            entry.gen.veda = None
+        engine.forge_objects.unet = prev_unet
+        if hasattr(engine, "set_flow_shifts"):
+            engine.set_flow_shifts(prev_shift_v, prev_shift_a)
+
+    return (
+        full_video_latent,
+        last_video_latent,
+        last_audio_latent,
+        refined_specs,
+        completed,
+        last_seed,
+        was_interrupted,
+    )
 
 
 def _preencode_window_prompts(
@@ -800,6 +1104,7 @@ def install_from_latent_sampler(
             ensure_run_state(p).video_hires.cache.desmear_only_latent = None
             ensure_run_state(p).video_hires.cache.desmear_orig_audio = None
             ensure_run_state(p).video_hires.cache.desmear_stretched_audio = None
+            ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
             try:
                 detail.clear_lora_cache()
             except Exception:
@@ -881,6 +1186,36 @@ def install_from_latent_sampler(
                 patched_unet = _build_persistent_refine_unet(engine, settings, base_unet, regen_lora)
                 unet_holder = []
                 cur_win0 = eff_win0
+
+                _st_md = get_run_state(p)
+                _cont_md = _st_md.continuation.settings if _st_md is not None else None
+                _end_head_md = _st_md.continuation.end_head if _st_md is not None else None
+                _is_bridge_md = bool(_cont_md is not None and _cont_md.is_bridge and _end_head_md is not None)
+                _attn_md = _st_md.attention_mode if _st_md is not None else None
+                _max_lat_md = max_refine_latent_frames(
+                    final_w,
+                    final_h,
+                    resident_video_token_budget(
+                        attention_mode=_attn_md,
+                        model_bytes=detect_loaded_dit_bytes(engine),
+                    ),
+                )
+                if can_use_multidiffusion(vh_windows, max_lat=_max_lat_md, is_bridge=_is_bridge_md):
+                    ensure_run_state(p).video_hires.cache.regen_unet = patched_unet
+                    ensure_run_state(p).video_hires.cache.multidiffusion_pending = True
+                    if orig_gen is not None and getattr(engine, "generation", None) is not orig_gen:
+                        temporal_desmear.restore_engine_generation(engine, orig_gen)
+                    cur_gen = getattr(engine, "generation", None)
+                    if cur_gen is not None:
+                        cur_gen.skip_video_decode = True
+                        cur_gen.skip_audio_decode = True
+                        cur_gen.skip_latent_capture = True
+                        packed_size = cur_gen.shapes.video_size + (
+                            math.prod(cur_gen.shapes.audio[1:])
+                            if len(cur_gen.shapes.audio) >= 4 else 0
+                        )
+                        return torch.zeros((1, 1, packed_size), device=init_ref.device, dtype=init_ref.dtype)
+                    return torch.zeros_like(init_ref)
             else:
                 action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
                 print(
@@ -1218,8 +1553,12 @@ def run_from_latent_windows(
                         )
 
                     # Phase 2: Persistent KModel + single patched regen_unet latent-only DiT refine loop.
+                    md_pending = bool(
+                        (_st.video_hires.cache.multidiffusion_pending if (_st := get_run_state(p)) is not None else False)
+                    )
+                    ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
                     regen_unet = (_st.video_hires.cache.regen_unet if (_st := get_run_state(p)) is not None else None)
-                    if regen_unet is None and len(windows) > start_loop_idx:
+                    if regen_unet is None and (md_pending or len(windows) > start_loop_idx):
                         regen_unet = _build_persistent_refine_unet(engine, settings, base_unet, regen_lora)
                     audio_cond_source = (
                         desmear_stretched_audio
@@ -1227,173 +1566,221 @@ def run_from_latent_windows(
                         else source_state.audio_latent
                     )
                     try:
-                        for idx in range(start_loop_idx, len(windows)):
-                            if continuation_runner.is_interrupted():
-                                was_interrupted = True
-                                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
-                                break
-                            h3_progress.advance_job(idx)
-                            win = windows[idx]
-                            is_last = idx == len(windows) - 1
-                            win_prompt = prompts[idx]
-                            win_prompt_text = extend.strip_lora_tags(win_prompt)
-                            win_seed = int(win.seed) if win.seed else (base_seed + idx)
-
-                            is_bridge = bool(
-                                continuation is not None and continuation.is_bridge and deferred_end_head is not None
+                        if md_pending and first_video_latent is None:
+                            (
+                                full_video_latent,
+                                last_video_latent,
+                                last_audio_latent,
+                                refined_specs,
+                                completed,
+                                last_seed,
+                                was_interrupted,
+                            ) = _run_multidiffusion_phase2(
+                                p,
+                                engine,
+                                settings,
+                                windows=windows,
+                                prompts=prompts,
+                                upscaled_source=upscaled_source,
+                                upscaled_offset=upscaled_offset,
+                                audio_cond_source=audio_cond_source,
+                                cond_cache=cond_cache,
+                                uc_cache=uc_cache,
+                                neg_prompt_text=neg_prompt_text,
+                                deferred_last=deferred_last,
+                                cur_uc_default=cur_uc,
+                                image_cond=image_cond,
+                                final_w=final_w,
+                                final_h=final_h,
+                                base_seed=base_seed,
+                                regen_unet=regen_unet,
+                                base_unet=base_unet,
+                                setup_attention_fn=setup_attention_fn,
+                                reserve_video_fn=reserve_video_fn,
+                                reserve_low_rank_fn=reserve_low_rank_fn,
+                                init_dev=init_ref.device,
+                                init_dtype=init_ref.dtype,
                             )
-                            upscaled_video = upscaled_source[
-                                :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
-                            ]
-                            ov_lat = (
-                                extend.overlap_latent_t(win.overlap_frames)
-                                if (last_video_latent is not None and win.overlap_frames > 0)
-                                else 0
-                            )
-                            pin_prefix = (
-                                ov_lat
-                                if (
-                                    ov_lat > 0
-                                    and ov_lat < int(upscaled_video.shape[2])
-                                    and int(last_video_latent.shape[2]) >= ov_lat
-                                    and last_video_latent.shape[3:] == upscaled_video.shape[3:]
-                                )
-                                else 0
-                            )
-                            if pin_prefix > 0:
-                                # Clone before splicing so upscaled_source is never mutated in-place.
-                                upscaled_video = upscaled_video.clone()
-                                upscaled_video[:, :, :pin_prefix] = last_video_latent[:, :, -pin_prefix:].to(
-                                    device=upscaled_video.device, dtype=upscaled_video.dtype
-                                )
-                                guide_latents = deferred_end_head if (is_bridge and is_last) else None
-                            else:
-                                tail_guide = (
-                                    extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
-                                    if (last_video_latent is not None and win.overlap_frames > 0)
-                                    else None
-                                )
-                                guide_latents = (
-                                    ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
-                                    if (is_bridge and is_last)
-                                    else tail_guide
-                                )
-                            engine.first_frame = None
-                            engine.last_frame = deferred_last if is_last else None
-                            continuation_runner.set_engine_guide(engine, None)
-                            engine.set_guide_latents(guide_latents)
-                            engine.set_capture_latents(True)
-
-                            has_first = engine.first_frame is not None
-                            has_last = engine.last_frame is not None
-                            cur_c = cond_cache[(win_prompt_text, has_first, has_last)]
-                            if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
-                                cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc)
-
-                            win_audio = slice_source_audio_latent(audio_cond_source, win.start_lat, win.frames)
-                            pin_note = " (pinned)" if pin_prefix > 0 else ""
-                            print(
-                                f"[MiniMax H3] From latent Phase 2 refine window {idx + 1}/{len(windows)}: "
-                                f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f{pin_note}"
-                            )
-                            unet_holder: list = []
-                            with h3_progress.stage(f"Window {idx + 1}/{len(windows)}"):
-                                refined = _refine_video_chunked(
-                                    p, engine, settings,
-                                    upscaled_video=upscaled_video, win_audio=win_audio,
-                                    frames=win.frames, final_w=final_w, final_h=final_h, seed=win_seed,
-                                    regen_lora=regen_lora, base_unet=base_unet,
-                                    cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
-                                    setup_attention_fn=setup_attention_fn,
-                                    reserve_video_fn=reserve_video_fn,
-                                    reserve_low_rank_fn=reserve_low_rank_fn,
-                                    init_dev=init_ref.device, init_dtype=init_ref.dtype,
-                                    prepare_engine=True,
-                                    patched_unet=regen_unet,
-                                    evict_lora_on_end=False,
-                                    unet_holder=unet_holder,
-                                    pinned_prefix_lat=pin_prefix,
-                                )
-                            if unet_holder:
-                                regen_unet = unet_holder[0]
-                            if refined is None or continuation_runner.is_interrupted():
-                                was_interrupted = True
-                                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
-                                break
-
-                            # Unpack refined latent directly to CPU (skip per-window VAE decode!).
-                            gen = engine.generation
-                            ref_v, ref_a = gen.shapes.unpack(refined[:1].float())
-                            if not bool(torch.isfinite(ref_v.amax()) and torch.isfinite(ref_v.amin())):
-                                raise H3Error(
-                                    "H3 sampling produced NaN or Inf values: the video would come out black or as noise. "
-                                    "Try another sampler, scheduler or attention option."
-                                )
-                            last_video_latent = ref_v.detach().cpu().float().contiguous()
-                            pinned = getattr(gen, "pinned_audio", None)
-                            if pinned is not None:
-                                last_audio_latent = pinned.detach().cpu().float().contiguous()
-                            elif len(gen.shapes.audio) >= 4 and gen.shapes.audio[-1] > 0:
-                                last_audio_latent = (ref_a / gen.audio_scale).detach().cpu().float().contiguous()
-                            else:
-                                last_audio_latent = None
-                            last_seed = win_seed
-                            completed += 1
-
-                            # Release per-window GPU intermediates while keeping KModel + LoRA cache resident.
-                            refined = None
-                            ref_v = None
-                            ref_a = None
-                            upscaled_video = None
-                            gen.pinned_audio = None
-                            try:
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                            except Exception:
-                                pass
-
-                            win_spec = [
-                                extend.window_spec_entry(
-                                    0, int(last_video_latent.shape[2]),
-                                    overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
-                                )
-                            ]
-                            if full_video_latent is None:
-                                full_video_latent = last_video_latent
-                                full_audio_latent = last_audio_latent
-                                refined_specs = win_spec
-                            else:
-                                full_video_latent, full_audio_latent, refined_specs = extend.stitch_latent_and_specs(
-                                    full_video_latent, full_audio_latent, refined_specs,
-                                    last_video_latent, last_audio_latent, win_spec,
-                                    overlap_frames=win.overlap_frames, prepend=False,
-                                    validate_accumulated=(idx == start_loop_idx),
-                                )
-                            full_ckpt_dirty = can_save_latents
-                            last_trailing_ov = (
-                                continuation.overlap_frames
-                                if (is_bridge and is_last and deferred_end_head is not None)
-                                else 0
-                            )
-                            completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
-                            last_running_total = prev_total_frames + max(
-                                0, completed_px - cont_overlap - last_trailing_ov
-                            )
-                            if can_save_latents and save_latent:
+                            full_ckpt_dirty = bool(can_save_latents and full_video_latent is not None)
+                            if full_video_latent is not None:
+                                completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
+                                last_running_total = prev_total_frames + max(0, completed_px - cont_overlap)
+                            if can_save_latents and save_latent and last_video_latent is not None:
                                 extend.save_single_window_checkpoint(
                                     checkpoint_path, last_video_latent, last_audio_latent,
                                     width=final_w, height=final_h,
-                                    prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
-                                    frames=win.frames, previous_video=prev_video_path,
+                                    prompt=prompts[-1], seed=last_seed, reference_prompt=prompts[0],
+                                    frames=windows[-1].frames, previous_video=prev_video_path,
                                     window_index=base_window_index + completed, total_frames=last_running_total,
                                 )
-                            # Throttle expensive .h3full rewrites (final flushed after Phase 3).
-                            if (
-                                can_save_latents
-                                and completed % FULL_CHECKPOINT_INTERVAL == 0
-                                and idx < len(windows) - 1
-                            ):
-                                _flush_full_checkpoint(prev_video_path, last_running_total)
+                        else:
+                            for idx in range(start_loop_idx, len(windows)):
+                                if continuation_runner.is_interrupted():
+                                    was_interrupted = True
+                                    print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                                    break
+                                h3_progress.advance_job(idx)
+                                win = windows[idx]
+                                is_last = idx == len(windows) - 1
+                                win_prompt = prompts[idx]
+                                win_prompt_text = extend.strip_lora_tags(win_prompt)
+                                win_seed = int(win.seed) if win.seed else (base_seed + idx)
+
+                                is_bridge = bool(
+                                    continuation is not None and continuation.is_bridge and deferred_end_head is not None
+                                )
+                                upscaled_video = upscaled_source[
+                                    :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
+                                ]
+                                ov_lat = (
+                                    extend.overlap_latent_t(win.overlap_frames)
+                                    if (last_video_latent is not None and win.overlap_frames > 0)
+                                    else 0
+                                )
+                                pin_prefix = (
+                                    ov_lat
+                                    if (
+                                        ov_lat > 0
+                                        and ov_lat < int(upscaled_video.shape[2])
+                                        and int(last_video_latent.shape[2]) >= ov_lat
+                                        and last_video_latent.shape[3:] == upscaled_video.shape[3:]
+                                    )
+                                    else 0
+                                )
+                                if pin_prefix > 0:
+                                    # Clone before splicing so upscaled_source is never mutated in-place.
+                                    upscaled_video = upscaled_video.clone()
+                                    upscaled_video[:, :, :pin_prefix] = last_video_latent[:, :, -pin_prefix:].to(
+                                        device=upscaled_video.device, dtype=upscaled_video.dtype
+                                    )
+                                    guide_latents = deferred_end_head if (is_bridge and is_last) else None
+                                else:
+                                    tail_guide = (
+                                        extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
+                                        if (last_video_latent is not None and win.overlap_frames > 0)
+                                        else None
+                                    )
+                                    guide_latents = (
+                                        ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
+                                        if (is_bridge and is_last)
+                                        else tail_guide
+                                    )
+                                engine.first_frame = None
+                                engine.last_frame = deferred_last if is_last else None
+                                continuation_runner.set_engine_guide(engine, None)
+                                engine.set_guide_latents(guide_latents)
+                                engine.set_capture_latents(True)
+
+                                has_first = engine.first_frame is not None
+                                has_last = engine.last_frame is not None
+                                cur_c = cond_cache[(win_prompt_text, has_first, has_last)]
+                                if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
+                                    cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc)
+
+                                win_audio = slice_source_audio_latent(audio_cond_source, win.start_lat, win.frames)
+                                pin_note = " (pinned)" if pin_prefix > 0 else ""
+                                print(
+                                    f"[MiniMax H3] From latent Phase 2 refine window {idx + 1}/{len(windows)}: "
+                                    f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f{pin_note}"
+                                )
+                                unet_holder: list = []
+                                with h3_progress.stage(f"Window {idx + 1}/{len(windows)}"):
+                                    refined = _refine_video_chunked(
+                                        p, engine, settings,
+                                        upscaled_video=upscaled_video, win_audio=win_audio,
+                                        frames=win.frames, final_w=final_w, final_h=final_h, seed=win_seed,
+                                        regen_lora=regen_lora, base_unet=base_unet,
+                                        cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                                        setup_attention_fn=setup_attention_fn,
+                                        reserve_video_fn=reserve_video_fn,
+                                        reserve_low_rank_fn=reserve_low_rank_fn,
+                                        init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                                        prepare_engine=True,
+                                        patched_unet=regen_unet,
+                                        evict_lora_on_end=False,
+                                        unet_holder=unet_holder,
+                                        pinned_prefix_lat=pin_prefix,
+                                    )
+                                if unet_holder:
+                                    regen_unet = unet_holder[0]
+                                if refined is None or continuation_runner.is_interrupted():
+                                    was_interrupted = True
+                                    print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                                    break
+
+                                # Unpack refined latent directly to CPU (skip per-window VAE decode!).
+                                gen = engine.generation
+                                ref_v, ref_a = gen.shapes.unpack(refined[:1].float())
+                                if not bool(torch.isfinite(ref_v.amax()) and torch.isfinite(ref_v.amin())):
+                                    raise H3Error(
+                                        "H3 sampling produced NaN or Inf values: the video would come out black or as noise. "
+                                        "Try another sampler, scheduler or attention option."
+                                    )
+                                last_video_latent = ref_v.detach().cpu().float().contiguous()
+                                pinned = getattr(gen, "pinned_audio", None)
+                                if pinned is not None:
+                                    last_audio_latent = pinned.detach().cpu().float().contiguous()
+                                elif len(gen.shapes.audio) >= 4 and gen.shapes.audio[-1] > 0:
+                                    last_audio_latent = (ref_a / gen.audio_scale).detach().cpu().float().contiguous()
+                                else:
+                                    last_audio_latent = None
+                                last_seed = win_seed
+                                completed += 1
+
+                                # Release per-window GPU intermediates while keeping KModel + LoRA cache resident.
+                                refined = None
+                                ref_v = None
+                                ref_a = None
+                                upscaled_video = None
+                                gen.pinned_audio = None
+                                try:
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+                                except Exception:
+                                    pass
+
+                                win_spec = [
+                                    extend.window_spec_entry(
+                                        0, int(last_video_latent.shape[2]),
+                                        overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
+                                    )
+                                ]
+                                if full_video_latent is None:
+                                    full_video_latent = last_video_latent
+                                    full_audio_latent = last_audio_latent
+                                    refined_specs = win_spec
+                                else:
+                                    full_video_latent, full_audio_latent, refined_specs = extend.stitch_latent_and_specs(
+                                        full_video_latent, full_audio_latent, refined_specs,
+                                        last_video_latent, last_audio_latent, win_spec,
+                                        overlap_frames=win.overlap_frames, prepend=False,
+                                        validate_accumulated=(idx == start_loop_idx),
+                                    )
+                                full_ckpt_dirty = can_save_latents
+                                last_trailing_ov = (
+                                    continuation.overlap_frames
+                                    if (is_bridge and is_last and deferred_end_head is not None)
+                                    else 0
+                                )
+                                completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
+                                last_running_total = prev_total_frames + max(
+                                    0, completed_px - cont_overlap - last_trailing_ov
+                                )
+                                if can_save_latents and save_latent:
+                                    extend.save_single_window_checkpoint(
+                                        checkpoint_path, last_video_latent, last_audio_latent,
+                                        width=final_w, height=final_h,
+                                        prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
+                                        frames=win.frames, previous_video=prev_video_path,
+                                        window_index=base_window_index + completed, total_frames=last_running_total,
+                                    )
+                                # Throttle expensive .h3full rewrites (final flushed after Phase 3).
+                                if (
+                                    can_save_latents
+                                    and completed % FULL_CHECKPOINT_INTERVAL == 0
+                                    and idx < len(windows) - 1
+                                ):
+                                    _flush_full_checkpoint(prev_video_path, last_running_total)
                     finally:
                         try:
                             from .native import patches as _patches
@@ -1408,6 +1795,7 @@ def run_from_latent_windows(
                         ensure_run_state(p).video_hires.cache.regen_unet = None
                         ensure_run_state(p).video_hires.cache.cond_cache = None
                         ensure_run_state(p).video_hires.cache.uc_cache = None
+                        ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
 
             # Phase 3: Unload KModel once + single-pass Video VAE decode (+ streaming FFmpeg) + single-pass Audio VAE.
             # Always runs for the completed partial clip even when interrupted mid-loop!
@@ -1469,6 +1857,7 @@ def run_from_latent_windows(
             ensure_run_state(p).video_hires.cache.regen_unet = None
             ensure_run_state(p).video_hires.cache.cond_cache = None
             ensure_run_state(p).video_hires.cache.uc_cache = None
+            ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
             _clear_desmear_attrs()
             try:
                 from .native import progress as _h3_progress

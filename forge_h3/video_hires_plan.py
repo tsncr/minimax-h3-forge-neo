@@ -342,6 +342,87 @@ def stage2_schedule_override(sigmas: tuple[float, ...]):
     return detail.tail_schedule_override(sigmas)
 
 
+def stage2_single_step_override(sigma_cur: float, sigma_next: float):
+    """Return Forge's `sampler_noise_scheduler_override` delivering `[sigma_cur, sigma_next]` as the active tail."""
+    tail = [float(sigma_cur), float(sigma_next)]
+
+    def override(n):
+        count = int(n) + 1
+        if count <= len(tail):
+            return torch.tensor(tail[-count:], dtype=torch.float32)
+        head = count - len(tail)
+        start = tail[0]
+        return torch.tensor([1.0 - (1.0 - start) * i / head for i in range(head)] + tail, dtype=torch.float32)
+
+    return override
+
+
+def can_use_multidiffusion(
+    windows: list[LatentUpscaleWindow],
+    *,
+    max_lat: int | None = None,
+    is_bridge: bool = False,
+) -> bool:
+    """Return True when all windows can step together via overlapping MultiDiffusion."""
+    if is_bridge or len(windows) <= 1:
+        return False
+    for i, win in enumerate(windows):
+        length = int(win.end_lat) - int(win.start_lat)
+        if length <= 0:
+            return False
+        if max_lat is not None and length > int(max_lat):
+            return False
+        if i > 0:
+            prev = windows[i - 1]
+            if int(win.start_lat) <= int(prev.start_lat):
+                return False
+            if int(prev.end_lat) <= int(win.start_lat) or int(win.end_lat) <= int(prev.end_lat):
+                return False
+    return True
+
+
+def compute_window_blend_weights(
+    windows: list[LatentUpscaleWindow],
+    upscaled_offset: int,
+    total_lat: int,
+) -> list[torch.Tensor]:
+    """Build raised-cosine temporal blend weights `[1, 1, L_i, 1, 1]` with exact partition of unity."""
+    offset = int(upscaled_offset)
+    count = len(windows)
+    raw_weights: list[tuple[int, int, torch.Tensor]] = []
+    span_len = max(1, int(total_lat))
+    coverage = torch.zeros(span_len, dtype=torch.float32)
+    for i, win in enumerate(windows):
+        a = int(win.start_lat) - offset
+        b = int(win.end_lat) - offset
+        length = max(0, b - a)
+        w = torch.ones(length, dtype=torch.float32)
+        if i > 0 and length > 0:
+            prev_b = int(windows[i - 1].end_lat) - offset
+            ov_left = min(length, max(0, prev_b - a))
+            if ov_left > 0:
+                u = (torch.arange(ov_left, dtype=torch.float32) + 0.5) / float(ov_left)
+                ramp = 0.5 - 0.5 * torch.cos(math.pi * u)
+                w[:ov_left] = torch.minimum(w[:ov_left], ramp)
+        if i < count - 1 and length > 0:
+            next_a = int(windows[i + 1].start_lat) - offset
+            ov_right = min(length, max(0, b - next_a))
+            if ov_right > 0:
+                u = (torch.arange(ov_right, dtype=torch.float32) + 0.5) / float(ov_right)
+                ramp = 0.5 + 0.5 * torch.cos(math.pi * u)
+                w[length - ov_right:] = torch.minimum(w[length - ov_right:], ramp)
+        raw_weights.append((a, b, w))
+        if length > 0:
+            coverage[a:b] += w
+    weights: list[torch.Tensor] = []
+    for a, b, w in raw_weights:
+        length = b - a
+        if length > 0:
+            w = w / coverage[a:b].clamp_min(1e-6)
+        weights.append(w.view(1, 1, length, 1, 1))
+    return weights
+
+
 def resize_frame_tensor(frame: torch.Tensor | None, width: int, height: int) -> torch.Tensor | None:
     """Spatially resize an H3 keyframe/reference tensor `(1, H, W, 3)` in [0, 1] to `(1, height, width, 3)`."""
     if frame is None:

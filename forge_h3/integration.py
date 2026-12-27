@@ -1090,6 +1090,7 @@ def postprocess(p, processed):
             and (
                 getattr(generation, "video_latent", None) is not None
                 or (_st.video_hires.cache.desmear_only_latent if (_st := get_run_state(p)) is not None else None) is not None
+                or (_st.video_hires.cache.multidiffusion_pending if (_st := get_run_state(p)) is not None else False)
             )
         )
         if request.output != "Video" or generation is None or (generation.frames is None and not decoupled_ready):

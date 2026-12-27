@@ -60,6 +60,8 @@ from .video_hires_plan import (  # noqa: F401
     _sanitize_stored_specs,
     _valid_stored_specs,
     build_stage2_sigmas,
+    can_use_multidiffusion,
+    compute_window_blend_weights,
     default_strength_for,
     detect_loaded_dit_bytes,
     detect_total_vram_bytes,
@@ -80,6 +82,7 @@ from .video_hires_plan import (  # noqa: F401
     scaled_latent_size,
     slice_source_audio_latent,
     stage2_schedule_override,
+    stage2_single_step_override,
     validate_from_latent_request,
     validate_request,
 )
