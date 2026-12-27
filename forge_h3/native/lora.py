@@ -539,6 +539,13 @@ def low_rank(diffusion_model):
                     _MAX_CACHE_BUDGET_BYTES,
                     max(0, avail + currently_cached - FREE_VRAM_FLOOR_BYTES),
                 )
+        try:
+            from . import oom_recovery
+
+            if oom_recovery.lora_cache_disabled():
+                effective_budget = 0
+        except Exception:
+            pass
 
         cached_seen: set[int] = set()
         cached_bytes = 0

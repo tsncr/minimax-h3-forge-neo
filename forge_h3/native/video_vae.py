@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import kernels
+from . import kernels, oom_recovery
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -504,7 +504,7 @@ class MiniMaxH3VideoVAE(nn.Module):
     def _decode_tile_row(self, z_row, x_idx, x_len):
         # a few tiles per decoder call (~7%); each extra tile holds ~100 MB of activations
         free = kernels.free_memory(z_row.device)
-        batch = int(max(1, min(4, free // (128 * 2**20 * z_row.shape[0]))))
+        batch = int(max(1, min(oom_recovery.vae_max_tile_batch(4), free // (128 * 2**20 * z_row.shape[0]))))
         slices = [z_row[..., j_pos // self.vae_ratio:(j_pos + j_len) // self.vae_ratio] for j_pos, j_len in zip(x_idx, x_len)]
         for k in range(0, len(slices), batch):
             group = slices[k:k + batch]

@@ -929,17 +929,26 @@ def _run_single_stage2_refine(
             f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
             f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}"
         )
-        from .native import oom_diag
+        from .native import oom_diag, oom_recovery
 
-        patches.begin_sampling()
-        try:
-            with oom_diag.phase("stage2_refine"):
-                refined = sampler.sample_img2img(
-                    p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
-                    steps=s2_steps, image_conditioning=image_cond,
-                )
-        finally:
-            patches.end_sampling()
+        def _re_reserve(_attempt: int) -> None:
+            nonlocal stage2_noise
+            reserve_video_fn(p_s2)
+            p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
+            stage2_noise = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
+
+        def _sample():
+            patches.begin_sampling()
+            try:
+                with oom_diag.phase("stage2_refine"):
+                    return sampler.sample_img2img(
+                        p_s2, packed_dev, stage2_noise, cur_c, cur_uc,
+                        steps=s2_steps, image_conditioning=image_cond,
+                    )
+            finally:
+                patches.end_sampling()
+
+        refined = oom_recovery.run_window_stage("stage2_refine", _sample, on_retry=_re_reserve)
         if continuation_runner.is_interrupted():
             return None
         return refined
@@ -1442,10 +1451,17 @@ def run_from_latent_windows(
             has_last = engine.last_frame is not None
             images_changed = has_first != prev_has_first or has_last != prev_has_last
             if win_prompt_text != prev_prompt_text or images_changed:
-                cur_c = continuation_runner.encode_window_conditioning(p, engine, win_prompt_text, negative=False)
+                from .native import oom_recovery
+
+                cur_c = oom_recovery.run_window_stage(
+                    "text_encode",
+                    lambda: continuation_runner.encode_window_conditioning(p, engine, win_prompt_text, negative=False),
+                )
                 if getattr(p, "cfg_scale", 1.0) != 1.0 and images_changed:
-                    cur_uc = continuation_runner.encode_window_conditioning(
-                        p, engine, getattr(p, "negative_prompt", ""), negative=True
+                    neg_text = getattr(p, "negative_prompt", "")
+                    cur_uc = oom_recovery.run_window_stage(
+                        "text_encode",
+                        lambda: continuation_runner.encode_window_conditioning(p, engine, neg_text, negative=True),
                     )
                 prev_prompt_text, prev_has_first, prev_has_last = win_prompt_text, has_first, has_last
 

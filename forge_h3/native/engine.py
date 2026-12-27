@@ -30,7 +30,17 @@ from ..contracts import (
 )
 from ..frame_line import add as add_frame_line
 from ..resize import area_resize_to, scaled_size
-from . import dit, fun_control, h3_image, oom_diag, pdmd, ph3, progress, sol_vae
+from . import (
+    dit,
+    fun_control,
+    h3_image,
+    oom_diag,
+    oom_recovery,
+    pdmd,
+    ph3,
+    progress,
+    sol_vae,
+)
 from .layout import FRAME_RESCALE
 from .model import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3
 from .streams import Generation, stream_shapes
@@ -692,20 +702,31 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             if self.steppe is not None and generation.shapes.video[2] == 1:
                 frames = self._steppe_decode(video)
             else:
-                if isinstance(video_vae.first_stage_model, sol_vae.SolVideoVAE):
+                is_sol = isinstance(video_vae.first_stage_model, sol_vae.SolVideoVAE)
+                if is_sol:
                     # Sol-H3-VAE decodes the whole clip at once, not in 256-pixel tiles
-                    memory_management.load_models_gpu([video_vae.patcher], memory_required=max(
+                    base_mem = max(
                         still_decode_memory(generation.shapes),
-                        video_vae.first_stage_model.decode_memory(generation.shapes.video, video_vae.vae_dtype)))
+                        video_vae.first_stage_model.decode_memory(generation.shapes.video, video_vae.vae_dtype),
+                    )
                 elif generation.shapes.video[2] == 1:
                     # a still decodes at once: room for its activations too (aoleg's fork, 8d405a3)
-                    memory_management.load_models_gpu([video_vae.patcher],
-                                                      memory_required=still_decode_memory(generation.shapes))
+                    base_mem = still_decode_memory(generation.shapes)
                 else:
-                    memory_management.load_models_gpu([video_vae.patcher],
-                                                      memory_required=video_decode_memory(generation.shapes))
-                with oom_diag.phase("video_vae_decode"):
-                    pixels = video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
+                    base_mem = video_decode_memory(generation.shapes)
+
+                def _decode_video():
+                    with oom_diag.phase("video_vae_decode"):
+                        return video_vae.first_stage_model.decode(video.to(video_vae.device, video_vae.vae_dtype))  # [1, 3, T, H, W] in [0, 1]
+
+                pixels = oom_recovery.run_vae_decode(
+                    "video_vae_decode",
+                    video_vae.patcher,
+                    base_mem,
+                    _decode_video,
+                    allow_tile_cap=not is_sol,
+                    mm=memory_management,
+                )
                 if not finite(pixels):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
@@ -735,9 +756,19 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     audio = self._redo_sound(frames, audio)
                 if capture and not skip_capture:
                     generation.audio_latent = audio.detach().cpu().float()
-                memory_management.load_model_gpu(self.audio_vae.patcher)
-                with oom_diag.phase("audio_vae_decode"):
-                    waveform = self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
+
+                def _decode_audio():
+                    with oom_diag.phase("audio_vae_decode"):
+                        return self.audio_vae.first_stage_model.decode(audio.to(self.audio_vae.device, torch.float32))
+
+                waveform = oom_recovery.run_vae_decode(
+                    "audio_vae_decode",
+                    self.audio_vae.patcher,
+                    0,
+                    _decode_audio,
+                    allow_tile_cap=False,
+                    mm=memory_management,
+                )
                 generation.waveform = waveform[0].float().cpu()
 
             return generation.frames[:1].mul(2.0).sub(1.0)

@@ -14,7 +14,7 @@ import math
 import torch
 import torch.nn as nn
 
-from . import half, kernels, sparse
+from . import half, kernels, oom_recovery, sparse
 from .layout import time_shift_sigma
 
 # modality tags of the adaLN rows: each timestep has three rows (video, text, audio)
@@ -25,13 +25,14 @@ MLP_CHUNK = 4096
 PROJ_CHUNK = 4096
 
 
-def chunked_linear(layer, x, chunk: int = PROJ_CHUNK):
+def chunked_linear(layer, x, chunk: int | None = None):
     """Apply a linear layer in token slices when x exceeds `chunk` rows (bit-identical, lower peak VRAM)."""
-    if x.dim() != 2 or x.shape[0] <= chunk:
+    effective_chunk = chunk if chunk is not None else oom_recovery.proj_chunk_size(PROJ_CHUNK)
+    if x.dim() != 2 or x.shape[0] <= effective_chunk:
         return layer(x)
     out = None
-    for start in range(0, x.shape[0], chunk):
-        end = min(start + chunk, x.shape[0])
+    for start in range(0, x.shape[0], effective_chunk):
+        end = min(start + effective_chunk, x.shape[0])
         part = layer(x[start:end])
         if out is None:
             out = part.new_empty(x.shape[0], part.shape[-1])
@@ -82,7 +83,8 @@ class Attention(nn.Module):
     def _project_qkv(self, x):
         s = x.shape[0]
         inner = self.heads * self.head_dim
-        if s <= PROJ_CHUNK:
+        chunk = oom_recovery.proj_chunk_size(PROJ_CHUNK)
+        if s <= chunk:
             q, k, v = self.qkv_proj(x).split(inner, dim=-1)
             return (
                 q.view(s, self.heads, self.head_dim),
@@ -90,8 +92,8 @@ class Attention(nn.Module):
                 v.view(s, self.heads, self.head_dim),
             )
         q = k = v = None
-        for start in range(0, s, PROJ_CHUNK):
-            end = min(start + PROJ_CHUNK, s)
+        for start in range(0, s, chunk):
+            end = min(start + chunk, s)
             pq, pk, pv = self.qkv_proj(x[start:end]).split(inner, dim=-1)
             if q is None:
                 q = pq.new_empty(s, self.heads, self.head_dim)
@@ -150,12 +152,13 @@ class MLP(nn.Module):
         self.fc2 = nn.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
     def forward(self, x):
-        if x.dim() != 2 or x.shape[0] <= MLP_CHUNK:
+        chunk = oom_recovery.mlp_chunk_size(MLP_CHUNK)
+        if x.dim() != 2 or x.shape[0] <= chunk:
             gate, up = self.fc1(x).chunk(2, dim=-1)
             return self.fc2(nn.functional.silu(gate).mul_(up))
         out = None
-        for start in range(0, x.shape[0], MLP_CHUNK):
-            end = min(start + MLP_CHUNK, x.shape[0])
+        for start in range(0, x.shape[0], chunk):
+            end = min(start + chunk, x.shape[0])
             gate, up = self.fc1(x[start:end]).chunk(2, dim=-1)
             part = self.fc2(nn.functional.silu(gate).mul_(up))
             if out is None:
@@ -245,20 +248,47 @@ class DiTBlock(nn.Module):
         guard = (transformer_options or {}).get(half.OPTION)
         if guard is not None:
             return self._forward_half(x, t_emb, mod_segments, rope_freqs, transformer_options, guard)
+        opts = transformer_options or {}
+        dit_model = opts.get("_h3_dit_model")
+        block_index = opts.get("block_index")
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
-        h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
-        attn = self.attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+        def _run_attn():
+            h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
+            return self.attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+        attn = oom_recovery.run_dit_op("dit_attn", _run_attn, dit_model=dit_model, block_index=block_index)
         x = _mod_gate(x, gate_msa, attn, mod_segments)
-        h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        del attn
+
+        def _run_mlp():
+            h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
+            return self.mlp(h)
+
+        mlp_out = oom_recovery.run_dit_op("dit_mlp", _run_mlp, dit_model=dit_model, block_index=block_index)
+        return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
 
     def _forward_half(self, x, t_emb, mod_segments, rope_freqs, transformer_options, guard):
         # x is the float32 stream; attention and MLP run in float16 (half.py)
+        opts = transformer_options or {}
+        dit_model = opts.get("_h3_dit_model")
+        block_index = opts.get("block_index")
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
-        h = _mod_scale_shift(half.rms_norm(self.norm1, x), shift_msa, scale_msa, mod_segments)
-        x = _mod_gate(x, gate_msa, half.attention(self.attn, h, rope_freqs, transformer_options, guard), mod_segments)
-        h = _mod_scale_shift(half.rms_norm(self.norm2, x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, half.mlp(self.mlp, h, guard), mod_segments)
+
+        def _run_attn():
+            h = _mod_scale_shift(half.rms_norm(self.norm1, x), shift_msa, scale_msa, mod_segments)
+            return half.attention(self.attn, h, rope_freqs, transformer_options, guard)
+
+        attn = oom_recovery.run_dit_op("dit_attn", _run_attn, dit_model=dit_model, block_index=block_index)
+        x = _mod_gate(x, gate_msa, attn, mod_segments)
+        del attn
+
+        def _run_mlp():
+            h = _mod_scale_shift(half.rms_norm(self.norm2, x), shift_mlp, scale_mlp, mod_segments)
+            return half.mlp(self.mlp, h, guard)
+
+        mlp_out = oom_recovery.run_dit_op("dit_mlp", _run_mlp, dit_model=dit_model, block_index=block_index)
+        return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
 
 
 # a sigma this close to a scheduled one is that step's own (the schedule is float32; the sampler may hand it over in
@@ -314,11 +344,12 @@ class FinalLayer(nn.Module):
 
         def project_seg(seg, fn):
             a, b, row = seg
-            if b - a <= PROJ_CHUNK:
+            chunk = oom_recovery.proj_chunk_size(PROJ_CHUNK)
+            if b - a <= chunk:
                 return fn(mod_slice(a, b, row))
             result = None
-            for offset in range(0, b - a, PROJ_CHUNK):
-                end = min(offset + PROJ_CHUNK, b - a)
+            for offset in range(0, b - a, chunk):
+                end = min(offset + chunk, b - a)
                 row_slice = row[offset:end] if torch.is_tensor(row) else row
                 part = fn(mod_slice(a + offset, a + end, row_slice))
                 if result is None:

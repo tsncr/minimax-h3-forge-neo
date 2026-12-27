@@ -438,11 +438,28 @@ def run_continuation_windows(p, request, continuation, engine, first_frames, fir
             direction_tag = " bridge" if continuation.is_bridge else (" backward" if is_backward else "")
             print(f"[MiniMax H3] Continuation{direction_tag} window {idx + 1}/{continuation.windows}: "
                   f"seed {win_seed}, overlap {continuation.overlap_frames}f")
-            patches.begin_sampling()
-            try:
-                samples = sample_fn(*call_args, **call_kwargs)
-            finally:
-                patches.end_sampling()
+            from .native import oom_recovery
+
+            def _re_reserve(_attempt: int) -> None:
+                nonlocal win_rng, win_noise, call_args, call_kwargs
+                if reserve_video is not None:
+                    reserve_video(p)
+                win_rng = build_window_rng(p, shape, win_seed)
+                win_noise = win_rng.next().to(device=orig_x.device, dtype=orig_x.dtype)
+                p_win.rng = win_rng
+                p_win.modified_noise = win_noise
+                call_args, call_kwargs = _build_window_sampler_call(
+                    is_img2img, orig_args, orig_kwargs, p_win, win_noise, cur_c, cur_uc
+                )
+
+            def _sample():
+                patches.begin_sampling()
+                try:
+                    return sample_fn(*call_args, **call_kwargs)
+                finally:
+                    patches.end_sampling()
+
+            samples = oom_recovery.run_window_stage("continuation_window", _sample, on_retry=_re_reserve)
             if is_interrupted():
                 was_interrupted = True
                 if win_saved_vh is not None:

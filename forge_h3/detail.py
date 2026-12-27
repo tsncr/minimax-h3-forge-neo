@@ -418,15 +418,20 @@ def upscale_latent(latent, height: int, width: int, path: str):
 
     Shared by Regenerate 2K Detail (T=1) and 2-Stage Video Hires / From latent (arbitrary 5k+2 T).
     """
-    import torch
-    from backend import memory_management
-
-    from .native import latent_upscaler
+    from .native import latent_upscaler, oom_recovery
     patcher = _upscaler_model(path)
     model = patcher.model
-    # Exit inference_mode so moving the cached patcher onto GPU never assigns inference tensors to param.data.
-    with torch.inference_mode(False):
-        memory_management.load_models_gpu([patcher], memory_required=latent_upscaler.working_memory(
-            latent.shape, height, width, model.conv_in.weight.dtype))
-    device = model.conv_in.weight.device
-    return latent_upscaler.upscale(model, latent.to(device), height, width).cpu()
+    base_mem = latent_upscaler.working_memory(latent.shape, height, width, model.conv_in.weight.dtype)
+
+    def _run_upscale():
+        device = model.conv_in.weight.device
+        return latent_upscaler.upscale(model, latent.to(device), height, width).cpu()
+
+    return oom_recovery.run_vae_decode(
+        "latent_upscale",
+        patcher,
+        base_mem,
+        _run_upscale,
+        allow_tile_cap=False,
+        inference_mode_false_load=True,
+    )

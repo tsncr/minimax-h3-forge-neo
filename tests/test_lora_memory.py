@@ -281,7 +281,7 @@ class LoraMemoryTests(unittest.TestCase):
                         # Run low_rank with dev resolved to cuda:0 via a patched weight check.
                         for layer in layers:
                             layer._orig_w = layer.weight
-                        with patch("forge_h3.native.lora.getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
+                        with patch.object(lora, "getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
                             with lora.low_rank(model):
                                 stats_ok = lora.last_stats()
                         self.assertEqual(stats_ok["cached_layers"], 3)
@@ -293,7 +293,7 @@ class LoraMemoryTests(unittest.TestCase):
         self.assertEqual(sum(len(layer.forward._cache) for layer in layers), 3)
         with patch.object(lora, "_free_vram_bytes", return_value=lora.FREE_VRAM_FLOOR_BYTES // 2):
             orig_getattr = getattr
-            with patch("forge_h3.native.lora.getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
+            with patch.object(lora, "getattr", side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d), create=True):
                 with lora.low_rank(model):
                     stats_low = lora.last_stats()
         self.assertEqual(stats_low["cached_layers"], 0)

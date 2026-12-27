@@ -18,7 +18,7 @@ import torch.nn as nn
 from ..blank_reference import active as blank_active
 from ..blank_reference import blank_split
 from ..contracts import raise_pending_error
-from . import fun_control, half, kernels, lora, oom_diag, progress
+from . import fun_control, half, kernels, lora, oom_diag, oom_recovery, progress
 from .dit import (
     SEGMENT_TAG,
     DiTBlock,
@@ -203,7 +203,8 @@ class MiniMaxH3Model(nn.Module):
                                          generation.audio_scale)
         if generation.controls:
             payload["controls"] = generation.controls
-        options = {**transformer_options, "sample_sigmas": transformer_options.get("sampling_sigmas")}
+        options = {**transformer_options, "sample_sigmas": transformer_options.get("sampling_sigmas"),
+                   "_h3_dit_model": self}
         if generation.sparse is not None:
             options["minimax_h3_sparse"] = generation.sparse
         if getattr(generation, "veda", None) is not None:
@@ -211,27 +212,35 @@ class MiniMaxH3Model(nn.Module):
         pinned_audio = getattr(generation, "pinned_audio", None)
         pinned_video = getattr(generation, "pinned_video", None)
         video_mask = getattr(generation, "video_denoise_mask", None)
-        outputs = []
-        # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
-        with lora.low_rank(self):
-            for i in range(x.shape[0]):
-                video, audio = shapes.unpack(x[i:i + 1])
-                stream_kwargs = {"minimax_payload": {**payload, "fallback_latent": x[i:i + 1]}}
-                if video_mask is not None:
-                    m = video_mask.to(device=video.device, dtype=video.dtype)
-                    stream_kwargs["denoise_mask"] = m
-                    if pinned_video is not None:
-                        video = torch.where(m > 0, video, pinned_video.to(device=video.device, dtype=video.dtype))
-                if pinned_audio is not None and audio.numel():
-                    stream_kwargs["pinned_audio"] = pinned_audio
-                    stream_kwargs["audio_denoise_mask"] = torch.zeros(
-                        (1, 1, audio.shape[2], audio.shape[3]), device=audio.device, dtype=torch.float32
-                    )
-                # the batch item (prompt / negative prompt) keeps its own sparse-attention statistics
-                v, a = self.forward_streams([video, audio], timestep[i:i + 1], context[i:i + 1],
-                                            {**options, "minimax_h3_item": i}, **stream_kwargs)
-                outputs.append(shapes.pack(v, a))
-        return torch.cat(outputs)
+        veda_runner = getattr(generation, "veda", None)
+        prev_veda_step = getattr(veda_runner, "_step_counter", None) if veda_runner is not None else None
+
+        def _run_step():
+            if veda_runner is not None and prev_veda_step is not None:
+                veda_runner._step_counter = prev_veda_step
+            outputs = []
+            # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
+            with lora.low_rank(self):
+                for i in range(x.shape[0]):
+                    video, audio = shapes.unpack(x[i:i + 1])
+                    stream_kwargs = {"minimax_payload": {**payload, "fallback_latent": x[i:i + 1]}}
+                    if video_mask is not None:
+                        m = video_mask.to(device=video.device, dtype=video.dtype)
+                        stream_kwargs["denoise_mask"] = m
+                        if pinned_video is not None:
+                            video = torch.where(m > 0, video, pinned_video.to(device=video.device, dtype=video.dtype))
+                    if pinned_audio is not None and audio.numel():
+                        stream_kwargs["pinned_audio"] = pinned_audio
+                        stream_kwargs["audio_denoise_mask"] = torch.zeros(
+                            (1, 1, audio.shape[2], audio.shape[3]), device=audio.device, dtype=torch.float32
+                        )
+                    # the batch item (prompt / negative prompt) keeps its own sparse-attention statistics
+                    v, a = self.forward_streams([video, audio], timestep[i:i + 1], context[i:i + 1],
+                                                {**options, "minimax_h3_item": i}, **stream_kwargs)
+                    outputs.append(shapes.pack(v, a))
+            return torch.cat(outputs)
+
+        return oom_recovery.run_dit_step(self, _run_step, device=x.device)
 
     def condition_payload(self, text_len, shapes, keyframes, refs, spans, seed, audio_scale) -> dict:
         """As ComfyUI's model_base.MiniMaxH3.extra_conds: the packed layout, and the keyframe and reference latents as

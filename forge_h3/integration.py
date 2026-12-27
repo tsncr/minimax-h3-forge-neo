@@ -828,8 +828,9 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
         return
     if not getattr(p.sd_model, "is_h3", False):
         raise H3Error("Forge did not load the H3 model. Check the VAE / Text Encoder selection and the console.")
-    from .native import lora_keys
+    from .native import lora_keys, oom_recovery
 
+    oom_recovery.reset()
     # Forge loads this generation's LoRAs after the scripts' process(): diffusers-named ones (Wan2GP's pDMD) need the
     # H3 names in its key map, and its LoRA module may have been imported after the extension
     lora_keys.install()
@@ -1454,6 +1455,7 @@ def _reserve_video(p):
     forge_objects = getattr(engine, "forge_objects", None)
     if generation is None or forge_objects is None or getattr(forge_objects, "unet", None) is None:
         return
+    from .native import oom_recovery
     from .native.engine import video_sampling_memory
     if getattr(generation, "veda", None) is not None:
         attn_mode = "veda"
@@ -1461,7 +1463,7 @@ def _reserve_video(p):
         attn_mode = "sparse"
     else:
         attn_mode = "dense"
-    target = video_sampling_memory(generation, attention_mode=attn_mode)
+    target = video_sampling_memory(generation, attention_mode=attn_mode) + oom_recovery.extra_video_reserve_bytes()
     unet = forge_objects.unet.clone()
     base = 0
     try:
@@ -1681,6 +1683,9 @@ def postprocess(p, processed):
         p.h3_desmear_model = None
         p.h3_spot_repair_job = None
         p.h3_spot_repair_saved = None
+        from .native import oom_recovery
+
+        oom_recovery.reset()
         engine.release_generation()
 
 
