@@ -9,6 +9,7 @@ Zero Forge imports at module import time; zero overhead on normal (non-OOM) exec
 
 from __future__ import annotations
 
+import contextlib
 import gc
 from dataclasses import dataclass
 
@@ -424,6 +425,69 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
     raise last_exc
 
 
+def _unwrap_module(target):
+    seen: set[int] = set()
+    cur = target
+    while cur is not None and id(cur) not in seen and not callable(getattr(cur, "parameters", None)):
+        seen.add(id(cur))
+        next_obj = None
+        for attr in ("first_stage_model", "cond_stage_model", "model", "patcher"):
+            cand = getattr(cur, attr, None)
+            if cand is not None:
+                next_obj = cand
+                break
+        cur = next_obj
+    return cur if (cur is not None and callable(getattr(cur, "parameters", None))) else None
+
+
+@contextlib.contextmanager
+def match_inference_mode(target):
+    """Run model load/decode/unload in `torch.inference_mode` matching `target`'s parameter mode."""
+    import torch
+
+    mod = _unwrap_module(target)
+    has_inf = False
+    has_ord = False
+    if mod is not None:
+        for param in mod.parameters():
+            if param.is_inference():
+                has_inf = True
+            else:
+                has_ord = True
+            if has_inf and has_ord:
+                break
+
+    if has_inf:
+        if torch.is_inference_mode_enabled():
+            yield
+        else:
+            with torch.inference_mode(True):
+                yield
+    elif has_ord:
+        if torch.is_inference_mode_enabled():
+            with torch.inference_mode(False), torch.no_grad():
+                yield
+        else:
+            with torch.no_grad():
+                yield
+    else:
+        if torch.is_inference_mode_enabled():
+            yield
+        else:
+            with torch.no_grad():
+                yield
+
+
+def move_for_current_mode(tensor, device, dtype):
+    """Move `tensor` to `(device, dtype)`, cloning only if outside inference_mode with an inference tensor."""
+    import torch
+
+    out = tensor.to(device, dtype)
+    if not torch.is_inference_mode_enabled() and getattr(out, "is_inference", None) is not None and out.is_inference():
+        return out.clone()
+    return out
+
+
 def _load_patcher_for_stage(
     patcher,
     mem_required: int,
@@ -444,7 +508,7 @@ def _load_patcher_for_stage(
     if use_inference_mode_false:
         import torch
 
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             _do_load()
     else:
         _do_load()
