@@ -92,6 +92,70 @@ class ProgressTests(unittest.TestCase):
         with torch.no_grad():
             self.assertTrue(torch.equal(out, dit(x, torch.tensor([900.0]), context, dict(options))))
 
+    def test_configure_advance_and_phase_progress(self):
+        totals = []
+        tq = types.SimpleNamespace(updateTotal=lambda n: totals.append(n))
+        state = types.SimpleNamespace(
+            job="task",
+            job_count=-1,
+            job_no=0,
+            sampling_step=5,
+            sampling_steps=10,
+            current_image_sampling_step=4,
+            textinfo=None,
+        )
+        self.addCleanup(self.progress.set_stage, None, state=state)
+
+        self.progress.configure_jobs(28, total_steps=54, state=state, total_tqdm=tq)
+        self.assertEqual(state.job_count, 28)
+        self.assertEqual(totals, [54])
+
+        self.progress.advance_job(2, sampling_steps=3, state=state)
+        self.assertEqual(state.job_no, 2)
+        self.assertEqual(state.sampling_step, 0)
+        self.assertEqual(state.sampling_steps, 3)
+        self.assertEqual(state.current_image_sampling_step, -1)
+
+        self.progress.advance_job(state=state)
+        self.assertEqual(state.job_no, 3)
+
+        self.progress.update_phase_progress(120, 400, label="VAE decode 120/400f", state=state)
+        self.assertEqual(state.sampling_step, 120)
+        self.assertEqual(state.sampling_steps, 400)
+        self.assertEqual(state.textinfo, "VAE decode 120/400f |")
+
+        # Clamp out-of-range values
+        self.progress.update_phase_progress(999, 400, state=state)
+        self.assertEqual(state.sampling_step, 400)
+
+        self.progress.set_stage(None, state=state)
+        self.assertIsNone(state.textinfo)
+
+    def test_stage_prefix_combines_with_watch_and_preserves_external_text(self):
+        state = types.SimpleNamespace(job="task", textinfo=None, sampling_step=0, job_no=2)
+        self.addCleanup(self.progress.set_stage, None, state=state)
+
+        with self.progress.stage("Window 3/10", state=state):
+            self.assertEqual(state.textinfo, "Window 3/10 |")
+            tracker = self.progress.start(state, interval=0.01)
+            tracker.begin(1.0, torch.tensor([1.0, 0.5, 0.0]), 50, self.cpu)
+            tracker.block()
+            self.wait_for(lambda: state.textinfo == "Window 3/10 · Step 1/2, block 1/50 |")
+            self.progress.stop()
+            # Stopping watcher restores the active stage prefix
+            self.assertEqual(state.textinfo, "Window 3/10 |")
+        # Exiting stage clears textinfo
+        self.assertIsNone(state.textinfo)
+
+        # External textinfo stays untouched even while stage + watcher run
+        state.textinfo = "Downloading"
+        with self.progress.stage("Window 4/10", state=state):
+            tracker = self.progress.start(state, interval=0.01)
+            tracker.begin(1.0, None, 50, self.cpu)
+            time.sleep(0.08)
+            self.assertEqual(state.textinfo, "Downloading")
+            self.progress.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

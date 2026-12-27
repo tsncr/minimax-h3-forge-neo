@@ -9,11 +9,14 @@ its live preview and API read, is not touched.
 """
 
 import threading
+from contextlib import contextmanager
 
 INTERVAL = 0.5
 MAX_IN_FLIGHT_BLOCKS = 2
 
 _tracker = None
+_stage_prefix: str = ""
+_last_written_text: str | None = None
 
 
 class _FallbackInterruptedException(BaseException):
@@ -25,6 +28,11 @@ def current():
     return _tracker
 
 
+def current_stage() -> str:
+    """Return the active stage prefix shown ahead of per-step block progress."""
+    return _stage_prefix
+
+
 def _state_or_none(state):
     if state is not None:
         return state
@@ -33,6 +41,107 @@ def _state_or_none(state):
         return shared.state
     except (ImportError, AttributeError):
         return None
+
+
+def _total_tqdm_or_none(total_tqdm):
+    if total_tqdm is not None:
+        return total_tqdm
+    try:
+        from modules import shared
+        return getattr(shared, "total_tqdm", None)
+    except (ImportError, AttributeError):
+        return None
+
+
+def _format_text(step_text: str, prefix: str) -> str:
+    if prefix and step_text:
+        return f"{prefix} · {step_text}"
+    return step_text or prefix
+
+
+def set_stage(label: str | None, *, state=None) -> str:
+    """Set the active stage prefix for Forge's progress textinfo and return the previous prefix."""
+    global _stage_prefix, _last_written_text
+    prev = _stage_prefix
+    _stage_prefix = (label or "").strip()
+    st = _state_or_none(state)
+    if st is not None:
+        cur = getattr(st, "textinfo", None)
+        if cur in (None, _last_written_text):
+            if _stage_prefix:
+                shown = _shown(_stage_prefix, st)
+                st.textinfo = shown
+                _last_written_text = shown
+            else:
+                st.textinfo = None
+                _last_written_text = None
+    return prev
+
+
+@contextmanager
+def stage(label: str | None, *, state=None):
+    """Temporarily set the active progress stage prefix, restoring the previous prefix on exit."""
+    prev = set_stage(label, state=state)
+    try:
+        yield
+    finally:
+        set_stage(prev or None, state=state)
+
+
+def configure_jobs(
+    total_jobs: int,
+    *,
+    total_steps: int | None = None,
+    state=None,
+    total_tqdm=None,
+) -> None:
+    """Configure Forge's job_count and console Total progress bar total safely."""
+    st = _state_or_none(state)
+    if st is not None and total_jobs > 0:
+        st.job_count = int(total_jobs)
+    if total_steps is not None and total_steps > 0:
+        tq = _total_tqdm_or_none(total_tqdm)
+        update = getattr(tq, "updateTotal", None)
+        if callable(update):
+            try:
+                update(int(total_steps))
+            except Exception:
+                pass
+
+
+def advance_job(
+    job_no: int | None = None,
+    *,
+    sampling_steps: int | None = None,
+    state=None,
+) -> None:
+    """Advance Forge's job_no counter and reset per-job sampling step and preview tracking."""
+    st = _state_or_none(state)
+    if st is None:
+        return
+    st.job_no = int(job_no) if job_no is not None else int(getattr(st, "job_no", 0)) + 1
+    st.sampling_step = 0
+    if hasattr(st, "current_image_sampling_step"):
+        st.current_image_sampling_step = -1
+    if sampling_steps is not None:
+        st.sampling_steps = max(0, int(sampling_steps))
+
+
+def update_phase_progress(
+    done: int,
+    total: int,
+    *,
+    label: str | None = None,
+    state=None,
+) -> None:
+    """Update Forge's intra-job progress bar (e.g. VAE frame decode) and optional stage label."""
+    st = _state_or_none(state)
+    if st is not None:
+        tot = max(1, int(total))
+        st.sampling_steps = tot
+        st.sampling_step = max(0, min(int(done), tot))
+    if label is not None:
+        set_stage(label, state=st)
 
 
 def is_interrupted(state=None) -> bool:
@@ -131,20 +240,26 @@ def _shown(text: str, state) -> str:
 
 
 def _watch(tracker: Tracker, stopped: threading.Event, state, interval: float) -> None:
-    global _tracker
+    global _tracker, _last_written_text
     last = None
     try:
         # an empty job: Forge ended it, also after an error that never reached stop()
         while not stopped.wait(interval) and getattr(state, "job", "") != "":
-            text = _shown(tracker.text(), state)
+            text = _shown(_format_text(tracker.text(), _stage_prefix), state)
             # another text (a download, an extension) stays
-            if text and getattr(state, "textinfo", None) in (None, last):
-                state.textinfo = last = text
+            if text and getattr(state, "textinfo", None) in (None, last, _last_written_text):
+                state.textinfo = last = _last_written_text = text
     except Exception as e:
         print(f"[MiniMax H3] no progress inside the steps: {e}")
     finally:
         if last is not None and getattr(state, "textinfo", None) == last:
-            state.textinfo = None
+            if _stage_prefix:
+                restored = _shown(_stage_prefix, state)
+                state.textinfo = restored
+                _last_written_text = restored
+            else:
+                state.textinfo = None
+                _last_written_text = None
         if _tracker is tracker:
             _tracker = None
 

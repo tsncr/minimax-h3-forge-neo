@@ -1887,6 +1887,164 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             ],
         )
 
+    def test_decoupled_multiwindow_progress_tracking_and_desmear_replan(self):
+        from forge_h3 import detail, media, temporal_desmear, video_hires
+        from forge_h3.native import progress as h3_progress
+
+        wins, source = _make_windows(3, prompts=["a", "b", "c"])
+        engine, v_model, _a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+
+        job_no_seen: list[int] = []
+        decode_progress_seen: list[tuple[int, int, str]] = []
+        totals_seen: list[int] = []
+        fake_total_tqdm = types.SimpleNamespace(updateTotal=lambda n: totals_seen.append(n))
+
+        class _ProgressSampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                job_no_seen.append(fake_shared.state.job_no)
+                return x
+
+        stubs, fake_shared, _events, _unloads = self._make_runtime_patches(_ProgressSampler())
+        fake_shared.total_tqdm = fake_total_tqdm
+        fake_shared.state.job = "h3"
+        fake_shared.state.job_count = -1
+        fake_shared.state.job_no = 0
+        fake_shared.state.sampling_step = 0
+        fake_shared.state.sampling_steps = 0
+        fake_shared.state.current_image_sampling_step = 0
+        fake_shared.state.textinfo = None
+
+        orig_update = h3_progress.update_phase_progress
+
+        def spy_update(done, total, *, label=None, state=None):
+            decode_progress_seen.append((done, total, label or ""))
+            return orig_update(done, total, label=label, state=state)
+
+        req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=False, output="Video")
+        settings = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=2, strength=0.55)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="a",
+            negative_prompt="",
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        first_v = torch.ones((1, 24, 12, 8, 8), dtype=torch.float32)
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            patch.object(h3_progress, "update_phase_progress", side_effect=spy_update),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            h3_progress.configure_jobs(len(wins) + 1, total_steps=len(wins) * 2)
+            video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["a", "b", "c"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=first_v,
+                first_audio_latent=None,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=Path(tmp) / "out.mp4",
+                stream_ffmpeg="ffmpeg",
+                stream_infotext="",
+                stream_fps=24,
+            )
+
+        # Windows 2 and 3 ran at job_no 1 and 2; Phase 3 entered at job_no 3 (out of job_count 4).
+        self.assertEqual(job_no_seen, [1, 2])
+        self.assertEqual(fake_shared.state.job_count, 4)
+        self.assertEqual(fake_shared.state.job_no, 3)
+        self.assertTrue(any(done == 0 and total > 0 for done, total, _ in decode_progress_seen))
+        self.assertTrue(any(done > 0 and "VAE decode" in lbl for done, _total, lbl in decode_progress_seen))
+        self.assertIsNone(fake_shared.state.textinfo)
+        self.assertEqual(h3_progress.current_stage(), "")
+        self.assertEqual(len(v_model.calls), 1)
+
+        # Verify _reconfigure_from_latent_progress refreshes job_count/total_tqdm after De-Smear replan.
+        totals_seen.clear()
+        with patch.dict(sys.modules, stubs):
+            fake_shared.state.job_no = 1
+            video_hires._reconfigure_from_latent_progress(engine, settings, 5, reset_job_no=True)
+        self.assertEqual(fake_shared.state.job_count, 6)
+        self.assertEqual(fake_shared.state.job_no, 0)
+        self.assertEqual(len(totals_seen), 1)
+        self.assertGreater(totals_seen[0], 0)
+        _ = temporal_desmear
+
+    def test_configure_run_progress_modes(self):
+        from forge_h3 import extend, integration, video_hires
+        from forge_h3.native import progress as h3_progress
+
+        calls: list[tuple[int, int]] = []
+        eng = types.SimpleNamespace(pdd_heads=lambda: 1, video_shift=7.0)
+        req = types.SimpleNamespace(output="Video")
+        wins, _ = _make_windows(4)
+        vh_from_lat = video_hires.VideoHiresSettings(scale=video_hires.SCALE_FROM_LATENT, steps=3, strength=0.55)
+        vh_2stage = video_hires.VideoHiresSettings(scale="1.5x", steps=3, strength=0.55)
+        cont_4 = extend.ContinuationSettings(windows=4)
+
+        with patch.object(
+            h3_progress,
+            "configure_jobs",
+            side_effect=lambda j, *, total_steps=None, **_k: calls.append((j, total_steps)),
+        ):
+            # 1) Decoupled multi-window From latent: N+1 jobs (includes Phase 3 decode)
+            p1 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_video_hires_windows=wins)
+            integration._configure_run_progress(p1, req, eng, vh_from_lat, None, None, True)
+            self.assertEqual(p1.h3_progress_jobs_per_window, 1)
+            self.assertEqual(calls[-1][0], 5)
+
+            # 2) Fallback multi-window From latent: N jobs
+            p2 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8, h3_video_hires_windows=wins)
+            integration._configure_run_progress(p2, req, eng, vh_from_lat, None, None, False)
+            self.assertEqual(p2.h3_progress_jobs_per_window, 1)
+            self.assertEqual(calls[-1][0], 4)
+
+            # 3) Multi-window Continuation (no 2-stage): N jobs, N*steps total
+            p3 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
+            integration._configure_run_progress(p3, req, eng, None, None, cont_4, False)
+            self.assertEqual(p3.h3_progress_jobs_per_window, 1)
+            self.assertEqual(calls[-1], (4, 32))
+
+            # 4) Multi-window Continuation WITH 2-stage: 2*N jobs
+            p4 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
+            integration._configure_run_progress(p4, req, eng, vh_2stage, (640, 384), cont_4, False)
+            self.assertEqual(p4.h3_progress_jobs_per_window, 2)
+            self.assertEqual(calls[-1][0], 8)
+
+            # 5) Single-window 2-stage: 2 jobs
+            p5 = types.SimpleNamespace(iteration=0, n_iter=1, steps=8)
+            integration._configure_run_progress(p5, req, eng, vh_2stage, (640, 384), None, False)
+            self.assertEqual(p5.h3_progress_jobs_per_window, 2)
+            self.assertEqual(calls[-1][0], 2)
+
+            # 6) iteration > 0 does not reconfigure mid-batch
+            before = len(calls)
+            p6 = types.SimpleNamespace(iteration=1, n_iter=2, steps=8, h3_video_hires_windows=wins)
+            integration._configure_run_progress(p6, req, eng, vh_from_lat, None, None, True)
+            self.assertEqual(len(calls), before)
+
 
 if __name__ == "__main__":
     unittest.main()

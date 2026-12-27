@@ -1220,6 +1220,7 @@ def before_sampling(p, noise):
     if vh_decoupled and getattr(engine, "generation", None) is not None:
         engine.generation.skip_video_decode = True
         engine.generation.skip_audio_decode = True
+    _configure_run_progress(p, request, engine, vh, vh_draft, continuation, vh_decoupled)
     # Forge made p.rng for an image latent; the samplers that add noise on the way (ancestral, SDE, res_multistep)
     # draw from it too, so it has to give the packed shape
     p.rng = rng.ImageRNG(shape, p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength,
@@ -1235,6 +1236,51 @@ def before_sampling(p, noise):
         # img2img samples from init_latent at full denoise; the packed start is pure noise
         p.init_latent = torch.zeros_like(p.modified_noise)
     patches.begin_sampling()
+
+
+def _configure_run_progress(p, request, engine, vh, vh_draft, continuation, vh_decoupled: bool) -> None:
+    """Set Forge's job_count and total_tqdm total on iteration 0 so multi-window bars stay accurate."""
+    from .native import progress as h3_progress
+
+    if int(getattr(p, "iteration", 0) or 0) != 0:
+        return
+    n_iter = max(1, int(getattr(p, "n_iter", 1) or 1))
+    s2_steps = 0
+    if vh is not None and request.output == "Video":
+        try:
+            pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+            s2_steps = len(
+                video_hires.build_stage2_sigmas(
+                    vh.refiner,
+                    vh.steps,
+                    vh.strength,
+                    getattr(engine, "video_shift", 7.0),
+                    pdd_heads=pdd_heads,
+                )
+            )
+        except Exception:
+            s2_steps = max(1, int(getattr(vh, "steps", 1) or 1))
+
+    if vh is not None and vh.is_from_latent and request.output == "Video":
+        n_win = max(1, len(getattr(p, "h3_video_hires_windows", None) or ()))
+        total_jobs = (n_win + (1 if vh_decoupled else 0)) * n_iter
+        h3_progress.configure_jobs(total_jobs, total_steps=max(1, s2_steps) * n_win * n_iter)
+        p.h3_progress_jobs_per_window = 1
+    elif continuation is not None and continuation.windows > 1 and request.output == "Video":
+        has_s2 = bool(vh is not None and vh_draft is not None)
+        jobs_per_win = 2 if has_s2 else 1
+        win_steps = max(1, int(getattr(p, "steps", 1) or 1)) + (s2_steps if has_s2 else 0)
+        h3_progress.configure_jobs(
+            continuation.windows * jobs_per_win * n_iter,
+            total_steps=continuation.windows * win_steps * n_iter,
+        )
+        p.h3_progress_jobs_per_window = jobs_per_win
+    elif vh is not None and vh_draft is not None and request.output == "Video":
+        win_steps = max(1, int(getattr(p, "steps", 1) or 1)) + s2_steps
+        h3_progress.configure_jobs(2 * n_iter, total_steps=win_steps * n_iter)
+        p.h3_progress_jobs_per_window = 2
+    else:
+        p.h3_progress_jobs_per_window = 1
 
 
 def _is_from_latent_decoupled_eligible(p, request, engine) -> bool:

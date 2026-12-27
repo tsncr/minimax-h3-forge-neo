@@ -615,11 +615,15 @@ def run_continuation_windows(
                 direction=continuation.direction,
             )
 
+        from .native import progress as h3_progress
+
+        jobs_per_win = max(1, int(getattr(p, "h3_progress_jobs_per_window", 1) or 1))
         for idx in range(1, continuation.windows):
             if is_interrupted():
                 was_interrupted = True
                 print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
                 break
+            h3_progress.advance_job(idx * jobs_per_win)
             if base_unet is not None:
                 engine.forge_objects.unet = base_unet
             is_last = idx == continuation.windows - 1
@@ -718,59 +722,60 @@ def run_continuation_windows(
                 finally:
                     patches.end_sampling()
 
-            samples = oom_recovery.run_window_stage("continuation_window", _sample, on_retry=_re_reserve)
-            if is_interrupted():
-                was_interrupted = True
-                if win_saved_vh is not None:
-                    video_hires.restore_full_res_state(engine, win_saved_vh)
-                    p.h3_video_hires_saved = None
-                if hasattr(engine, "stage2_hook"):
-                    engine.stage2_hook = None
-                print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
-                break
-            desmear = getattr(p, "h3_desmear", None)
-            desmear_model = getattr(p, "h3_desmear_model", None)
-            if win_saved_vh is None and desmear is not None and desmear.active and desmear_model:
-                import torch as _torch
+            with h3_progress.stage(f"Window {idx + 1}/{continuation.windows}"):
+                samples = oom_recovery.run_window_stage("continuation_window", _sample, on_retry=_re_reserve)
+                if is_interrupted():
+                    was_interrupted = True
+                    if win_saved_vh is not None:
+                        video_hires.restore_full_res_state(engine, win_saved_vh)
+                        p.h3_video_hires_saved = None
+                    if hasattr(engine, "stage2_hook"):
+                        engine.stage2_hook = None
+                    print(f"[MiniMax H3] Continuation stopped after {completed}/{continuation.windows} windows.")
+                    break
+                desmear = getattr(p, "h3_desmear", None)
+                desmear_model = getattr(p, "h3_desmear_model", None)
+                if win_saved_vh is None and desmear is not None and desmear.active and desmear_model:
+                    import torch as _torch
 
-                from . import temporal_desmear
+                    from . import temporal_desmear
 
-                orig_gen = engine.generation
-                orig_v, orig_a = orig_gen.shapes.unpack(samples[:1].float())
-                orig_v_cpu = orig_v.detach().cpu().float()
-                orig_a_cpu = (orig_a / orig_gen.audio_scale).detach().cpu().float()
-                repaired_v, holds = temporal_desmear.desmear_latent(
-                    orig_v_cpu,
-                    orig_a_cpu if request.include_audio else None,
-                    p=p,
-                    engine=engine,
-                    settings=desmear,
-                    model_path=desmear_model,
-                    width=request.width,
-                    height=request.height,
-                    seed=win_seed,
-                    cur_c=cur_c,
-                    cur_uc=cur_uc,
-                    image_cond=orig_kwargs.get("image_conditioning"),
-                    setup_attention_fn=set_sparse_attention,
-                    reserve_video_fn=reserve_video or (lambda _p: None),
-                    reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
-                    init_dev=samples.device,
-                    init_dtype=samples.dtype,
-                )
-                if holds is not None:
-                    temporal_desmear.prepare_hold_decode(
-                        engine, holds, request.width, request.height, win_seed,
-                        orig_video_latent=orig_v_cpu,
-                        orig_audio_latent=orig_a_cpu,
-                        include_audio=request.include_audio,
-                        output_fps_multiplier=fps_mult,
+                    orig_gen = engine.generation
+                    orig_v, orig_a = orig_gen.shapes.unpack(samples[:1].float())
+                    orig_v_cpu = orig_v.detach().cpu().float()
+                    orig_a_cpu = (orig_a / orig_gen.audio_scale).detach().cpu().float()
+                    repaired_v, holds = temporal_desmear.desmear_latent(
+                        orig_v_cpu,
+                        orig_a_cpu if request.include_audio else None,
+                        p=p,
+                        engine=engine,
+                        settings=desmear,
+                        model_path=desmear_model,
+                        width=request.width,
+                        height=request.height,
+                        seed=win_seed,
+                        cur_c=cur_c,
+                        cur_uc=cur_uc,
+                        image_cond=orig_kwargs.get("image_conditioning"),
+                        setup_attention_fn=set_sparse_attention,
+                        reserve_video_fn=reserve_video or (lambda _p: None),
+                        reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
+                        init_dev=samples.device,
+                        init_dtype=samples.dtype,
                     )
-                    zeros_a = _torch.zeros(engine.generation.shapes.audio, dtype=_torch.float32)
-                    samples = engine.generation.shapes.pack(repaired_v, zeros_a).to(device=samples.device, dtype=samples.dtype)
-                elif fps_mult > 1:
-                    engine.generation.output_fps_multiplier = fps_mult
-            engine.decode_first_stage(samples)
+                    if holds is not None:
+                        temporal_desmear.prepare_hold_decode(
+                            engine, holds, request.width, request.height, win_seed,
+                            orig_video_latent=orig_v_cpu,
+                            orig_audio_latent=orig_a_cpu,
+                            include_audio=request.include_audio,
+                            output_fps_multiplier=fps_mult,
+                        )
+                        zeros_a = _torch.zeros(engine.generation.shapes.audio, dtype=_torch.float32)
+                        samples = engine.generation.shapes.pack(repaired_v, zeros_a).to(device=samples.device, dtype=samples.dtype)
+                    elif fps_mult > 1:
+                        engine.generation.output_fps_multiplier = fps_mult
+                engine.decode_first_stage(samples)
             if win_saved_vh is not None:
                 p.h3_video_hires_saved = None
             gen = engine.generation
@@ -945,6 +950,12 @@ def run_continuation_windows(
             engine.stage2_hook = None
         if orig_guide is not None:
             _set_engine_guide(engine, orig_guide)
+        try:
+            from .native import progress as _h3_progress
+
+            _h3_progress.set_stage(None)
+        except Exception:
+            pass
         try:
             from . import detail
 
