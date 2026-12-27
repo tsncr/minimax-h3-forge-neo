@@ -401,9 +401,30 @@ class FromLatentMultiWindowInteractionTests(unittest.TestCase):
                 self.guide = None
                 self.guide_latents = None
                 self.capture_latents = False
-                self.forge_objects = types.SimpleNamespace(unet=object())
+                self.forge_objects = types.SimpleNamespace(
+                    unet=object(),
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
+                self.audio_vae = types.SimpleNamespace(
+                    device=torch.device("cpu"),
+                    first_stage_model=types.SimpleNamespace(
+                        decode=lambda _a: torch.zeros(1, 2, round(124 / 24.0 * 32000))
+                    ),
+                )
                 self.generation = types.SimpleNamespace(
                     seed=10,
+                    audio_scale=1.0,
+                    shapes=types.SimpleNamespace(
+                        video=(1, 24, 17, 4, 4),
+                        audio=(1, 32, 2, round(56 / 24.0 * 40)),
+                        unpack=lambda ref: (ref.clone(), torch.randn(1, 32, 2, round(56 / 24.0 * 40))),
+                    ),
                     frames=torch.zeros(56, 3, 64, 64),
                     waveform=torch.zeros(2, round(56 / 24.0 * 32000)),
                     video_latent=torch.randn(1, 24, 17, 4, 4),
@@ -484,10 +505,8 @@ class FromLatentMultiWindowInteractionTests(unittest.TestCase):
         self.assertEqual(last_seed, 12)
         # Window 1 had same stripped text "beat A" -> no re-encode; Window 2 changed to "beat B" -> re-encoded once!
         self.assertEqual(encoded_prompts, ["beat B"])
-        # Both Windows 1 and 2 received a pinned tail guide latent of 7 latent frames (22f overlap).
-        self.assertEqual(len(pinned_guides), 2)
-        for guide in pinned_guides:
-            self.assertEqual(tuple(guide["latent"].shape), (1, 24, 7, 4, 4))
+        # Decoupled Phase 2 pins the 7-latent overlap in-place, so no redundant cond tail_guide is attached.
+        self.assertEqual(pinned_guides, [None, None])
         # Total stitched frames: 56 + (56 - 22) + (56 - 22) = 124; latents: 17 + 10 + 10 = 37.
         self.assertEqual(len(frames), 124)
         self.assertIsNotNone(audio)

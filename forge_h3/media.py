@@ -24,72 +24,25 @@ from .contracts import FPS, SAMPLE_RATE, GenerationCancelled, H3Error
 # front left/right plus the center (a mono file's only channel), renormalized so nothing clips
 MIX_TO_STEREO = "pan=stereo|FL<FL+FC|FR<FR+FC"
 
-_NVENC_CACHE: dict[str, bool] = {}
-_REAL_POPEN = subprocess.Popen
 _NVENC_MAX_DIM = 4096
-_NVENC_ARGS = ("-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18")
+_NVENC_ARGS = ("-c:v", "h264_nvenc", "-rc", "vbr", "-b:v", "0", "-preset", "p4", "-cq", "18")
 _X264_FALLBACK_ARGS = ("-c:v", "libx264", "-preset", "fast", "-crf", "18")
 
 
-def _nvenc_disabled() -> bool:
-    return os.environ.get("H3_DISABLE_NVENC", "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _probe_process(command: list[str], *, input_bytes: bytes | None = None, timeout: int = 15) -> tuple[int, bytes]:
-    """Run a quick probe subprocess using the unbound Popen so test mocks on subprocess.Popen/run stay unaffected."""
+def _nvenc_opted_in() -> bool:
+    """Return True only when the user explicitly opted into NVENC via the `h3_use_nvenc` Forge Setting."""
     try:
-        proc = _REAL_POPEN(
-            command,
-            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return -1, b""
-    try:
-        stdout, _ = proc.communicate(input=input_bytes, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        return -1, b""
-    except (OSError, subprocess.SubprocessError):
-        return -1, b""
-    return int(proc.returncode or 0), stdout or b""
+        from modules import shared
 
-
-def _detect_nvenc(ffmpeg: str = "") -> bool:
-    """Return True iff `h264_nvenc` is both listed and actually functional in this environment.
-
-    Result is cached per resolved FFmpeg executable path; set `H3_DISABLE_NVENC=1` to force CPU x264.
-    """
-    if _nvenc_disabled():
+        opts = getattr(shared, "opts", None)
+        if opts is None:
+            return False
+        getter = getattr(opts, "get", None)
+        if callable(getter):
+            return bool(getter("h3_use_nvenc", False))
+        return bool(getattr(opts, "h3_use_nvenc", False))
+    except Exception:
         return False
-    try:
-        executable = find_ffmpeg(ffmpeg) if not ffmpeg else str(ffmpeg)
-    except H3Error:
-        return False
-    cached = _NVENC_CACHE.get(executable)
-    if cached is not None:
-        return cached
-    ok = False
-    try:
-        rc, out = _probe_process([executable, "-hide_banner", "-encoders"], timeout=10)
-        if rc == 0 and b"h264_nvenc" in out:
-            # Verify runtime GPU/driver support with a 1-frame 64x64 null encode.
-            null_cmd = [
-                executable, "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x64", "-framerate", str(FPS),
-                "-i", "pipe:0",
-                "-frames:v", "1", *_NVENC_ARGS,
-                "-pix_fmt", "yuv420p", "-f", "null", "-",
-            ]
-            rc_enc, _ = _probe_process(null_cmd, input_bytes=bytes(64 * 64 * 3), timeout=15)
-            ok = rc_enc == 0
-    except OSError:
-        ok = False
-    _NVENC_CACHE[executable] = ok
-    return ok
 
 
 def _video_encoder_args(
@@ -97,14 +50,14 @@ def _video_encoder_args(
     *,
     width: int | None = None,
     height: int | None = None,
-    allow_nvenc: bool = True,
+    allow_nvenc: bool | None = None,
 ) -> list[str]:
-    """Select H.264 encoder flags: NVENC (`p4`, `cq 18`) when working and <=4096px, else `libx264 -preset fast -crf 18`."""
+    """Select H.264 encoder flags: `libx264 -preset fast -crf 18` by default, or opt-in NVENC VBR CQ 18 (<=4096 px)."""
+    use_nvenc = _nvenc_opted_in() if allow_nvenc is None else bool(allow_nvenc)
     if (
-        allow_nvenc
+        use_nvenc
         and (width is None or int(width) <= _NVENC_MAX_DIM)
         and (height is None or int(height) <= _NVENC_MAX_DIM)
-        and _detect_nvenc(ffmpeg)
     ):
         return list(_NVENC_ARGS)
     return list(_X264_FALLBACK_ARGS)
@@ -468,6 +421,9 @@ class StreamingVideoWriter:
         self._frame_count: int = 0
         self._closed: bool = False
         self._aborted: bool = False
+        self._allow_nvenc: bool | None = None
+        self._using_nvenc: bool = False
+        self._chunks_written: int = 0
 
     @property
     def frame_count(self) -> int:
@@ -492,7 +448,10 @@ class StreamingVideoWriter:
         if width <= 0 or height <= 0 or width % 2 or height % 2:
             raise H3Error("H3 frames must have equal, even dimensions.")
         self._ffmpeg = find_ffmpeg(self._ffmpeg_configured)
-        encoder_args = _video_encoder_args(self._ffmpeg, width=width, height=height)
+        encoder_args = _video_encoder_args(
+            self._ffmpeg, width=width, height=height, allow_nvenc=self._allow_nvenc
+        )
+        self._using_nvenc = "h264_nvenc" in encoder_args
         self._scratch_dir = _make_scratch_dir(self._scratch_parent, ".h3-stream-")
         self._video_tmp = self._scratch_dir / "video_only.mp4"
         self._log_path = self._scratch_dir / "ffmpeg.log"
@@ -517,6 +476,13 @@ class StreamingVideoWriter:
             )
         except OSError as exc:
             self.abort()
+            if self._using_nvenc:
+                self._aborted = False
+                self._closed = False
+                self._allow_nvenc = False
+                self._using_nvenc = False
+                self._start(width, height)
+                return
             raise H3Error(f"H3 video export failed: {exc}") from exc
         self._width = width
         self._height = height
@@ -530,6 +496,15 @@ class StreamingVideoWriter:
         if self._log_path is not None and self._log_path.is_file():
             return self._log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
         return ""
+
+    def _fallback_restart_x264(self, width: int, height: int) -> None:
+        self.abort()
+        self._aborted = False
+        self._closed = False
+        self._frame_count = 0
+        self._allow_nvenc = False
+        self._using_nvenc = False
+        self._start(width, height)
 
     def write_frames(self, frames_uint8: np.ndarray) -> int:
         """Write a `[N, H, W, 3]` uint8 RGB array chunk zero-copy to FFmpeg's stdin pipe."""
@@ -552,34 +527,43 @@ class StreamingVideoWriter:
             self.abort()
             raise H3Error("H3 frames must have equal, even dimensions.")
 
-        assert self._proc is not None and self._proc.stdin is not None
-        written = 0
-        try:
-            for idx in range(count):
-                if self._cancelled():
-                    self.abort()
-                    raise GenerationCancelled("H3 export cancelled.")
-                frame = frames_uint8[idx]
-                if not frame.flags.c_contiguous:
-                    frame = np.ascontiguousarray(frame)
-                self._proc.stdin.write(memoryview(frame).cast("B"))
-                written += 1
-                self._frame_count += 1
-        except GenerationCancelled:
-            raise
-        except BrokenPipeError:
+        for attempt in range(2):
+            assert self._proc is not None and self._proc.stdin is not None
+            written = 0
             try:
-                self._proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-            message = self._read_log_tail()
-            self.abort()
-            raise H3Error("H3 video export failed: " + message) from None
-        except OSError as exc:
-            message = self._read_log_tail()
-            self.abort()
-            raise H3Error(f"H3 video export failed: {message or exc}") from exc
-        return written
+                for idx in range(count):
+                    if self._cancelled():
+                        self.abort()
+                        raise GenerationCancelled("H3 export cancelled.")
+                    frame = frames_uint8[idx]
+                    if not frame.flags.c_contiguous:
+                        frame = np.ascontiguousarray(frame)
+                    self._proc.stdin.write(memoryview(frame).cast("B"))
+                    written += 1
+                    self._frame_count += 1
+                self._chunks_written += 1
+                return written
+            except GenerationCancelled:
+                raise
+            except BrokenPipeError:
+                try:
+                    self._proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+                message = self._read_log_tail()
+                if attempt == 0 and self._using_nvenc and self._chunks_written == 0:
+                    self._fallback_restart_x264(width, height)
+                    continue
+                self.abort()
+                raise H3Error("H3 video export failed: " + message) from None
+            except OSError as exc:
+                message = self._read_log_tail()
+                if attempt == 0 and self._using_nvenc and self._chunks_written == 0:
+                    self._fallback_restart_x264(width, height)
+                    continue
+                self.abort()
+                raise H3Error(f"H3 video export failed: {message or exc}") from exc
+        raise H3Error("H3 video export failed.")
 
     def finalize(
         self,

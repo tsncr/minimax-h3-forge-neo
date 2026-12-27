@@ -41,9 +41,6 @@ DEFAULT_PREVIEW_GRID = PREVIEW_GRID_2X2
 MAX_STORYBOARD_EDGE = 1024
 STORYBOARD_GAP = 2
 STORYBOARD_BG = 0.08
-MIN_STORYBOARD_VRAM_BYTES = 512 * 1024 * 1024
-MIN_PREVIEW_VRAM_BYTES = 192 * 1024 * 1024
-
 
 def conv(n_in, n_out, bias=True):
     return nn.Conv2d(n_in, n_out, 3, padding=1, bias=bias)
@@ -404,19 +401,6 @@ def _select_load_dtype(target_device: torch.device, ckpt_dtype: torch.dtype | No
     return None
 
 
-def _free_cuda_vram(device: torch.device) -> int | None:
-    """Return live free CUDA bytes for `device`, or None when not on CUDA / unavailable."""
-    if device.type != "cuda":
-        return None
-    try:
-        if not torch.cuda.is_available():
-            return None
-        free_bytes, _total = torch.cuda.mem_get_info(device)
-        return int(free_bytes)
-    except Exception:
-        return None
-
-
 _cached_decoders: list[weakref.ref["PreviewDecoder"]] = []
 
 
@@ -431,6 +415,8 @@ def register_cached(decoder: "PreviewDecoder") -> "PreviewDecoder":
 
 def offload_cached_to_cpu() -> int:
     """Offload all registered cached PreviewDecoders off CUDA onto CPU to free VRAM on OOM/unload."""
+    from . import oom_recovery
+
     moved = 0
     alive = []
     for ref in _cached_decoders:
@@ -440,15 +426,24 @@ def offload_cached_to_cpu() -> int:
         alive.append(ref)
         dec._last_preview = None
         dec._last_preview_shapes = None
+        dec._offloaded_on_oom = False
         try:
             first_param = next(dec.parameters(), None)
             if first_param is not None and first_param.device.type != "cpu":
-                dec.to(device="cpu")
+                with oom_recovery.match_inference_mode(dec):
+                    dec.to(device="cpu")
                 moved += 1
         except Exception:
             pass
     _cached_decoders[:] = alive
     return moved
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
 
 class PreviewDecoder(nn.Module):
@@ -464,30 +459,29 @@ class PreviewDecoder(nn.Module):
         self._last_preview: torch.Tensor | None = None
         self._last_preview_shapes = None
         self._last_error: str | None = None
+        self._offloaded_on_oom: bool = False
 
     def _skip_preview(self, shapes) -> torch.Tensor:
         if self._last_preview is not None and self._last_preview_shapes == shapes:
             return self._last_preview.to(dtype=torch.float32).clone()
         return torch.full((1, 3, 16, 16), STORYBOARD_BG, dtype=torch.float32)
 
-    def _guard_cuda_vram(self, rows: int, cols: int, shapes) -> tuple[int, int, torch.Tensor | None]:
-        """Downgrade storyboard to middle frame or skip preview safely when CUDA free VRAM is low."""
-        weight = self.decoder[1].weight
-        active_device = self._preferred_device or weight.device
-        free_vram = _free_cuda_vram(active_device)
-        if free_vram is None:
-            return rows, cols, None
-        if free_vram < MIN_PREVIEW_VRAM_BYTES:
-            if weight.device.type != "cpu":
-                self.to(device="cpu")
-            return 1, 1, self._skip_preview(shapes)
-        if free_vram < MIN_STORYBOARD_VRAM_BYTES:
-            if weight.device.type == "cpu" and active_device.type == "cuda":
-                return 1, 1, self._skip_preview(shapes)
-            return 1, 1, None
-        if weight.device.type == "cpu" and active_device.type == "cuda":
-            self.to(device=active_device)
-        return rows, cols, None
+    def _handle_oom(self, exc: BaseException, shapes) -> torch.Tensor:
+        from . import oom_recovery
+
+        self._offloaded_on_oom = True
+        try:
+            first_param = next(self.parameters(), None)
+            if first_param is not None and first_param.device.type != "cpu":
+                with oom_recovery.match_inference_mode(self):
+                    self.to(device="cpu")
+        except Exception:
+            pass
+        msg = f"{type(exc).__name__}: {exc}"
+        if msg != self._last_error:
+            self._last_error = msg
+            logger.warning(f"[MiniMax H3] taeh3 preview OOM; skipping previews until next run ({msg})")
+        return self._skip_preview(shapes)
 
     @torch.no_grad()
     def forward(self, sample):
@@ -495,13 +489,26 @@ class PreviewDecoder(nn.Module):
         from . import oom_diag
         from .streams import preview_frame
         shapes = self.shapes_of()
+        if shapes != self._last_preview_shapes:
+            self._offloaded_on_oom = False
+            self._last_preview_shapes = shapes
+            self._last_preview = None
+        if self._offloaded_on_oom:
+            return self._skip_preview(shapes)
         rows, cols = parse_preview_grid(self.grid_of()) if self.grid_of is not None else (1, 1)
         if not self.temporal:
             try:
-                rows, cols, skipped = self._guard_cuda_vram(rows, cols, shapes)
-                if skipped is not None:
-                    return skipped
                 weight = self.decoder[1].weight
+                if (
+                    self._preferred_device is not None
+                    and self._preferred_device.type == "cuda"
+                    and weight.device.type == "cpu"
+                ):
+                    from . import oom_recovery
+
+                    with oom_recovery.match_inference_mode(self):
+                        self.to(device=self._preferred_device)
+                    weight = self.decoder[1].weight
                 with oom_diag.phase("taeh3_preview"):
                     if (
                         rows * cols > 1
@@ -530,8 +537,8 @@ class PreviewDecoder(nn.Module):
             except ValueError:
                 raise
             except Exception as e:
-                if "out of memory" in str(e).lower() or isinstance(e, getattr(torch, "OutOfMemoryError", ())):
-                    oom_diag.report_if_oom(e, force=True)
+                if _is_cuda_oom(e):
+                    return self._handle_oom(e, shapes)
                 msg = f"{type(e).__name__}: {e}"
                 if msg != self._last_error:
                     self._last_error = msg
@@ -540,10 +547,17 @@ class PreviewDecoder(nn.Module):
         if shapes is None or sample.shape[-1] != shapes.video_size + int(torch.tensor(shapes.audio[1:]).prod()):
             raise ValueError("[MiniMax H3] the preview latent does not belong to the current H3 generation")
         try:
-            rows, cols, skipped = self._guard_cuda_vram(rows, cols, shapes)
-            if skipped is not None:
-                return skipped
             weight = self.decoder[1].weight
+            if (
+                self._preferred_device is not None
+                and self._preferred_device.type == "cuda"
+                and weight.device.type == "cpu"
+            ):
+                from . import oom_recovery
+
+                with oom_recovery.match_inference_mode(self):
+                    self.to(device=self._preferred_device)
+                weight = self.decoder[1].weight
             with oom_diag.phase("taeh3_preview"):
                 video, _ = shapes.unpack(sample[:1])
                 video = video.to(weight.device, weight.dtype)
@@ -558,8 +572,8 @@ class PreviewDecoder(nn.Module):
         except ValueError:
             raise
         except Exception as e:
-            if "out of memory" in str(e).lower() or isinstance(e, getattr(torch, "OutOfMemoryError", ())):
-                oom_diag.report_if_oom(e, force=True)
+            if _is_cuda_oom(e):
+                return self._handle_oom(e, shapes)
             msg = f"{type(e).__name__}: {e}"
             if msg != self._last_error:
                 self._last_error = msg

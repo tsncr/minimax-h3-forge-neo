@@ -664,7 +664,16 @@ class FromLatentTests(unittest.TestCase):
                 self.unet = types.SimpleNamespace(
                     model=types.SimpleNamespace(diffusion_model=types.SimpleNamespace(generation=None))
                 )
-                self.forge_objects = types.SimpleNamespace(unet=self.unet)
+                self.forge_objects = types.SimpleNamespace(
+                    unet=self.unet,
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
                 self.forge_objects_original = types.SimpleNamespace(unet=self.unet)
                 self.generation = None
 
@@ -897,7 +906,16 @@ class FromLatentTests(unittest.TestCase):
         class ChunkEngine:
             def __init__(self):
                 self.unet = object()
-                self.forge_objects = types.SimpleNamespace(unet=self.unet)
+                self.forge_objects = types.SimpleNamespace(
+                    unet=self.unet,
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
                 self.video_shift = 12.0
                 self.audio_shift = 12.0
                 self.first_frame = None
@@ -912,6 +930,7 @@ class FromLatentTests(unittest.TestCase):
                         video_size=24 * 12 * 16 * 16,
                         audio=(1, 32, 2, 65),
                         pack=lambda v, a: torch.zeros(1, 1, 1, 1),
+                        unpack=lambda _x: (torch.zeros(1, 24, 12, 16, 16), torch.zeros(1, 32, 2, 65)),
                     ),
                     video_latent=torch.zeros(1, 24, 12, 16, 16),
                     audio_latent=torch.zeros(1, 32, 2, 65),
@@ -1142,7 +1161,16 @@ class FromLatentTests(unittest.TestCase):
         class ChunkEngine:
             def __init__(self):
                 self.unet = FakeUnet()
-                self.forge_objects = types.SimpleNamespace(unet=self.unet)
+                self.forge_objects = types.SimpleNamespace(
+                    unet=self.unet,
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
                 self.video_shift = 12.0
                 self.audio_shift = 12.0
                 self.first_frame = None
@@ -1157,6 +1185,7 @@ class FromLatentTests(unittest.TestCase):
                         video_size=24 * 12 * 16 * 16,
                         audio=(1, 32, 2, 65),
                         pack=lambda v, a: torch.zeros(1, 1, 1, 1),
+                        unpack=lambda _x: (torch.zeros(1, 24, 12, 16, 16), torch.zeros(1, 32, 2, 65)),
                     ),
                     video_latent=torch.zeros(1, 24, 12, 16, 16),
                     audio_latent=torch.zeros(1, 32, 2, 65),
@@ -1629,7 +1658,16 @@ class FromLatentTests(unittest.TestCase):
                 self.capture_latents = False
                 self.video_shift = 12.0
                 self.audio_shift = 3.0
-                self.forge_objects = types.SimpleNamespace(unet=object())
+                self.forge_objects = types.SimpleNamespace(
+                    unet=object(),
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
                 self.generation = types.SimpleNamespace(
                     seed=1,
                     shapes=types.SimpleNamespace(
@@ -1637,6 +1675,7 @@ class FromLatentTests(unittest.TestCase):
                         video_size=24 * 12 * 16 * 16,
                         audio=(1, 32, 2, 65),
                         pack=lambda _v, _a: torch.zeros(1, 1, 1, 1),
+                        unpack=lambda _x: (torch.zeros(1, 24, 12, 16, 16), torch.zeros(1, 32, 2, 65)),
                     ),
                     video_latent=torch.zeros(1, 24, 12, 16, 16),
                     audio_latent=torch.zeros(1, 32, 2, 65),

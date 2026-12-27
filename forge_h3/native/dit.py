@@ -27,89 +27,10 @@ PROJ_CHUNK = 4096
 
 
 @contextlib.contextmanager
-def _stage_cpu_weights(modules, device):
-    """Temporarily stage offloaded CPU linear weights onto `device` once for a chunk loop.
-
-    Saves exact `_parameters` entries and restores them in `finally:` so `filebacked` mmap views remain
-    untouched. Skips layers carrying `weight_function`/`bias_function` or weights that cannot move via `.to`.
-    """
-    if not (isinstance(device, torch.device) and device.type == "cuda"):
-        yield
-        return
-    saved: list[tuple[nn.Module, str, object]] = []
-    try:
-        for mod in modules:
-            if mod is None:
-                continue
-            if getattr(mod, "weight_function", None) or getattr(mod, "bias_function", None):
-                continue
-            params = getattr(mod, "_parameters", None)
-            if not isinstance(params, dict) or "weight" not in params:
-                continue
-            w = params["weight"]
-            if w is None or getattr(getattr(w, "device", None), "type", None) != "cpu":
-                continue
-            if not callable(getattr(w, "to", None)):
-                continue
-            try:
-                moved_w = w.to(device=device)
-                if isinstance(w, nn.Parameter) and not isinstance(moved_w, nn.Parameter):
-                    moved_w = nn.Parameter(moved_w, requires_grad=False)
-            except RuntimeError as exc:
-                if oom_recovery.is_oom_error(exc):
-                    break
-                continue
-            except Exception:
-                continue
-            saved.append((mod, "weight", w))
-            params["weight"] = moved_w
-            b = params.get("bias")
-            if (
-                b is not None
-                and getattr(getattr(b, "device", None), "type", None) == "cpu"
-                and callable(getattr(b, "to", None))
-            ):
-                try:
-                    moved_b = b.to(device=device)
-                    if isinstance(b, nn.Parameter) and not isinstance(moved_b, nn.Parameter):
-                        moved_b = nn.Parameter(moved_b, requires_grad=False)
-                    saved.append((mod, "bias", b))
-                    params["bias"] = moved_b
-                except Exception:
-                    pass
-        yield
-    finally:
-        for mod, name, orig in reversed(saved):
-            mod._parameters[name] = orig
-
-
-@contextlib.contextmanager
 def _stage_chunked_layers(modules, device, dtype):
-    """Stage streamed LoRA weights and offloaded CPU base weights once across a chunked linear loop."""
+    """Stage streamed LoRA weights once across a chunked linear loop."""
     with lora.stage_chunked(modules, device, dtype):
-        with _stage_cpu_weights(modules, device):
-            yield
-
-
-@contextlib.contextmanager
-def _bind_pre_mod(module, pre_mod, dtype=None, half_guard=None):
-    """Temporarily bind a fused per-chunk norm+modulation callable on an Attention or MLP module."""
-    prev_mod = getattr(module, "_pre_mod", None)
-    prev_dtype = getattr(module, "_pre_mod_dtype", None)
-    prev_guard = getattr(module, "_half_guard", None)
-    module._pre_mod = pre_mod
-    if dtype is not None or hasattr(module, "_pre_mod_dtype"):
-        module._pre_mod_dtype = dtype
-    if half_guard is not None or hasattr(module, "_half_guard"):
-        module._half_guard = half_guard
-    try:
         yield
-    finally:
-        module._pre_mod = prev_mod
-        if dtype is not None or hasattr(module, "_pre_mod_dtype"):
-            module._pre_mod_dtype = prev_dtype
-        if half_guard is not None or hasattr(module, "_half_guard"):
-            module._half_guard = prev_guard
 
 
 def chunked_linear(layer, x, chunk: int | None = None):
@@ -167,8 +88,6 @@ class Attention(nn.Module):
         if gate_compress:
             # VSA gate of the FastH3 weights, unused by the dense forward
             self.to_gate_compress = nn.Linear(hidden, inner, bias=False, dtype=dtype, device=device)
-        self._pre_mod = None
-        self._pre_mod_dtype = None
 
     def _project_qkv(self, x, pre_mod=None, target_dtype=None):
         s = x.shape[0]
@@ -198,12 +117,10 @@ class Attention(nn.Module):
                 v[start:end] = pv.view(end - start, self.heads, self.head_dim)
         return q, k, v
 
-    def forward(self, x, rope_freqs=None, transformer_options=None):
-        pre_mod = getattr(self, "_pre_mod", None)
-        pre_mod_dtype = getattr(self, "_pre_mod_dtype", None)
+    def forward(self, x, rope_freqs=None, transformer_options=None, pre_mod=None, pre_mod_dtype=None):
         options = transformer_options or {}
         if pre_mod_dtype is not None and pre_mod_dtype != x.dtype:
-            x_probe = x.new_empty(1, dtype=pre_mod_dtype).expand(x.shape[0],)
+            x_probe = x.new_empty(1, 1, dtype=pre_mod_dtype).expand(x.shape)
         else:
             x_probe = x
         veda = options.get("minimax_h3_veda")
@@ -251,12 +168,8 @@ class MLP(nn.Module):
         super().__init__()
         self.fc1 = nn.Linear(hidden, ffn * 2, bias=False, dtype=dtype, device=device)
         self.fc2 = nn.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
-        self._pre_mod = None
-        self._half_guard = None
 
-    def forward(self, x):
-        pre_mod = getattr(self, "_pre_mod", None)
-        half_guard = getattr(self, "_half_guard", None)
+    def forward(self, x, pre_mod=None, half_guard=None):
         if half_guard is not None:
             chunk = min(oom_recovery.mlp_chunk_size(MLP_CHUNK), half.WIDE_ROWS)
             fn = half._mlp_wide if half_guard.wide else half._mlp_normal
@@ -404,37 +317,23 @@ class DiTBlock(nn.Module):
         guard = (transformer_options or {}).get(half.OPTION)
         if guard is not None:
             return self._forward_half(x, t_emb, mod_segments, rope_freqs, transformer_options, guard)
-        opts = transformer_options or {}
-        dit_model = opts.get("_h3_dit_model")
-        block_index = opts.get("block_index")
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
 
         def _norm_mod_attn(x_slice, start, end):
             return _mod_scale_shift_slice(self.norm1(x_slice), shift_msa, scale_msa, mod_segments, start, end)
 
-        def _run_attn():
-            with _bind_pre_mod(self.attn, _norm_mod_attn):
-                return self.attn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-
-        attn = oom_recovery.run_dit_op("dit_attn", _run_attn, dit_model=dit_model, block_index=block_index)
+        attn = self.attn(x, rope_freqs=rope_freqs, transformer_options=transformer_options, pre_mod=_norm_mod_attn)
         x = _mod_gate(x, gate_msa, attn, mod_segments)
         del attn
 
         def _norm_mod_mlp(x_slice, start, end):
             return _mod_scale_shift_slice(self.norm2(x_slice), shift_mlp, scale_mlp, mod_segments, start, end)
 
-        def _run_mlp():
-            with _bind_pre_mod(self.mlp, _norm_mod_mlp):
-                return self.mlp(x)
-
-        mlp_out = oom_recovery.run_dit_op("dit_mlp", _run_mlp, dit_model=dit_model, block_index=block_index)
+        mlp_out = self.mlp(x, pre_mod=_norm_mod_mlp)
         return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
 
     def _forward_half(self, x, t_emb, mod_segments, rope_freqs, transformer_options, guard):
         # x is the float32 stream; attention and MLP run in float16 (half.py)
-        opts = transformer_options or {}
-        dit_model = opts.get("_h3_dit_model")
-        block_index = opts.get("block_index")
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
         attn_scale = half.WIDE_ATTN_SCALE if guard.wide else half.ATTN_SCALE
         inv_attn_scale = 1.0 / attn_scale
@@ -443,23 +342,20 @@ class DiTBlock(nn.Module):
             h_c = _mod_scale_shift_slice(half.rms_norm(self.norm1, x_slice), shift_msa, scale_msa, mod_segments, start, end)
             return h_c.mul_(inv_attn_scale).to(torch.float16)
 
-        def _run_attn():
-            with _bind_pre_mod(self.attn, _norm_mod_attn_half, torch.float16):
-                out = self.attn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-            return out.float().mul_(attn_scale)
-
-        attn = oom_recovery.run_dit_op("dit_attn", _run_attn, dit_model=dit_model, block_index=block_index)
+        attn = self.attn(
+            x,
+            rope_freqs=rope_freqs,
+            transformer_options=transformer_options,
+            pre_mod=_norm_mod_attn_half,
+            pre_mod_dtype=torch.float16,
+        ).float().mul_(attn_scale)
         x = _mod_gate(x, gate_msa, attn, mod_segments)
         del attn
 
         def _norm_mod_mlp_half(x_slice, start, end):
             return _mod_scale_shift_slice(half.rms_norm(self.norm2, x_slice), shift_mlp, scale_mlp, mod_segments, start, end)
 
-        def _run_mlp():
-            with _bind_pre_mod(self.mlp, _norm_mod_mlp_half, torch.float16, half_guard=guard):
-                return self.mlp(x)
-
-        mlp_out = oom_recovery.run_dit_op("dit_mlp", _run_mlp, dit_model=dit_model, block_index=block_index)
+        mlp_out = self.mlp(x, pre_mod=_norm_mod_mlp_half, half_guard=guard)
         return _mod_gate(x, gate_mlp, mlp_out, mod_segments)
 
 

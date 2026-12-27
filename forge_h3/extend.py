@@ -14,7 +14,6 @@ import ntpath
 import os
 import re
 import secrets
-import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
@@ -180,54 +179,6 @@ def check_head_phase_alignment(source_latent_t: int, head_latent_t: int, target_
         )
 
 
-_FINITE_VERIFIED: dict[int, tuple[weakref.ReferenceType, int]] = {}
-
-
-def _evict_finite_verified(tid: int, ref: weakref.ReferenceType) -> None:
-    entry = _FINITE_VERIFIED.get(tid)
-    if entry is not None and entry[0] is ref:
-        _FINITE_VERIFIED.pop(tid, None)
-
-
-def _tensor_version(tensor: torch.Tensor) -> int | None:
-    if not isinstance(tensor, torch.Tensor):
-        return None
-    if getattr(tensor, "is_inference", None) is not None and tensor.is_inference():
-        return None
-    try:
-        return int(tensor._version)
-    except RuntimeError:
-        return None
-
-
-def _is_finite_verified(tensor: torch.Tensor) -> bool:
-    ver = _tensor_version(tensor)
-    if ver is None:
-        return False
-    entry = _FINITE_VERIFIED.get(id(tensor))
-    if entry is None:
-        return False
-    ref, cached_ver = entry
-    return ref() is tensor and cached_ver == ver
-
-
-def _mark_finite_verified(tensor: torch.Tensor) -> None:
-    ver = _tensor_version(tensor)
-    if ver is None:
-        return
-    tid = id(tensor)
-    existing = _FINITE_VERIFIED.get(tid)
-    if existing is not None and existing[0]() is tensor:
-        _FINITE_VERIFIED[tid] = (existing[0], ver)
-        return
-    try:
-        ref = weakref.ref(tensor)
-        _FINITE_VERIFIED[tid] = (ref, ver)
-        weakref.finalize(tensor, _evict_finite_verified, tid, ref)
-    except TypeError:
-        pass
-
-
 def _to_cpu_float(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.device.type == "cpu" and tensor.dtype == torch.float32 and not tensor.requires_grad:
         return tensor
@@ -235,11 +186,10 @@ def _to_cpu_float(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _ensure_finite(tensor: torch.Tensor, label: str) -> None:
-    if not tensor.numel() or _is_finite_verified(tensor):
+    if not tensor.numel():
         return
     if not (bool(torch.isfinite(tensor.amax())) and bool(torch.isfinite(tensor.amin()))):
         raise H3Error(f"{label} contains NaN or Inf values.")
-    _mark_finite_verified(tensor)
 
 
 # Linear crossfade widths for latent seam stitching (audio: 8 steps = 0.2 s at 40 Hz).
@@ -1207,10 +1157,7 @@ def blend_video_latent_append(
     blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, acc.device, 5)
     mixed = acc[:, :, -blend_lat:] * (1.0 - alpha) + nxt[:, :, ov_lat - blend_lat:ov_lat] * alpha
-    result = torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
-    if validate_accumulated or _is_finite_verified(accumulated):
-        _mark_finite_verified(result)
-    return result
+    return torch.cat([acc[:, :, :-blend_lat], mixed, nxt[:, :, ov_lat:]], dim=2).contiguous()
 
 
 def blend_audio_latent_append(
@@ -1235,14 +1182,10 @@ def blend_audio_latent_append(
         raise H3Error(f"Next audio latent ({nxt.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
-        result = torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
-    else:
-        alpha = _latent_blend_weights(blend_at, acc.device, 4)
-        mixed = acc[..., -blend_at:] * (1.0 - alpha) + nxt[..., ov_at - blend_at:ov_at] * alpha
-        result = torch.cat([acc[..., :-blend_at], mixed, nxt[..., ov_at:]], dim=-1).contiguous()
-    if validate_accumulated or _is_finite_verified(accumulated):
-        _mark_finite_verified(result)
-    return result
+        return torch.cat([acc, nxt[..., ov_at:]], dim=-1).contiguous()
+    alpha = _latent_blend_weights(blend_at, acc.device, 4)
+    mixed = acc[..., -blend_at:] * (1.0 - alpha) + nxt[..., ov_at - blend_at:ov_at] * alpha
+    return torch.cat([acc[..., :-blend_at], mixed, nxt[..., ov_at:]], dim=-1).contiguous()
 
 
 def blend_video_latent_prepend(
@@ -1272,10 +1215,7 @@ def blend_video_latent_prepend(
     blend_lat = min(VIDEO_LATENT_BLEND_FRAMES, ov_lat)
     alpha = _latent_blend_weights(blend_lat, prev.device, 5)
     mixed = prev[:, :, ov_start:ov_start + blend_lat] * (1.0 - alpha) + acc[:, :, :blend_lat] * alpha
-    result = torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
-    if validate_accumulated or _is_finite_verified(accumulated):
-        _mark_finite_verified(result)
-    return result
+    return torch.cat([prev[:, :, :ov_start], mixed, acc[:, :, blend_lat:]], dim=2).contiguous()
 
 
 def blend_audio_latent_prepend(
@@ -1301,14 +1241,10 @@ def blend_audio_latent_prepend(
     ov_start = prev.shape[-1] - ov_at
     blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
     if blend_at <= 0:
-        result = torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
-    else:
-        alpha = _latent_blend_weights(blend_at, prev.device, 4)
-        mixed = prev[..., ov_start:ov_start + blend_at] * (1.0 - alpha) + acc[..., :blend_at] * alpha
-        result = torch.cat([prev[..., :ov_start], mixed, acc[..., blend_at:]], dim=-1).contiguous()
-    if validate_accumulated or _is_finite_verified(accumulated):
-        _mark_finite_verified(result)
-    return result
+        return torch.cat([prev[..., :ov_start], acc], dim=-1).contiguous()
+    alpha = _latent_blend_weights(blend_at, prev.device, 4)
+    mixed = prev[..., ov_start:ov_start + blend_at] * (1.0 - alpha) + acc[..., :blend_at] * alpha
+    return torch.cat([prev[..., :ov_start], mixed, acc[..., blend_at:]], dim=-1).contiguous()
 
 
 def append_latent_window(
@@ -1324,12 +1260,10 @@ def append_latent_window(
     if acc_v is None:
         validate_video_latent(next_v, "Next video latent")
         out_v = _to_cpu_float(next_v).contiguous()
-        _mark_finite_verified(out_v)
         out_a = None
         if next_a is not None:
             validate_audio_latent(next_a, "Next audio latent")
             out_a = _to_cpu_float(next_a).contiguous()
-            _mark_finite_verified(out_a)
         return out_v, out_a
     video = blend_video_latent_append(acc_v, next_v, overlap_frames, validate_accumulated=validate_accumulated)
     audio = blend_audio_latent_append(acc_a, next_a, overlap_frames, validate_accumulated=validate_accumulated)
@@ -1349,12 +1283,10 @@ def prepend_latent_window(
     if acc_v is None:
         validate_video_latent(prev_v, "Previous video latent")
         out_v = _to_cpu_float(prev_v).contiguous()
-        _mark_finite_verified(out_v)
         out_a = None
         if prev_a is not None:
             validate_audio_latent(prev_a, "Previous audio latent")
             out_a = _to_cpu_float(prev_a).contiguous()
-            _mark_finite_verified(out_a)
         return out_v, out_a
     video = blend_video_latent_prepend(prev_v, acc_v, overlap_frames, validate_accumulated=validate_accumulated)
     audio = blend_audio_latent_prepend(prev_a, acc_a, overlap_frames, validate_accumulated=validate_accumulated)

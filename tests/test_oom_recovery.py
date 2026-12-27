@@ -79,121 +79,6 @@ class OomRecoveryUnitTests(unittest.TestCase):
 
 
 @unittest.skipIf(torch is None, "needs torch")
-class Layer1DiTOpTests(unittest.TestCase):
-    def setUp(self):
-        import forge_stubs
-
-        forge_stubs.install_comfy_kitchen_shim()
-        from forge_h3.native import dit, oom_recovery
-
-        self.dit = dit
-        self.rec = oom_recovery
-        self.rec.reset()
-
-    def tearDown(self):
-        self.rec.reset()
-
-    def _build_block(self):
-        torch.manual_seed(0)
-        return self.dit.DiTBlock(hidden=16, heads=2, head_dim=8, ffn=32, t_dim=8, eps=1e-6, qk_eps=1e-6)
-
-    def test_attn_oom_evicts_lora_unloads_other_models_halves_chunk_and_matches(self):
-        block = self._build_block()
-        x = torch.randn(10, 16)
-        t_emb = torch.randn(1, 8)
-        mod_segments = [(0, 10, 0)]
-        expected = block(x.clone(), t_emb, mod_segments, None, {"block_index": 3})
-
-        dit_marker = object()
-        other_unloaded = []
-
-        class _LM:
-            def __init__(self, model, name):
-                self.model = model
-                self.name = name
-
-            def model_unload(self):
-                other_unloaded.append(self.name)
-
-        dit_lm = _LM(types.SimpleNamespace(model=types.SimpleNamespace(diffusion_model=dit_marker)), "dit")
-        te_lm = _LM(types.SimpleNamespace(model=object()), "text_encoder")
-        stubs, mm = _fake_backend_mm([te_lm, dit_lm])
-
-        attn_calls = 0
-        orig_attn = block.attn.forward
-
-        def flaky_attn(h, rope_freqs=None, transformer_options=None):
-            nonlocal attn_calls
-            attn_calls += 1
-            if attn_calls <= 2:
-                raise _cuda_oom()
-            return orig_attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
-
-        with patch.dict(sys.modules, stubs), patch.object(block.attn, "forward", side_effect=flaky_attn):
-            out = block(x.clone(), t_emb, mod_segments, None, {"block_index": 3, "_h3_dit_model": dit_marker})
-
-        torch.testing.assert_close(out, expected)
-        self.assertEqual(attn_calls, 3)
-        self.assertEqual(other_unloaded, ["text_encoder"])
-        self.assertEqual([lm.name for lm in mm.current_loaded_models], ["dit"])
-        self.assertTrue(self.rec.lora_cache_disabled())
-        self.assertEqual(self.rec.proj_chunk_size(), 2048)
-        self.assertEqual(self.rec.mlp_chunk_size(), 2048)
-        self.assertEqual(self.rec.extra_video_reserve_bytes(), 1536 * 2**20)
-        self.assertEqual(self.rec.snapshot()["recoveries"], 1)
-
-    def test_mlp_oom_retries_only_mlp_and_matches(self):
-        block = self._build_block()
-        x = torch.randn(10, 16)
-        t_emb = torch.randn(1, 8)
-        mod_segments = [(0, 10, 0)]
-        expected = block(x.clone(), t_emb, mod_segments, None, {"block_index": 5})
-
-        attn_calls = 0
-        mlp_calls = 0
-        orig_attn = block.attn.forward
-        orig_mlp = block.mlp.forward
-
-        def count_attn(*a, **k):
-            nonlocal attn_calls
-            attn_calls += 1
-            return orig_attn(*a, **k)
-
-        def flaky_mlp(h):
-            nonlocal mlp_calls
-            mlp_calls += 1
-            if mlp_calls == 1:
-                raise _cuda_oom()
-            return orig_mlp(h)
-
-        stubs, _mm = _fake_backend_mm([])
-        with (
-            patch.dict(sys.modules, stubs),
-            patch.object(block.attn, "forward", side_effect=count_attn),
-            patch.object(block.mlp, "forward", side_effect=flaky_mlp),
-        ):
-            out = block(x.clone(), t_emb, mod_segments, None, {"block_index": 5})
-
-        torch.testing.assert_close(out, expected)
-        self.assertEqual(attn_calls, 1)
-        self.assertEqual(mlp_calls, 2)
-
-    def test_exhausted_rungs_reraise_cleanly(self):
-        calls = 0
-
-        def always_oom():
-            nonlocal calls
-            calls += 1
-            raise _cuda_oom("persistent OOM")
-
-        stubs, _mm = _fake_backend_mm([])
-        with patch.dict(sys.modules, stubs), self.assertRaises(RuntimeError):
-            self.rec.run_dit_op("dit_attn", always_oom, block_index=0)
-        # Initial attempt + 4 rungs max (evict, 2048, 1024, 512).
-        self.assertEqual(calls, 5)
-
-
-@unittest.skipIf(torch is None, "needs torch")
 class Layer2DiTStepTests(unittest.TestCase):
     def setUp(self):
         import forge_stubs
@@ -624,7 +509,16 @@ class Layer4MultiWindowTests(unittest.TestCase):
                 self.capture_latents = False
                 self.video_shift = 12.0
                 self.audio_shift = 3.0
-                self.forge_objects = types.SimpleNamespace(unet=object())
+                self.forge_objects = types.SimpleNamespace(
+                    unet=object(),
+                    vae=types.SimpleNamespace(
+                        device=torch.device("cpu"),
+                        vae_dtype=torch.float32,
+                        first_stage_model=types.SimpleNamespace(
+                            decode=lambda z: torch.zeros(1, 3, extend.pixel_frames(int(z.shape[2])), int(z.shape[3]) * 16, int(z.shape[4]) * 16)
+                        ),
+                    ),
+                )
                 self.generation = types.SimpleNamespace(
                     seed=1,
                     shapes=types.SimpleNamespace(
@@ -632,6 +526,7 @@ class Layer4MultiWindowTests(unittest.TestCase):
                         video_size=24 * 12 * 16 * 16,
                         audio=(1, 32, 2, 65),
                         pack=lambda _v, _a: torch.zeros(1, 1, 1, 1),
+                        unpack=lambda _x: (torch.zeros(1, 24, 12, 16, 16), torch.zeros(1, 32, 2, 65)),
                     ),
                     video_latent=torch.zeros(1, 24, 12, 16, 16),
                     audio_latent=torch.zeros(1, 32, 2, 65),

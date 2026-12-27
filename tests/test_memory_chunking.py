@@ -108,55 +108,8 @@ class MemoryChunkingTests(unittest.TestCase):
                 actual = half.mlp(mlp, x, guard)
         self.assertTrue(torch.allclose(expected, actual, atol=1e-4))
 
-    def test_stage_cpu_weights_stages_once_and_restores_filebacked_identity(self):
-        dit, _ = self._load_dit()
-        torch.manual_seed(6)
-        layer = nn.Linear(16, 24, bias=True)
-        layer.weight_function = []
-        layer.bias_function = []
-        orig_weight = layer._parameters["weight"]
-        orig_bias = layer._parameters["bias"]
-
-        moved_targets = []
-        fake_cuda = torch.device("cuda:0")
-
-        class _TrackableParam(nn.Parameter):
-            def __new__(cls, data):
-                return nn.Parameter.__new__(cls, data, requires_grad=False)
-
-            def to(self, *args, **kwargs):
-                moved_targets.append(kwargs.get("device", args[0] if args else None))
-                # Return a detached CPU tensor so test runs without a GPU.
-                return self.data.clone()
-
-        layer._parameters["weight"] = _TrackableParam(orig_weight.data.clone())
-        orig_tracked = layer._parameters["weight"]
-
-        with dit._stage_cpu_weights((layer,), fake_cuda):
-            self.assertIsNot(layer._parameters["weight"], orig_tracked)
-            self.assertEqual(moved_targets, [fake_cuda])
-        # Exact original parameter object is restored (preserves filebacked mmap identity).
-        self.assertIs(layer._parameters["weight"], orig_tracked)
-        self.assertIs(layer._parameters["bias"], orig_bias)
-
-        # Layers with non-empty weight_function are skipped.
-        moved_targets.clear()
-        layer.weight_function = [object()]
-        with dit._stage_cpu_weights((layer,), fake_cuda):
-            self.assertIs(layer._parameters["weight"], orig_tracked)
-        self.assertEqual(moved_targets, [])
-
-        # Exception inside body still restores original parameter.
-        layer.weight_function = []
-        with self.assertRaises(ValueError):
-            with dit._stage_cpu_weights((layer,), fake_cuda):
-                self.assertIsNot(layer._parameters["weight"], orig_tracked)
-                raise ValueError("boom")
-        self.assertIs(layer._parameters["weight"], orig_tracked)
-
-    def test_dit_block_fused_norm_mod_matches_reference_and_oom_retry_safe(self):
+    def test_dit_block_fused_norm_mod_matches_reference(self):
         dit, half = self._load_dit()
-        from forge_h3.native import oom_recovery
 
         torch.manual_seed(7)
         block = dit.DiTBlock(hidden=16, heads=2, head_dim=8, ffn=24, t_dim=8, eps=1e-5, qk_eps=1e-5)
@@ -193,49 +146,6 @@ class MemoryChunkingTests(unittest.TestCase):
         self.assertEqual(norm1_rows, [8, 8, 8, 8, 3])
         self.assertEqual(norm2_rows, [8, 8, 8, 8, 3])
         self.assertTrue(torch.allclose(fused_out, ref_x, atol=1e-5))
-
-        # OOM mid-chunk inside qkv_proj and mlp.fc1 must leave x intact and retry to identical output.
-        oom_recovery.reset()
-        qkv_calls = 0
-        fc1_calls = 0
-        orig_qkv = block.attn.qkv_proj.forward
-        orig_fc1 = block.mlp.fc1.forward
-
-        def flaky_qkv(inp):
-            nonlocal qkv_calls
-            qkv_calls += 1
-            if qkv_calls == 3:
-                raise RuntimeError("CUDA out of memory")
-            return orig_qkv(inp)
-
-        def flaky_fc1(inp):
-            nonlocal fc1_calls
-            fc1_calls += 1
-            if fc1_calls == 2:
-                raise RuntimeError("CUDA out of memory")
-            return orig_fc1(inp)
-
-        fake_backend = types.ModuleType("backend")
-        fake_mm = types.ModuleType("backend.memory_management")
-        fake_mm.current_loaded_models = []
-        fake_backend.memory_management = fake_mm
-        try:
-            with (
-                torch.no_grad(),
-                patch.dict(sys.modules, {"backend": fake_backend, "backend.memory_management": fake_mm}),
-                patch.object(dit, "PROJ_CHUNK", 8),
-                patch.object(dit, "MLP_CHUNK", 8),
-                patch.object(oom_recovery, "proj_chunk_size", return_value=8),
-                patch.object(oom_recovery, "mlp_chunk_size", return_value=8),
-                patch.object(block.attn.qkv_proj, "forward", side_effect=flaky_qkv),
-                patch.object(block.mlp.fc1, "forward", side_effect=flaky_fc1),
-            ):
-                retried_out = block(x.clone(), t_emb, mod_segments, None, {"block_index": 1})
-            self.assertTrue(torch.allclose(retried_out, ref_x, atol=1e-5))
-            self.assertGreater(qkv_calls, 5)
-            self.assertGreater(fc1_calls, 5)
-        finally:
-            oom_recovery.reset()
 
         # _forward_half (normal and wide) fused chunking matches unchunked half reference.
         half_block = dit.DiTBlock(hidden=16, heads=2, head_dim=8, ffn=24, t_dim=8, eps=1e-5, qk_eps=1e-5)

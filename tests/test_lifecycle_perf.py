@@ -868,42 +868,35 @@ class TAEH3PerfAndOffloadTests(unittest.TestCase):
         for idx, frame in zip(targets, streamed):
             self.assertLess(float((full[:, idx] - frame).abs().max()), 1e-11)
 
-    def test_preview_vram_guard_downgrades_storyboard_and_skips_when_starved(self):
+    def test_preview_oom_offloads_to_cpu_and_skips_until_next_run(self):
         from forge_h3.native.streams import stream_shapes
 
-        shapes = stream_shapes(22, 64, 32)
-        packed = shapes.pack(torch.randn(shapes.video), torch.randn(shapes.audio))
-        preview = self.taeh3.PreviewDecoder(lambda: shapes, temporal=True, grid_of=lambda: self.taeh3.PREVIEW_GRID_2X2)
+        shapes_a = stream_shapes(22, 64, 32)
+        shapes_b = stream_shapes(22, 64, 64)
+        packed_a = shapes_a.pack(torch.randn(shapes_a.video), torch.randn(shapes_a.audio))
+        packed_b = shapes_b.pack(torch.randn(shapes_b.video), torch.randn(shapes_b.audio))
+        preview = self.taeh3.PreviewDecoder(lambda: shapes_a, temporal=True, grid_of=lambda: self.taeh3.PREVIEW_GRID_2X2)
         preview.decoder.load_state_dict(self.decoder.state_dict())
         preview.eval()
-        # Simulate a CUDA-bound decoder (by patching _free_cuda_vram and pretending active device is cuda).
-        preview._preferred_device = torch.device("cuda", 0)
+        preview._preferred_device = torch.device("cpu")
 
-        # 1. Below 512 MiB (e.g. 300 MiB) while resident on CUDA -> downgrades 2x2 to single middle frame.
-        fake_cuda_dev = types.SimpleNamespace(type="cuda")
-        fake_weight = types.SimpleNamespace(device=fake_cuda_dev)
-        with (
-            patch.object(self.taeh3, "_free_cuda_vram", return_value=300 * 1024 * 1024),
-            patch.object(preview, "_guard_cuda_vram", wraps=preview._guard_cuda_vram),
-        ):
-            # When weight is on CPU and preferred is CUDA, <512 MiB skips without moving onto starved GPU.
-            out_offloaded = preview(packed)
-            self.assertEqual(tuple(out_offloaded.shape), (1, 3, 16, 16))
+        # 1. Simulate CUDA OOM during preview decode -> skips cleanly without raising and sets _offloaded_on_oom.
+        with patch.object(self.taeh3, "decode_storyboard", side_effect=RuntimeError("CUDA out of memory")):
+            out_oom = preview(packed_a)
+        self.assertEqual(tuple(out_oom.shape), (1, 3, 16, 16))
+        self.assertTrue(preview._offloaded_on_oom)
 
-        # Test direct downgrade branch when weight appears on CUDA (mock weight device in _guard_cuda_vram).
-        orig_weight = preview.decoder[1].weight
-        with patch.object(self.taeh3, "_free_cuda_vram", return_value=300 * 1024 * 1024):
-            with patch.object(preview.decoder[1], "_parameters", {"weight": fake_weight}):
-                rows, cols, skipped = preview._guard_cuda_vram(2, 2, shapes)
-        self.assertEqual((rows, cols), (1, 1))
-        self.assertIsNone(skipped)
-        self.assertIs(preview.decoder[1].weight, orig_weight)
+        # 2. Subsequent step on the same shapes skips decode immediately.
+        with patch.object(self.taeh3, "decode_storyboard", side_effect=AssertionError("must skip after OOM")):
+            out_skipped = preview(packed_a)
+        self.assertEqual(tuple(out_skipped.shape), (1, 3, 16, 16))
 
-        # 2. Below 192 MiB -> offloads to CPU and returns safe placeholder (or last preview if cached).
-        with patch.object(self.taeh3, "_free_cuda_vram", return_value=64 * 1024 * 1024):
-            out_starved = preview(packed)
-        self.assertEqual(tuple(out_starved.shape), (1, 3, 16, 16))
-        self.assertTrue(float(out_starved.min()) >= 0.0 and float(out_starved.max()) <= 1.0)
+        # 3. Changing shapes (next run) resets _offloaded_on_oom and decodes normally again.
+        preview.shapes_of = lambda: shapes_b
+        out_next = preview(packed_b)
+        self.assertFalse(preview._offloaded_on_oom)
+        self.assertEqual(out_next.ndim, 4)
+        self.assertTrue(float(out_next.min()) >= 0.0 and float(out_next.max()) <= 1.0)
 
     def test_offload_cached_to_cpu_called_by_oom_recovery_unload_all_models(self):
         preview = self.taeh3.PreviewDecoder(lambda: None, temporal=False)

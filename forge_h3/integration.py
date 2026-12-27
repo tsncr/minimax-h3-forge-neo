@@ -1371,8 +1371,6 @@ def _is_from_latent_decoupled_eligible(p, request, engine) -> bool:
         return False
     if request.output != "Video":
         return False
-    if getattr(engine, "better_sound", False):
-        return False
     source_state = getattr(p, "h3_video_hires_source", None)
     if source_state is None or getattr(source_state, "video_latent", None) is None:
         return False
@@ -1722,9 +1720,7 @@ def _run_continuation_windows(p, request, continuation, engine, first_frames, fi
                               stream_fps: int = FPS, stream_result: dict | None = None):
     """Chain Windows 2..N in-memory using clean-latent tails, saving a checkpoint after every window."""
     extra_kw = {}
-    if stream_output_path is not None and video_hires._accepts_kwarg(
-        continuation_runner.run_continuation_windows, "stream_output_path"
-    ):
+    if stream_output_path is not None:
         extra_kw.update(
             stream_output_path=stream_output_path,
             stream_ffmpeg=stream_ffmpeg,

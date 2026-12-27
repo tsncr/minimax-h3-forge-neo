@@ -53,60 +53,26 @@ def _synthetic_audio(num_frames: int, *, fps: int = FPS, sample_rate: int = SAMP
 # ---------------------------------------------------------------------------
 
 
-def test_detect_nvenc_env_override_and_caching(monkeypatch):
-    media._NVENC_CACHE.clear()
+def test_video_encoder_defaults_x264_and_respects_opt_in_nvenc(monkeypatch):
     fake_exe = "/fake/bin/ffmpeg-test"
 
-    # 1. Listed + 1-frame null test succeeds -> cached True
-    calls: list[list[str]] = []
-
-    def fake_probe_ok(cmd, *, input_bytes=None, timeout=15):
-        calls.append(cmd)
-        if "-encoders" in cmd:
-            return 0, b" V..... h264_nvenc           NVIDIA NVENC H.264 encoder\n"
-        return 0, b""
-
-    monkeypatch.delenv("H3_DISABLE_NVENC", raising=False)
-    monkeypatch.setattr(media, "_probe_process", fake_probe_ok)
-
-    assert media._detect_nvenc(fake_exe) is True
-    assert len(calls) == 2
-    assert media._video_encoder_args(fake_exe) == ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18"]
-    # Cached on second call (no extra subprocess probes)
-    assert media._detect_nvenc(fake_exe) is True
-    assert len(calls) == 2
-
-    # 2. H3_DISABLE_NVENC=1 forces fallback even when cached True
-    monkeypatch.setenv("H3_DISABLE_NVENC", "1")
-    assert media._detect_nvenc(fake_exe) is False
+    # 1. Default without Forge Settings / h3_use_nvenc=False -> libx264
+    monkeypatch.setattr(media, "_nvenc_opted_in", lambda: False)
     assert media._video_encoder_args(fake_exe) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    assert media._video_encoder_args(fake_exe, width=1920, height=1080) == [
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18"
+    ]
 
-    # 3. Listed in -encoders but null encode fails (headless/CPU CI) -> cached False
-    monkeypatch.delenv("H3_DISABLE_NVENC", raising=False)
-    media._NVENC_CACHE.clear()
-    calls.clear()
+    # 2. Opt-in h3_use_nvenc=True -> h264_nvenc with -rc vbr -b:v 0 for <=4096 px
+    monkeypatch.setattr(media, "_nvenc_opted_in", lambda: True)
+    assert media._video_encoder_args(fake_exe, width=1920, height=1080) == [
+        "-c:v", "h264_nvenc", "-rc", "vbr", "-b:v", "0", "-preset", "p4", "-cq", "18"
+    ]
 
-    def fake_probe_no_gpu(cmd, *, input_bytes=None, timeout=15):
-        calls.append(cmd)
-        if "-encoders" in cmd:
-            return 0, b" V..... h264_nvenc\n"
-        return 1, b""
-
-    monkeypatch.setattr(media, "_probe_process", fake_probe_no_gpu)
-    assert media._detect_nvenc(fake_exe) is False
-    assert len(calls) == 2
-    assert media._video_encoder_args(fake_exe) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
-    # Still cached False
-    assert media._detect_nvenc(fake_exe) is False
-    assert len(calls) == 2
-
-    # 4. Absent from -encoders -> only 1 probe call, cached False
-    media._NVENC_CACHE.clear()
-    calls.clear()
-    monkeypatch.setattr(media, "_probe_process", lambda cmd, **kw: (calls.append(cmd) or (0, b" V..... libx264\n")))
-    assert media._detect_nvenc(fake_exe) is False
-    assert len(calls) == 1
-    media._NVENC_CACHE.clear()
+    # 3. Explicit allow_nvenc=False always overrides opt-in
+    assert media._video_encoder_args(fake_exe, width=1920, height=1080, allow_nvenc=False) == [
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -364,76 +330,111 @@ def test_stitch_bridge_single_pass_ffmpeg_e2e(tmp_path, b_start, b_end, with_aud
 
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg/FFprobe required")
-def test_nvenc_4096_dim_guard_runtime_fallback_and_popen_isolation(tmp_path, monkeypatch):
+def test_nvenc_4096_dim_guard_and_runtime_fallback(tmp_path, monkeypatch):
     exe = shutil.which("ffmpeg")
     assert exe
-    monkeypatch.delenv("H3_DISABLE_NVENC", raising=False)
-    media._NVENC_CACHE[exe] = True
-    try:
-        # <= 4096px selects h264_nvenc; > 4096px skips h264_nvenc cleanly
-        assert media._video_encoder_args(exe, width=4096, height=2160)[1] == "h264_nvenc"
-        assert media._video_encoder_args(exe, width=4098, height=2160) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
-        assert media._video_encoder_args(exe, width=2048, height=4098) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    monkeypatch.setattr(media, "_nvenc_opted_in", lambda: True)
 
-        # Runtime NVENC failure in export_video cleanly retries with libx264 (simulated by forcing cached True on CPU/CI
-        # or forcing h264_nvenc command to fail on first attempt).
-        frames = _synthetic_frames(12, 64, 64)
-        real_popen = subprocess.Popen
-        export_encoders: list[str] = []
+    # <= 4096px selects h264_nvenc VBR CQ 18; > 4096px skips h264_nvenc cleanly
+    assert media._video_encoder_args(exe, width=4096, height=2160) == [
+        "-c:v", "h264_nvenc", "-rc", "vbr", "-b:v", "0", "-preset", "p4", "-cq", "18"
+    ]
+    assert media._video_encoder_args(exe, width=4098, height=2160) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    assert media._video_encoder_args(exe, width=2048, height=4098) == ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
 
-        def _fail_nvenc_popen(cmd, **kw):
-            if "-c:v" in cmd:
-                enc = cmd[cmd.index("-c:v") + 1]
-                export_encoders.append(enc)
-                if enc == "h264_nvenc":
-                    cmd = [c if c != "h264_nvenc" else "no-such-nvenc-encoder" for c in cmd]
-            return real_popen(cmd, **kw)
+    # Runtime NVENC failure in export_video cleanly retries with libx264
+    frames = _synthetic_frames(12, 64, 64)
+    real_popen = subprocess.Popen
+    export_encoders: list[str] = []
 
-        out_export = tmp_path / "fallback_export.mp4"
-        with mock.patch("forge_h3.media.subprocess.Popen", side_effect=_fail_nvenc_popen):
-            media.export_video(frames, None, out_export, ffmpeg=exe)
-        assert export_encoders == ["h264_nvenc", "libx264"]
-        assert out_export.is_file()
-        assert int(_ffprobe(out_export)["streams"][0]["nb_frames"]) == 12
+    def _fail_nvenc_popen(cmd, **kw):
+        if "-c:v" in cmd:
+            enc = cmd[cmd.index("-c:v") + 1]
+            export_encoders.append(enc)
+            if enc == "h264_nvenc":
+                cmd = [c if c != "h264_nvenc" else "no-such-nvenc-encoder" for c in cmd]
+        return real_popen(cmd, **kw)
 
-        # Runtime NVENC failure in stitch_videos & stitch_three_videos cleanly retries with libx264
-        seg1 = tmp_path / "s1.mp4"
-        seg2 = tmp_path / "s2.mp4"
-        seg3 = tmp_path / "s3.mp4"
-        with mock.patch.dict(media._NVENC_CACHE, {exe: False}):
-            media.export_video(_synthetic_frames(20, 64, 64, base_r=20), None, seg1, ffmpeg=exe)
-            media.export_video(_synthetic_frames(20, 64, 64, base_r=80), None, seg2, ffmpeg=exe)
-            media.export_video(_synthetic_frames(20, 64, 64, base_r=140), None, seg3, ffmpeg=exe)
+    out_export = tmp_path / "fallback_export.mp4"
+    with mock.patch("forge_h3.media.subprocess.Popen", side_effect=_fail_nvenc_popen):
+        media.export_video(frames, None, out_export, ffmpeg=exe)
+    assert export_encoders == ["h264_nvenc", "libx264"]
+    assert out_export.is_file()
+    assert int(_ffprobe(out_export)["streams"][0]["nb_frames"]) == 12
 
-        real_run = subprocess.run
-        stitch_encoders: list[str] = []
+    # Runtime NVENC failure in StreamingVideoWriter (_start OSError and first-chunk BrokenPipeError) falls back to libx264
+    stream_encoders_start: list[str] = []
 
-        def _fail_nvenc_run(cmd, **kw):
-            if "-c:v" in cmd:
-                enc = cmd[cmd.index("-c:v") + 1]
-                stitch_encoders.append(enc)
-                if enc == "h264_nvenc":
-                    return subprocess.CompletedProcess(cmd, 1, b"", b"nvenc session limit reached")
-            return real_run(cmd, **kw)
+    def _fail_nvenc_start(cmd, **kw):
+        if "-c:v" in cmd:
+            enc = cmd[cmd.index("-c:v") + 1]
+            stream_encoders_start.append(enc)
+            if enc == "h264_nvenc":
+                raise OSError("nvenc unavailable")
+        return real_popen(cmd, **kw)
 
-        out_stitch2 = tmp_path / "fallback_stitch2.mp4"
-        out_stitch3 = tmp_path / "fallback_stitch3.mp4"
-        with mock.patch("forge_h3.media.subprocess.run", side_effect=_fail_nvenc_run):
-            media.stitch_videos(seg1, seg2, out_stitch2, crossfade_frames=4, first_frames=20, ffmpeg=exe)
-            media.stitch_three_videos(
-                seg1, seg2, seg3, out_stitch3,
-                crossfade_first=4, crossfade_second=4, first_frames=20, middle_frames=20, ffmpeg=exe,
-            )
-        assert stitch_encoders == ["h264_nvenc", "libx264", "h264_nvenc", "libx264"]
-        assert out_stitch2.is_file()
-        assert out_stitch3.is_file()
+    out_stream_start = tmp_path / "fallback_stream_start.mp4"
+    with mock.patch("forge_h3.media.subprocess.Popen", side_effect=_fail_nvenc_start):
+        with media.StreamingVideoWriter(fps=FPS, ffmpeg=exe, scratch_parent=tmp_path) as writer:
+            writer.write_frames(frames)
+            writer.finalize(out_stream_start)
+    assert stream_encoders_start == ["h264_nvenc", "libx264", "copy"]
+    assert int(_ffprobe(out_stream_start)["streams"][0]["nb_frames"]) == 12
 
-        # _probe_process uses unbound _REAL_POPEN so patching media.subprocess.Popen never hijacks probes
-        media._NVENC_CACHE.pop(exe, None)
-        with mock.patch("forge_h3.media.subprocess.Popen", side_effect=AssertionError("Popen mock must not be hit")):
-            _ = media._detect_nvenc(exe)
-    finally:
-        media._NVENC_CACHE.pop(exe, None)
+    stream_encoders_pipe: list[str] = []
+
+    def _fail_nvenc_pipe(cmd, **kw):
+        if "-c:v" in cmd:
+            enc = cmd[cmd.index("-c:v") + 1]
+            stream_encoders_pipe.append(enc)
+            if enc == "h264_nvenc":
+                bad = mock.MagicMock()
+                bad.stdin.write.side_effect = BrokenPipeError("nvenc session limit")
+                bad.wait.return_value = 1
+                bad.poll.return_value = 1
+                return bad
+        return real_popen(cmd, **kw)
+
+    out_stream_pipe = tmp_path / "fallback_stream_pipe.mp4"
+    with mock.patch("forge_h3.media.subprocess.Popen", side_effect=_fail_nvenc_pipe):
+        with media.StreamingVideoWriter(fps=FPS, ffmpeg=exe, scratch_parent=tmp_path) as writer:
+            writer.write_frames(frames)
+            writer.finalize(out_stream_pipe)
+    assert stream_encoders_pipe == ["h264_nvenc", "libx264", "copy"]
+    assert int(_ffprobe(out_stream_pipe)["streams"][0]["nb_frames"]) == 12
+
+    # Runtime NVENC failure in stitch_videos & stitch_three_videos cleanly retries with libx264
+    seg1 = tmp_path / "s1.mp4"
+    seg2 = tmp_path / "s2.mp4"
+    seg3 = tmp_path / "s3.mp4"
+    monkeypatch.setattr(media, "_nvenc_opted_in", lambda: False)
+    media.export_video(_synthetic_frames(20, 64, 64, base_r=20), None, seg1, ffmpeg=exe)
+    media.export_video(_synthetic_frames(20, 64, 64, base_r=80), None, seg2, ffmpeg=exe)
+    media.export_video(_synthetic_frames(20, 64, 64, base_r=140), None, seg3, ffmpeg=exe)
+
+    monkeypatch.setattr(media, "_nvenc_opted_in", lambda: True)
+    real_run = subprocess.run
+    stitch_encoders: list[str] = []
+
+    def _fail_nvenc_run(cmd, **kw):
+        if "-c:v" in cmd:
+            enc = cmd[cmd.index("-c:v") + 1]
+            stitch_encoders.append(enc)
+            if enc == "h264_nvenc":
+                return subprocess.CompletedProcess(cmd, 1, b"", b"nvenc session limit reached")
+        return real_run(cmd, **kw)
+
+    out_stitch2 = tmp_path / "fallback_stitch2.mp4"
+    out_stitch3 = tmp_path / "fallback_stitch3.mp4"
+    with mock.patch("forge_h3.media.subprocess.run", side_effect=_fail_nvenc_run):
+        media.stitch_videos(seg1, seg2, out_stitch2, crossfade_frames=4, first_frames=20, ffmpeg=exe)
+        media.stitch_three_videos(
+            seg1, seg2, seg3, out_stitch3,
+            crossfade_first=4, crossfade_second=4, first_frames=20, middle_frames=20, ffmpeg=exe,
+        )
+    assert stitch_encoders == ["h264_nvenc", "libx264", "h264_nvenc", "libx264"]
+    assert out_stitch2.is_file()
+    assert out_stitch3.is_file()
 
 
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg/FFprobe required")

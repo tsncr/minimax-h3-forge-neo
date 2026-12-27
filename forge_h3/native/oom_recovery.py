@@ -15,7 +15,6 @@ from dataclasses import dataclass
 
 DEFAULT_PROJ_CHUNK = 4096
 DEFAULT_MLP_CHUNK = 4096
-MIN_TOKEN_CHUNK = 512
 DEFAULT_VAE_MAX_TILE_BATCH = 4
 
 DIT_STEP_BUMPS_BYTES = (1536 * 2**20, 3 * 2**30, 6 * 2**30)
@@ -152,108 +151,6 @@ def _matches_model(lm, keep_model) -> bool:
     return getattr(inner, "diffusion_model", None) is keep_model
 
 
-def _keep_patcher_ids(keep_model) -> tuple[set[int], list]:
-    keep_ids: set[int] = set()
-    keep_loaded: list = []
-    if keep_model is None:
-        return keep_ids, keep_loaded
-    keep_ids.add(id(keep_model))
-    try:
-        from backend import memory_management
-
-        for lm in getattr(memory_management, "current_loaded_models", ()) or ():
-            if callable(getattr(lm, "is_dead", None)) and lm.is_dead():
-                continue
-            patcher = getattr(lm, "model", None)
-            if patcher is None:
-                continue
-            if _matches_model(lm, keep_model):
-                keep_loaded.append(lm)
-                keep_ids.add(id(patcher))
-                for extra in getattr(patcher, "extra_model_patchers_during_sampling", ()) or ():
-                    keep_ids.add(id(extra))
-                    inner_e = getattr(extra, "model", None)
-                    if inner_e is not None:
-                        keep_ids.add(id(inner_e))
-    except Exception:
-        pass
-    if keep_ids:
-        try:
-            from backend import memory_management
-
-            for lm in getattr(memory_management, "current_loaded_models", ()) or ():
-                if lm in keep_loaded:
-                    continue
-                if callable(getattr(lm, "is_dead", None)) and lm.is_dead():
-                    continue
-                patcher = getattr(lm, "model", None)
-                if patcher is None:
-                    continue
-                if id(patcher) in keep_ids or id(getattr(patcher, "model", None)) in keep_ids:
-                    keep_loaded.append(lm)
-        except Exception:
-            pass
-    return keep_ids, keep_loaded
-
-
-def unload_other_models(keep_model=None) -> int:
-    """Unload all Forge-tracked GPU models except `keep_model` and its active extra patchers."""
-    unloaded = 0
-    try:
-        from backend import memory_management
-
-        loaded = getattr(memory_management, "current_loaded_models", None)
-        keep_ids, keep_loaded = _keep_patcher_ids(keep_model)
-        free_fn = getattr(memory_management, "free_memory", None)
-        if callable(free_fn) and loaded:
-            # Prefer Forge's native free_memory(..., keep_loaded=...) when available.
-            device = None
-            for lm in loaded:
-                dev = getattr(lm, "device", None)
-                if dev is not None:
-                    device = dev
-                    break
-            if device is None:
-                get_dev = getattr(memory_management, "get_torch_device", None)
-                device = get_dev() if callable(get_dev) else None
-            if device is not None:
-                before = len(loaded)
-                try:
-                    free_fn(1e30, device, keep_loaded=keep_loaded)
-                    after = len(loaded)
-                    clear_gpu_cache()
-                    return max(0, before - after)
-                except TypeError:
-                    pass
-        if loaded is not None:
-            for idx in range(len(loaded) - 1, -1, -1):
-                lm = loaded[idx]
-                if callable(getattr(lm, "is_dead", None)) and lm.is_dead():
-                    continue
-                patcher = getattr(lm, "model", None)
-                if patcher is None:
-                    continue
-                if (
-                    id(patcher) in keep_ids
-                    or id(getattr(patcher, "model", None)) in keep_ids
-                    or _matches_model(lm, keep_model)
-                ):
-                    continue
-                try:
-                    lm.model_unload()
-                except Exception:
-                    continue
-                try:
-                    loaded.pop(idx)
-                    unloaded += 1
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    clear_gpu_cache()
-    return unloaded
-
-
 def unload_all_models(*, mm=None) -> None:
     """Evict LoRA caches, offload cached TAEH3 preview models, ask Forge to unload all models, and clear CUDA cache."""
     evict_lora_caches(disable_future=False)
@@ -299,100 +196,6 @@ def _find_loaded_patcher(dit_model):
     return None, 0
 
 
-def _halve_chunks() -> bool:
-    """Halve DiT token chunk sizes down to MIN_TOKEN_CHUNK; return True if either changed."""
-    new_proj = max(MIN_TOKEN_CHUNK, _state.proj_chunk // 2)
-    new_mlp = max(MIN_TOKEN_CHUNK, _state.mlp_chunk // 2)
-    changed = (new_proj < _state.proj_chunk) or (new_mlp < _state.mlp_chunk)
-    _state.proj_chunk = new_proj
-    _state.mlp_chunk = new_mlp
-    return changed
-
-
-def _force_min_chunks() -> bool:
-    changed = (_state.proj_chunk > MIN_TOKEN_CHUNK) or (_state.mlp_chunk > MIN_TOKEN_CHUNK)
-    _state.proj_chunk = MIN_TOKEN_CHUNK
-    _state.mlp_chunk = MIN_TOKEN_CHUNK
-    return changed
-
-
-def run_dit_op(op_name: str, fn, *, dit_model=None, block_index: int | None = None):
-    """Layer 1 recovery: retry a single pure DiT sub-block op (`attn` or `mlp`) on OOM."""
-    try:
-        return fn()
-    except BaseException as exc:
-        if not is_oom_error(exc):
-            raise
-        last_exc = exc
-
-    block_tag = f" block {block_index}" if block_index is not None else ""
-    max_attempts = 4
-    attempt = 0
-    did_gc_only = False
-
-    def _retry(action: str):
-        nonlocal attempt, last_exc
-        attempt += 1
-        print(
-            f"[MiniMax H3] OOM in {op_name}{block_tag}: {action}; retrying op ({attempt}/{max_attempts})",
-            flush=True,
-        )
-        try:
-            result = fn()
-            _state.recoveries += 1
-            return True, result
-        except BaseException as retry_exc:
-            if not is_oom_error(retry_exc):
-                raise
-            last_exc = retry_exc
-            return False, None
-
-    # Rung 1: evict LoRA caches + unload competing non-DiT models + clear CUDA cache.
-    was_disabled = _state.disable_lora_cache
-    evicted = evict_lora_caches(disable_future=True)
-    unloaded = unload_other_models(keep_model=dit_model)
-    if not was_disabled or evicted > 0 or unloaded > 0:
-        parts = ["evicted LoRA cache"]
-        if unloaded > 0:
-            parts.append(f"unloaded {unloaded} competing model(s)")
-        ok, result = _retry(", ".join(parts))
-        if ok:
-            return result
-    elif not did_gc_only:
-        did_gc_only = True
-        clear_gpu_cache()
-        ok, result = _retry("cleared CUDA cache")
-        if ok:
-            return result
-
-    # Rung 2: halve token chunks and bump future video reserve gently.
-    chunk_changed = _halve_chunks()
-    prev_reserve = _state.extra_video_reserve_bytes
-    _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, DIT_STEP_BUMPS_BYTES[0])
-    reserve_changed = _state.extra_video_reserve_bytes > prev_reserve
-    if chunk_changed or reserve_changed:
-        clear_gpu_cache()
-        ok, result = _retry(f"halved token chunk to {_state.proj_chunk}/{_state.mlp_chunk}")
-        if ok:
-            return result
-
-    # Rung 3: halve token chunks again.
-    if _halve_chunks():
-        clear_gpu_cache()
-        ok, result = _retry(f"halved token chunk to {_state.proj_chunk}/{_state.mlp_chunk}")
-        if ok:
-            return result
-
-    # Rung 4: force minimum token chunks.
-    if _force_min_chunks():
-        clear_gpu_cache()
-        ok, result = _retry(f"forced minimum token chunk {_state.proj_chunk}/{_state.mlp_chunk}")
-        if ok:
-            return result
-
-    raise last_exc
-
-
 def _estimate_forge_base_memory(dit_model, unet_patcher) -> int:
     """Estimate Forge Neo's baseline memory_required([1, 1, 1, packed]) for the active generation, or 0."""
     try:
@@ -427,11 +230,6 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
         is_final = attempt >= max_retries
         unet_patcher, prev_loaded = _find_loaded_patcher(dit_model)
         _state.disable_lora_cache = True
-        prev_chunks = (_state.proj_chunk, _state.mlp_chunk)
-        target_chunk = 1024 if attempt == 1 else MIN_TOKEN_CHUNK
-        _state.proj_chunk = min(_state.proj_chunk, target_chunk)
-        _state.mlp_chunk = min(_state.mlp_chunk, target_chunk)
-
         bump = DIT_STEP_BUMPS_BYTES[min(attempt - 1, len(DIT_STEP_BUMPS_BYTES) - 1)]
         ratchet_bump = DIT_STEP_BUMPS_BYTES[-1] if is_final else bump
 
@@ -481,25 +279,23 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
                 continue
             if is_final:
                 print(
-                    f"[MiniMax H3] OOM in DiT step: switching KModel to minimal VRAM offload "
-                    f"(chunk={_state.proj_chunk}); retrying this step only ({attempt}/{max_retries})",
+                    f"[MiniMax H3] OOM in DiT step: switching KModel to minimal VRAM offload; "
+                    f"retrying this step only ({attempt}/{max_retries})",
                     flush=True,
                 )
             else:
                 print(
                     f"[MiniMax H3] OOM in DiT step: shedding ~{bump / _GIB:.1f} GiB from KModel "
-                    f"(memory_required ~{target_req / _GIB:.1f} GiB, chunk={_state.proj_chunk}); "
+                    f"(memory_required ~{target_req / _GIB:.1f} GiB); "
                     f"retrying this step only ({attempt}/{max_retries})",
                     flush=True,
                 )
         else:
             _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, start_extra + ratchet_bump)
             evict_lora_caches(disable_future=True)
-            unload_other_models(keep_model=dit_model)
             clear_gpu_cache()
             print(
-                f"[MiniMax H3] OOM in DiT step: cleared caches (chunk={_state.proj_chunk}); "
-                f"retrying this step only ({attempt}/{max_retries})",
+                f"[MiniMax H3] OOM in DiT step: cleared caches; retrying this step only ({attempt}/{max_retries})",
                 flush=True,
             )
 
@@ -511,7 +307,7 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
             if not is_oom_error(retry_exc):
                 raise
             last_exc = retry_exc
-            if unet_patcher is None and prev_chunks == (MIN_TOKEN_CHUNK, MIN_TOKEN_CHUNK):
+            if unet_patcher is None and attempt >= 1:
                 break
 
     raise last_exc
@@ -585,26 +381,16 @@ def _load_patcher_for_stage(
     patcher,
     mem_required: int,
     *,
-    use_inference_mode_false: bool = False,
     prefer_single: bool,
     mm=None,
 ) -> None:
     if mm is None:
         from backend import memory_management as mm
 
-    def _do_load():
-        if prefer_single and mem_required <= 0 and hasattr(mm, "load_model_gpu"):
-            mm.load_model_gpu(patcher)
-        else:
-            mm.load_models_gpu([patcher], memory_required=int(mem_required))
-
-    if use_inference_mode_false:
-        import torch
-
-        with torch.inference_mode(False), torch.no_grad():
-            _do_load()
+    if prefer_single and mem_required <= 0 and hasattr(mm, "load_model_gpu"):
+        mm.load_model_gpu(patcher)
     else:
-        _do_load()
+        mm.load_models_gpu([patcher], memory_required=int(mem_required))
 
 
 def run_vae_decode(
@@ -614,22 +400,15 @@ def run_vae_decode(
     decode_fn,
     *,
     allow_tile_cap: bool = True,
-    inference_mode_false_load: bool = False,
     max_retries: int = 3,
     mm=None,
 ):
     """Layer 3 recovery: retry VAE decode / LatentUpscaler3D stage by unloading competing models & capping tiles."""
-    del inference_mode_false_load  # Unified match_inference_mode handles both inference- and ordinary-born models.
     initial_mem = int(base_memory_required) + (_state.extra_vae_reserve_bytes if allow_tile_cap else 0)
     prev_mem = initial_mem
     try:
         with match_inference_mode(patcher):
-            _load_patcher_for_stage(
-                patcher,
-                initial_mem,
-                prefer_single=(initial_mem <= 0),
-                mm=mm,
-            )
+            _load_patcher_for_stage(patcher, initial_mem, prefer_single=(initial_mem <= 0), mm=mm)
             return decode_fn()
     except BaseException as exc:
         if not is_oom_error(exc):
@@ -654,12 +433,7 @@ def run_vae_decode(
         )
         try:
             with match_inference_mode(patcher):
-                _load_patcher_for_stage(
-                    patcher,
-                    target_mem,
-                    prefer_single=False,
-                    mm=mm,
-                )
+                _load_patcher_for_stage(patcher, target_mem, prefer_single=False, mm=mm)
                 result = decode_fn()
             _state.recoveries += 1
             return result
@@ -683,7 +457,6 @@ def run_window_stage(stage_name: str, fn, *, on_retry=None, max_retries: int = 2
     for attempt in range(1, max_retries + 1):
         unload_all_models()
         _state.disable_lora_cache = True
-        _halve_chunks()
         bump = DIT_STEP_BUMPS_BYTES[min(attempt - 1, len(DIT_STEP_BUMPS_BYTES) - 1)]
         _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, bump)
         if on_retry is not None:

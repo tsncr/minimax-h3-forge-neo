@@ -980,8 +980,8 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             def sample_img2img(self, _p, x, *_a, **_k):
                 return x
 
-        # 1) Better Sound active -> falls back to per-window decode_first_stage path.
-        engine_bs, v_model_bs, _, _, _ = _build_decoupled_engine(better_sound=True)
+        # 1) Better Sound active -> NOW decoupled (Phase 3 streams downscaled proxy frames and runs redo_with_engine once).
+        engine_bs, v_model_bs, a_model_bs, _, _ = _build_decoupled_engine(better_sound=True)
         engine_bs.prepare(39, 128, 128, 100)
         stubs, _shared, _events, _unloads = self._make_runtime_patches(_Sampler())
         req = types.SimpleNamespace(width=128, height=128, frames=39, include_audio=True, output="Video")
@@ -1001,12 +1001,24 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 "kwargs": {},
             },
         )
-        self.assertFalse(integration._is_from_latent_decoupled_eligible(p_bs, req, engine_bs))
+        self.assertTrue(integration._is_from_latent_decoupled_eligible(p_bs, req, engine_bs))
+
+        from forge_h3 import media
+        from forge_h3.native import better_sound as bs_mod
+
+        redo_calls = []
+        redone_audio = torch.full((1, 32, 2, 65), 0.25)
+
+        def _fake_redo(eng, proxy_frames, aud):
+            redo_calls.append((tuple(proxy_frames.shape), tuple(aud.shape)))
+            return redone_audio
 
         with (
             patch.dict(sys.modules, stubs),
             patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
             patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(bs_mod, "redo_with_engine", side_effect=_fake_redo),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
             tempfile.TemporaryDirectory() as tmp,
         ):
             stream_res: dict = {}
@@ -1015,10 +1027,10 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 source_state=source,
                 windows=wins,
                 prompts=["scene 1", "scene 2", "scene 3"],
-                first_frames=np.zeros((39, 128, 128, 3), dtype=np.uint8),
-                first_audio=np.zeros((2, round(39 / 24.0 * 32000)), dtype=np.float32),
-                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
-                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=None,
+                first_audio_latent=None,
                 upscaler_path="u.safetensors",
                 regen_lora=None,
                 crossfade_frames=6,
@@ -1032,9 +1044,15 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 stream_result=stream_res,
             )
             self.assertEqual(res[7], 3)
-            self.assertEqual(engine_bs.decode_first_stage_calls, 2)
-            self.assertEqual(len(v_model_bs.calls), 0)
-            self.assertFalse(stream_res["wrote_video"])
+            self.assertEqual(engine_bs.decode_first_stage_calls, 0)
+            self.assertEqual(len(v_model_bs.calls), 1)
+            self.assertEqual(len(redo_calls), 1)
+            # Proxy frames are [3, T, sh, sw] downscaled to better_sound.small_size
+            sw, sh = bs_mod.small_size(128, 128)
+            self.assertEqual(redo_calls[0][0][0], 3)
+            self.assertEqual(redo_calls[0][0][2:], (sh, sw))
+            self.assertEqual(len(a_model_bs.calls), 1)
+            self.assertTrue(stream_res["wrote_video"])
 
         # 2) De-Smear active -> NOW decoupled (full-clip De-Smear once, single-pass VAE decode with hold collapse).
         engine_ds, v_model_ds, a_model_ds, _, _ = _build_decoupled_engine(better_sound=False)

@@ -110,44 +110,6 @@ class Phase1BoundaryFixesTests(unittest.TestCase):
         self.assertGreater(load_calls[0][1], 5 * gib)
         self.assertGreater(load_calls[1][1], load_calls[0][1])
 
-    def test_c3_unload_other_models_skips_dead_and_keeps_extra_patchers(self):
-        from forge_h3.native import oom_recovery
-
-        extra = types.SimpleNamespace(name="FunControl")
-        dit = types.SimpleNamespace()
-        unet_patcher = types.SimpleNamespace(
-            model=types.SimpleNamespace(diffusion_model=dit),
-            extra_model_patchers_during_sampling=[extra],
-        )
-        other = types.SimpleNamespace(name="Other")
-        unloaded_names = []
-
-        class _LM:
-            def __init__(self, model, *, dead=False, fail=False):
-                self.model = model
-                self._dead = dead
-                self._fail = fail
-
-            def is_dead(self):
-                return self._dead
-
-            def model_unload(self):
-                if self._fail:
-                    raise AttributeError("broken model")
-                unloaded_names.append(getattr(self.model, "name", "dit"))
-
-        loaded = [_LM(unet_patcher), _LM(extra), _LM(None), _LM(other, dead=True), _LM(other)]
-        fake_mm = types.SimpleNamespace(current_loaded_models=loaded)
-        fake_backend = types.ModuleType("backend")
-        fake_backend.memory_management = fake_mm
-
-        with patch.dict(sys.modules, {"backend": fake_backend, "backend.memory_management": fake_mm}):
-            count = oom_recovery.unload_other_models(keep_model=dit)
-
-        self.assertEqual(count, 1)
-        self.assertEqual(unloaded_names, ["Other"])
-        self.assertEqual(len(loaded), 4)
-
     def test_c4_detach_cpu_gguf_before_bake_protects_original_mmap(self):
         from forge_h3.native import filebacked
 

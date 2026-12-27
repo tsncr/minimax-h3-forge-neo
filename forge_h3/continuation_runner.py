@@ -576,7 +576,6 @@ def run_continuation_windows(
     last_running_total = prev_total_frames + max(
         0, acc_frame_count // fps_mult - (continuation.overlap_frames if cont_source else 0)
     )
-    p.h3_continuation_wrote_final_full = False
     stream_full_prev_video = (
         extend.portable_video_path(
             stream_target,
@@ -678,8 +677,6 @@ def run_continuation_windows(
                     reserve_low_rank_fn=getattr(p, "h3_reserve_low_rank_fn", None),
                     base_unet=base_unet,
                     cond_override=(cur_c, cur_uc, orig_kwargs.get("image_conditioning")),
-                    desmear=getattr(p, "h3_desmear", None),
-                    desmear_model=getattr(p, "h3_desmear_model", None),
                 )
             else:
                 shape = engine.prepare(request.frames, request.width, request.height, win_seed)
@@ -964,7 +961,6 @@ def run_continuation_windows(
             pass
 
     p.h3_continuation_full_result = (full_video_latent, full_audio_latent, window_specs)
-    p.h3_continuation_wrote_final_full = wrote_final_full
     if stream_result is not None:
         if stream_wrote_video and stream_target is not None:
             stream_result["wrote_video"] = True

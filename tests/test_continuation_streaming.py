@@ -378,7 +378,6 @@ def test_run_continuation_windows_streaming_bit_exact_and_bounded_ram(tmp_path, 
         "total_frames": len(ref_frames),
         "wrote_final_full": True,
     }
-    assert fake_p.h3_continuation_wrote_final_full is True
 
 
 # ---------------------------------------------------------------------------
@@ -578,7 +577,6 @@ def test_run_continuation_windows_streaming_interrupt_flushes_tail_and_full_ckpt
         "total_frames": len(ref_frames_2),
         "wrote_final_full": True,
     }
-    assert fake_p.h3_continuation_wrote_final_full is True
 
     # Final .h3full was flushed on interrupt with completed 2 windows
     full_path = extend.full_latent_path_for(ckpt)
@@ -772,7 +770,6 @@ def test_run_continuation_windows_backward_prepend_falls_back_non_streaming(tmp_
     assert _SpyStreamingWriter.instances == []
     assert stream_result.get("wrote_video") is False
     assert stream_result.get("wrote_final_full") is False
-    assert fake_p.h3_continuation_wrote_final_full is False
     assert not out_mp4.exists()
     # Full prepended frames returned in RAM
     expected = extend.blend_video_prepend(windows_u8[1], windows_u8[0], overlap, crossfade)
@@ -846,7 +843,6 @@ def test_run_continuation_windows_h3_upscale_falls_back_non_streaming(tmp_path):
     assert _SpyStreamingWriter.instances == []
     assert stream_result.get("wrote_video") is False
     assert stream_result.get("wrote_final_full") is False
-    assert fake_p.h3_continuation_wrote_final_full is False
     expected = extend.blend_video_append(windows_u8[0], windows_u8[1], overlap, crossfade)
     expected = extend.blend_video_append(expected, windows_u8[2], overlap, crossfade)
     assert np.array_equal(frames, expected)
@@ -939,7 +935,6 @@ def test_h3full_checkpoint_throttling_6_windows(tmp_path, use_streaming):
     assert full_windows == [4, 6]
     # wrote_final_full is True ONLY when stream_wrote_video populated previous_video with the finalized MP4
     assert stream_result["wrote_final_full"] is use_streaming
-    assert fake_p.h3_continuation_wrote_final_full is use_streaming
 
     full_path = extend.full_latent_path_for(ckpt)
     loaded = extend.load_checkpoint(full_path)
@@ -1064,7 +1059,6 @@ def test_h3full_checkpoint_4_windows_writes_exactly_once_and_respects_disabled_f
 
     assert full_windows == []
     assert stream_result_off["wrote_final_full"] is False
-    assert fake_p.h3_continuation_wrote_final_full is False
 
 
 def test_run_continuation_windows_streaming_interrupt_before_win2_flushes_win1(tmp_path):
@@ -1144,7 +1138,6 @@ def test_run_continuation_windows_streaming_interrupt_before_win2_flushes_win1(t
         "total_frames": win_frames,
         "wrote_final_full": False,
     }
-    assert fake_p.h3_continuation_wrote_final_full is False
     assert not extend.full_latent_path_for(ckpt).exists()
 
 

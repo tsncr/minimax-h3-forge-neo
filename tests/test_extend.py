@@ -2192,33 +2192,21 @@ class FullLatentTests(unittest.TestCase):
         got_prepend = extend.blend_video_prepend(a, b, overlap_frames=ov, crossfade_frames=blend)
         self.assertTrue(np.array_equal(got_prepend, ref_prepend))
 
-        # Verify finite-verified prefix cache skips redundant amax/amin scans across chained windows
+        # Verify chained stitching preserves shape and catches NaN in both new and mutated accumulated tensors
         w1 = torch.randn(1, 24, 12, 4, 4)
         w2 = torch.randn(1, 24, 12, 4, 4)
         w3 = torch.randn(1, 24, 12, 4, 4)
         w4 = torch.randn(1, 24, 12, 4, 4)
         spec1 = [extend.window_spec_entry(0, 12, overlap_frames=0, prompt="p1", seed=1)]
-
-        amax_shapes = []
-        real_amax = torch.Tensor.amax
-
-        def _spy_amax(self_t, *args, **kwargs):
-            amax_shapes.append(tuple(self_t.shape))
-            return real_amax(self_t, *args, **kwargs)
-
-        with mock.patch.object(torch.Tensor, "amax", _spy_amax):
-            acc, _, specs = extend.stitch_latent_and_specs(
-                w1, None, spec1, w2, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
-            )
-            acc, _, specs = extend.stitch_latent_and_specs(
-                acc, None, specs, w3, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
-            )
-            acc, _, specs = extend.stitch_latent_and_specs(
-                acc, None, specs, w4, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
-            )
-
-        # Only single-window 12-frame tensors were scanned (w1, w2, w3, w4); NEVER the 17- or 22-frame prefixes!
-        self.assertEqual(amax_shapes, [(1, 24, 12, 4, 4)] * 4)
+        acc, _, specs = extend.stitch_latent_and_specs(
+            w1, None, spec1, w2, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+        )
+        acc, _, specs = extend.stitch_latent_and_specs(
+            acc, None, specs, w3, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+        )
+        acc, _, specs = extend.stitch_latent_and_specs(
+            acc, None, specs, w4, None, [extend.window_spec_entry(0, 12, overlap_frames=22)], overlap_frames=22
+        )
         self.assertEqual(int(acc.shape[2]), 27)
 
         # Newly appended NaN window is still caught
@@ -2227,7 +2215,7 @@ class FullLatentTests(unittest.TestCase):
         with self.assertRaises(H3Error):
             extend.blend_video_latent_append(acc, bad_w, overlap_frames=22)
 
-        # In-place mutation of an already-verified accumulated tensor invalidates its cached _version
+        # In-place mutation of accumulated tensor is caught
         acc[0, 0, 0, 0, 0] = float("inf")
         with self.assertRaises(H3Error):
             extend.blend_video_latent_append(acc, torch.randn(1, 24, 12, 4, 4), overlap_frames=22)
@@ -2244,8 +2232,6 @@ class FullLatentTests(unittest.TestCase):
             out_v, out_a = extend.append_latent_window(v1, a1, v2, a2, overlap_frames=22)
             self.assertEqual(tuple(out_v.shape), (1, 24, 17, 4, 4))
             self.assertIsNotNone(out_a)
-            # Inference tensors must never be falsely cached
-            self.assertFalse(extend._is_finite_verified(v1))
             bad = torch.randn(1, 24, 12, 4, 4)
             bad[0, 0, 0, 0, 0] = float("nan")
             with self.assertRaises(H3Error):

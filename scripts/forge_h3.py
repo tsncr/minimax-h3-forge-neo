@@ -112,6 +112,11 @@ if REFORGE:
 def settings():
     section = ("forge_h3", "MiniMax H3")
     shared.opts.add_option("h3_ffmpeg_path", shared.OptionInfo("", "H3 FFmpeg executable (empty = automatic)", section=section))
+    shared.opts.add_option(
+        "h3_use_nvenc",
+        shared.OptionInfo(False, "[H3] Use NVENC (h264_nvenc) for MP4 export", section=section)
+        .info("Off by default (uses libx264 -preset fast -crf 18). When enabled, uses h264_nvenc VBR CQ 18 for outputs up to 4096 px and automatically falls back to libx264 on failure."),
+    )
     import gradio as gr
 
     shared.opts.add_option(integration.OUTPUT_SCALE_SETTING,
