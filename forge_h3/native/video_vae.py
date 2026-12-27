@@ -137,12 +137,42 @@ def _offloadable(layer):
     layer.weight_function, layer.bias_function = [], []
 
 
+def _current_op_device_dtype():
+    """Detect the active device/dtype when constructed inside Forge's using_forge_operations context."""
+    if getattr(nn.Linear, "__module__", "").startswith("torch."):
+        return None, None
+    try:
+        probe = nn.Linear(1, 1, bias=False)
+        weight = getattr(probe, "weight", None)
+        if isinstance(weight, torch.Tensor):
+            return weight.device, weight.dtype
+    except Exception:
+        pass
+    return None, None
+
+
 class CausalConv3d(nn.Conv3d):
     # reflect spatial padding, causal (zeros, front-only) temporal padding
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0):
-        super().__init__(in_channels, out_channels, kernel_size=kernel_size, stride=stride)
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, device=None, dtype=None):
+        op_dev, op_dt = _current_op_device_dtype()
+        if device is None:
+            device = op_dev
+        if dtype is None:
+            dtype = op_dt
+        super().__init__(in_channels, out_channels, kernel_size=kernel_size, stride=stride, device=device, dtype=dtype)
         _offloadable(self)
         self.causal_padding = (padding,) * 3 if isinstance(padding, int) else tuple(padding)
+
+    def _run_conv3d(self, x, weight, bias):
+        try:
+            from backend import memory_management
+
+            use_workaround = bool(getattr(memory_management, "NVIDIA_CONV3D_WORKAROUND", False))
+        except Exception:
+            use_workaround = False
+        if use_workaround and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16) and weight.dtype == x.dtype:
+            return F.conv3d(x.contiguous(), weight.contiguous(), bias, self.stride, self.padding, self.dilation, self.groups)
+        return self._conv_forward(x, weight, bias)
 
     def forward(self, x, pre_norm=None, spatial_pad=None, residual=None):
         pad_t, pad_h, pad_w = self.causal_padding
@@ -157,9 +187,9 @@ class CausalConv3d(nn.Conv3d):
             x = F.pad(x, (0, 0, 0, 0, pad_t * 2, 0), mode="constant")
         if self.parameters_manual_cast:
             with kernels.weight_and_bias(self, x) as (weight, bias):
-                out = self._conv_forward(x, weight, bias)
+                out = self._run_conv3d(x, weight, bias)
         else:
-            out = super().forward(x)
+            out = self._run_conv3d(x, self.weight, self.bias)
         if residual is not None:
             out = out + residual
         return out
@@ -167,8 +197,13 @@ class CausalConv3d(nn.Conv3d):
 
 class TemporalIsolatedGroupNorm(nn.GroupNorm):
     # GroupNorm with statistics computed per frame (time merged into batch)
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, device=None, dtype=None, **kwargs):
+        op_dev, op_dt = _current_op_device_dtype()
+        if device is None:
+            device = op_dev
+        if dtype is None:
+            dtype = op_dt
+        super().__init__(*args, device=device, dtype=dtype, **kwargs)
         _offloadable(self)
 
     def _norm(self, x):

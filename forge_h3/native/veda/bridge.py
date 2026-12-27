@@ -233,10 +233,18 @@ class VedaRunner:
             if sigma is not None:
                 if torch.is_tensor(sample_sigmas):
                     # Cache host-side sigma list so we don't trigger a D2H sync on every block call.
-                    cache_key = (id(sample_sigmas), tuple(sample_sigmas.shape))
+                    flat_s = sample_sigmas.detach().flatten()
+                    n_s = int(flat_s.numel())
+                    cache_key = (
+                        id(sample_sigmas),
+                        tuple(sample_sigmas.shape),
+                        n_s,
+                        float(flat_s[0]) if n_s else 0.0,
+                        float(flat_s[-1]) if n_s else 0.0,
+                    )
                     if cache_key != self._cached_sigmas_key:
                         self._cached_sigmas_key = cache_key
-                        self._cached_sigmas_list = sample_sigmas.detach().cpu().flatten().tolist()
+                        self._cached_sigmas_list = flat_s.cpu().tolist()
                     sigma_list = self._cached_sigmas_list
                 else:
                     sigma_list = list(sample_sigmas)
@@ -335,6 +343,8 @@ class VedaRunner:
             engine.reset()
         self._step_counter = -1
         self._last_sigma = None
+        self._cached_sigmas_key = None
+        self._cached_sigmas_list = None
         self._sparse_calls = 0
         self._dense_calls = 0
         self._announced.clear()

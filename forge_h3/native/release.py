@@ -21,7 +21,21 @@ def h3_module_types() -> tuple[type, ...]:
     from .transformer import MiniMaxH3Model
     from .vae import AutoencoderMiniMaxH3
     from .video_vae import MiniMaxH3VideoVAE
-    return (MiniMaxH3Model, Qwen3VL32B, AutoencoderMiniMaxH3, MiniMaxH3VideoVAE, MiniMaxH3AudioVAE)
+
+    types: list[type] = [MiniMaxH3Model, Qwen3VL32B, AutoencoderMiniMaxH3, MiniMaxH3VideoVAE, MiniMaxH3AudioVAE]
+    for mod_name, cls_name in (
+        (".pk_text_encoder", "PlatosKeyQwen35"),
+        (".fun_control", "MiniMaxH3FunControl"),
+        (".steppe", "SteppeTranslator"),
+    ):
+        try:
+            mod = __import__(f"{__package__}{mod_name}", fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type):
+                types.append(cls)
+        except Exception:
+            pass
+    return tuple(types)
 
 
 def is_h3_module(module, types: tuple[type, ...]) -> bool:

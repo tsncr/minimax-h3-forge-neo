@@ -42,17 +42,32 @@ def _phases() -> list[str]:
 def phase(name: str):
     """Push an H3 execution phase label onto the thread-local stack for OOM diagnostics."""
     stack = _phases()
+    if not stack:
+        _local.last_phase = ""
     stack.append(name)
+    failed = False
     try:
         yield
+    except BaseException:
+        failed = True
+        if stack and not getattr(_local, "last_phase", ""):
+            _local.last_phase = " > ".join(stack)
+        raise
     finally:
         if stack:
             stack.pop()
+        if not stack and not failed:
+            _local.last_phase = ""
 
 
 def current_phase() -> str:
     """Return the active phase path (e.g. 'stage2_refine > dit_blocks'), or '' outside H3 phases."""
     return " > ".join(_phases())
+
+
+def last_failed_phase() -> str:
+    """Return the phase path active when the most recent exception unwound out of `phase()`, or ''."""
+    return str(getattr(_local, "last_phase", "") or "")
 
 
 def sanitize_frame_path(filename: str) -> str:
@@ -292,7 +307,7 @@ def collect_report(
 ) -> str:
     """Build a concise, privacy-safe OOM diagnostic block with no prompts or file paths."""
     if phase_name is None:
-        phase_name = current_phase()
+        phase_name = current_phase() or last_failed_phase()
     if progress_text is None:
         try:
             from . import progress

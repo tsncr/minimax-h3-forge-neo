@@ -60,7 +60,7 @@ STEPPE_PREFIX = "steppe."
 FLUX2_PREFIX = "flux2."
 
 _applied = False
-_sampling_h3 = False
+_sampling_depth = 0
 
 
 @contextlib.contextmanager
@@ -87,22 +87,39 @@ def _file_dtype_kept(state_dict: dict):
     if floating_dtype(state_dict) != torch.bfloat16 or any(getattr(args, flag, False) for flag in TEXT_ENCODER_DTYPE_FLAGS):
         yield
         return
-    with _swapped(memory_management, "text_encoder_dtype", lambda device=None: torch.bfloat16):
+    with _swapped(memory_management, "text_encoder_dtype", lambda *a, **kw: torch.bfloat16):
         yield
 
 
 def begin_sampling() -> None:
     """While H3 samples, prompt and negative prompt never share a batch (see _hook_conditions), and Forge's progress bar
-    says how far each step is (progress.py)."""
-    global _sampling_h3
-    _sampling_h3 = True
-    progress.reset_live_preview_step()
-    progress.start()
+    says how far each step is (progress.py). Re-entrant for nested refine / repair passes (H3)."""
+    global _sampling_depth
+    _sampling_depth += 1
+    if _sampling_depth == 1:
+        progress.reset_live_preview_step()
+        progress.start()
 
 
 def end_sampling(*, evict_lora: bool = True) -> None:
-    global _sampling_h3
-    _sampling_h3 = False
+    global _sampling_depth
+    if _sampling_depth > 0:
+        _sampling_depth -= 1
+    if _sampling_depth == 0:
+        progress.stop()
+        if evict_lora:
+            try:
+                from . import lora
+
+                lora.evict_all_caches(clear_cuda=True)
+            except Exception:
+                pass
+
+
+def reset_sampling(*, evict_lora: bool = True) -> None:
+    """Force sampling depth back to 0 during postprocess/exception cleanup so CFG batching cannot leak off (H3)."""
+    global _sampling_depth
+    _sampling_depth = 0
     progress.stop()
     if evict_lora:
         try:
@@ -249,6 +266,8 @@ def _load_image_vae(state_dict: dict, name: str, vae_class, pair_class):
         with using_forge_operations(device=meta_dev, dtype=torch.float32, extra_dtype="vae"):
             pair = pair_class(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name=f"{name} VAE")
+    pair._h3_file_storages = storages
+    pair._h3_video_quantized = vae.is_quantized(state_dict, "video.")
     _file_backed(f"{name} VAE", pair, storages)
     return pair
 
@@ -329,6 +348,8 @@ def _load_vae(state_dict: dict) -> vae.AutoencoderMiniMaxH3:
         with using_forge_operations(device=meta_dev, dtype=torch.float32, extra_dtype="vae"):
             pair = vae.AutoencoderMiniMaxH3(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name="MiniMax H3 VAE")
+    pair._h3_file_storages = storages
+    pair._h3_video_quantized = vae.is_quantized(state_dict, "video.")
     _file_backed("MiniMax H3 VAE", pair, storages)
     return pair
 
@@ -403,12 +424,13 @@ def _hook_components() -> None:
                 _file_backed("P-H3-Image text encoder", text_encoder, storages)
                 return text_encoder
             gguf = gguf_vision.is_gguf(state_dict)
+            # Capture mmap storages BEFORE plain_vision/plain_embeddings allocate anonymous BF16 copies (M1).
+            storages = filebacked.file_storages(state_dict)
             if gguf:
                 from backend.loader_gguf import dequantize
 
                 gguf_vision.plain_vision(state_dict, dequantize)
                 gguf_vision.plain_embeddings(state_dict, dequantize)
-            storages = filebacked.file_storages(state_dict)
             with _swapped(llama, "Qwen3VL", Qwen3VL32B):
                 text_encoder = original(guess, component_name, lib_name, cls_name, repo_path, state_dict)
             if gguf:
@@ -422,13 +444,22 @@ def _hook_components() -> None:
     loader.load_huggingface_component = load_huggingface_component
 
 
+def _is_active_h3_model() -> bool:
+    try:
+        from modules import shared
+    except Exception:
+        return True
+    active = getattr(shared, "sd_model", None)
+    return True if active is None else bool(getattr(active, "is_h3", False))
+
+
 def _hook_conditions() -> None:
     # Forge batches the prompt with the negative prompt, repeating the shorter one up to a common length; H3 packs
     # the text into its sequence, so a repeated prompt would be a different prompt. ComfyUI runs them apart.
     original = condition.ConditionCrossAttn.can_concat
 
     def can_concat(self, other):
-        if _sampling_h3:
+        if _sampling_depth > 0 and _is_active_h3_model():
             return False
         return original(self, other)
 
@@ -437,6 +468,8 @@ def _hook_conditions() -> None:
 
 def _hook_unload() -> None:
     # see release.py: a replaced H3 model is emptied before Forge detaches it to system RAM
+    # (M2 / Decision #8: do NOT hook processing.manage_model_and_prompt_cache — filebacked offload keeps tweaks cheap
+    # and avoids breaking p.clear_prompt_cache().)
     original = memory_management.unload_all_models
     types = release.h3_module_types()
 
@@ -451,39 +484,53 @@ def _hook_unload() -> None:
 
     memory_management.unload_all_models = unload_all_models
 
-    from modules import processing, sd_models
-    original_manage = processing.manage_model_and_prompt_cache
-
-    def manage_model_and_prompt_cache(p):
-        if release.reload_instead_of_unload(processing.need_global_unload, sd_models.model_data.sd_model):
-            # an emptied hash makes forge_model_reload discard H3 (see above) and load it again from disk
-            print("[MiniMax H3] settings changed: reloading H3 from disk instead of moving it to system RAM")
-            sd_models.model_data.forge_hash = ""
-        return original_manage(p)
-
-    processing.manage_model_and_prompt_cache = manage_model_and_prompt_cache
-
 
 def _hook_gguf_bake() -> None:
     # File-backed GGUF weights return to their unbaked mmap ParameterGGUF on CPU offload, while Forge's parent
-    # container (e.g. JointTextEncoder) keeps gguf_baked = True from the first load. Re-enable baking whenever any
-    # GGUF parameter on the target is unbaked; Forge's TorchQuant.bake() skips already-baked parameters in O(1).
+    # container (e.g. JointTextEncoder / KModel) keeps gguf_baked = True from the first load. Re-enable baking
+    # whenever any GGUF parameter on the target is unbaked, and clone file-backed CPU unbaked params before
+    # TorchQuant.bake mutates them in-place (C4).
     original = getattr(memory_management, "bake_gguf_model", None)
-    if original is None or getattr(original, "_h3_filebacked_gguf_bake", False):
+    if original is not None and not getattr(original, "_h3_filebacked_gguf_bake", False):
+        @functools.wraps(original)
+        def bake_gguf_model(target):
+            if target is not None:
+                filebacked.detach_cpu_gguf_before_bake(target)
+                if getattr(target, "gguf_baked", False) and any(
+                    getattr(param, "gguf_cls", None) is not None and not getattr(param, "baked", True)
+                    for param in target.parameters()
+                ):
+                    target.gguf_baked = False
+            return original(target)
+
+        bake_gguf_model._h3_filebacked_gguf_bake = True
+        memory_management.bake_gguf_model = bake_gguf_model
+        # modules.sd_samplers_common imports bake_gguf_model by value in Forge Neo (C4).
+        try:
+            from modules import sd_samplers_common
+
+            if getattr(sd_samplers_common, "bake_gguf_model", None) is original:
+                sd_samplers_common.bake_gguf_model = bake_gguf_model
+        except Exception:
+            pass
+
+    # Also guard backend.operations_gguf.dequantize_tensor against unbaked tensors left after partially_unload (C4).
+    try:
+        from backend import operations_gguf
+    except Exception:
+        return
+    orig_dequant = getattr(operations_gguf, "dequantize_tensor", None)
+    if orig_dequant is None or getattr(orig_dequant, "_h3_filebacked_gguf_dequant", False):
         return
 
-    @functools.wraps(original)
-    def bake_gguf_model(target):
-        if target is not None and getattr(target, "gguf_baked", False):
-            if any(
-                getattr(param, "gguf_cls", None) is not None and not getattr(param, "baked", True)
-                for param in target.parameters()
-            ):
-                target.gguf_baked = False
-        return original(target)
+    @functools.wraps(orig_dequant)
+    def dequantize_tensor(tensor, *args, **kwargs):
+        if getattr(tensor, "gguf_cls", None) is not None and not getattr(tensor, "baked", True):
+            tensor = filebacked.ensure_gguf_baked_for_dequant(tensor)
+        return orig_dequant(tensor, *args, **kwargs)
 
-    bake_gguf_model._h3_filebacked_gguf_bake = True
-    memory_management.bake_gguf_model = bake_gguf_model
+    dequantize_tensor._h3_filebacked_gguf_dequant = True
+    operations_gguf.dequantize_tensor = dequantize_tensor
 
 
 def _hook_taesd() -> None:

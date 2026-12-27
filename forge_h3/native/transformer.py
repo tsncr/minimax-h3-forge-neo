@@ -214,10 +214,19 @@ class MiniMaxH3Model(nn.Module):
         video_mask = getattr(generation, "video_denoise_mask", None)
         veda_runner = getattr(generation, "veda", None)
         prev_veda_step = getattr(veda_runner, "_step_counter", None) if veda_runner is not None else None
+        prev_veda_last_sigma = getattr(veda_runner, "_last_sigma", None) if veda_runner is not None else None
+        prev_veda_sparse = getattr(veda_runner, "_sparse_calls", None) if veda_runner is not None else None
+        prev_veda_dense = getattr(veda_runner, "_dense_calls", None) if veda_runner is not None else None
 
         def _run_step():
-            if veda_runner is not None and prev_veda_step is not None:
-                veda_runner._step_counter = prev_veda_step
+            if veda_runner is not None:
+                if prev_veda_step is not None:
+                    veda_runner._step_counter = prev_veda_step
+                veda_runner._last_sigma = prev_veda_last_sigma
+                if prev_veda_sparse is not None:
+                    veda_runner._sparse_calls = prev_veda_sparse
+                if prev_veda_dense is not None:
+                    veda_runner._dense_calls = prev_veda_dense
             outputs = []
             # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
             with lora.low_rank(self):

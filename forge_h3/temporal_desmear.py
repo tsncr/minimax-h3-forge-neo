@@ -650,7 +650,6 @@ def expand_blocks(
         mem_req,
         _run_all_runs,
         allow_tile_cap=False,
-        inference_mode_false_load=True,
         mm=memory_management,
     )
 

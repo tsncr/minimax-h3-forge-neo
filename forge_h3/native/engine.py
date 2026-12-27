@@ -228,7 +228,18 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
         pair = huggingface_components["vae"]
         self.variant = component_variant(huggingface_components)
-        vae = VAE(model=pair.video, dtype=_video_vae_dtype(), is_wan=True)
+        video_is_quant = bool(getattr(pair, "_h3_video_quantized", False))
+        if video_is_quant:
+            # Keep quantized video VAE layers intact without VAE.__init__ casting mixed-op weights to fp16 (H2).
+            vae = VAE(model=pair.video, dtype=None, is_wan=True)
+        else:
+            vae = VAE(model=pair.video, dtype=_video_vae_dtype(), is_wan=True)
+        vae_storages = getattr(pair, "_h3_file_storages", None)
+        if vae_storages:
+            try:
+                filebacked.keep_file_backed(pair.video, vae_storages)
+            except Exception:
+                pass
         vae.latent_channels = 24
         # P-H3-Image has no audio VAE; its stills never decode audio
         self.audio_vae = VAE(model=pair.audio, dtype=torch.float32) if pair.audio is not None else None
@@ -245,6 +256,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
         unet = UnetPatcher.from_model(model=huggingface_components["transformer"], diffusers_scheduler=None,
                                       k_predictor=self._h3_predictor(estimated_config), config=estimated_config)
+        filebacked.register_gguf_owner(huggingface_components["transformer"], getattr(unet, "model", None))
 
         if getattr(huggingface_components["text_encoder"], "pk_key", None) is not None:
             # a Qwen 3.5 with a Plato's Key in place of the 32B encoder or P-H3-Image's (experimental)

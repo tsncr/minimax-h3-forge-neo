@@ -452,5 +452,4 @@ def upscale_latent(latent, height: int, width: int, path: str):
         base_mem,
         _run_upscale,
         allow_tile_cap=False,
-        inference_mode_false_load=True,
     )

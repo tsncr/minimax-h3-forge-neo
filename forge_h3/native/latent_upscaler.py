@@ -150,8 +150,7 @@ def _channel_stats(latent):
     return mean, std
 
 
-# Use no_grad (not inference_mode) so outputs passed into postprocess() sample_img2img allow in-place updates.
-@torch.no_grad()
+# Exit inference_mode (not just no_grad) so outputs called from processing.py:915 stay ordinary mutable tensors.
 def upscale(
     model: LatentUpscaler3D,
     latent: torch.Tensor,
@@ -161,28 +160,31 @@ def upscale(
     force_chunked: bool = False,
 ) -> torch.Tensor:
     """A DiT latent [B, 24, T, h, w] enlarged to [B, 24, T, height, width] (latent cells), in float32 on its device."""
-    latent = latent.float()
-    mean, std = _channel_stats(latent)
-    normed = (latent - mean) / std
-    frames = int(latent.shape[2])
-    if force_chunked or _needs_temporal_chunk(frames, height, width):
-        out = torch.empty(
-            (latent.shape[0], latent.shape[1], frames, height, width),
-            dtype=torch.float32,
-            device=latent.device,
-        )
-        for c0 in range(0, frames, TEMPORAL_CHUNK_CORE):
-            c1 = min(frames, c0 + TEMPORAL_CHUNK_CORE)
-            w0 = max(0, c0 - TEMPORAL_CHUNK_HALO)
-            w1 = min(frames, c1 + TEMPORAL_CHUNK_HALO)
-            sub_out = model(normed[:, :, w0:w1], height, width).float()
-            keep0 = c0 - w0
-            keep1 = keep0 + (c1 - c0)
-            out[:, :, c0:c1] = sub_out[:, :, keep0:keep1]
-            del sub_out
+    with torch.inference_mode(False), torch.no_grad():
+        if latent.is_inference():
+            latent = latent.clone()
+        latent = latent.float()
+        mean, std = _channel_stats(latent)
+        normed = (latent - mean) / std
+        frames = int(latent.shape[2])
+        if force_chunked or _needs_temporal_chunk(frames, height, width):
+            out = torch.empty(
+                (latent.shape[0], latent.shape[1], frames, height, width),
+                dtype=torch.float32,
+                device=latent.device,
+            )
+            for c0 in range(0, frames, TEMPORAL_CHUNK_CORE):
+                c1 = min(frames, c0 + TEMPORAL_CHUNK_CORE)
+                w0 = max(0, c0 - TEMPORAL_CHUNK_HALO)
+                w1 = min(frames, c1 + TEMPORAL_CHUNK_HALO)
+                sub_out = model(normed[:, :, w0:w1], height, width).float()
+                keep0 = c0 - w0
+                keep1 = keep0 + (c1 - c0)
+                out[:, :, c0:c1] = sub_out[:, :, keep0:keep1]
+                del sub_out
+            return out.mul_(std).add_(mean)
+        out = model(normed, height, width).float()
         return out.mul_(std).add_(mean)
-    out = model(normed, height, width).float()
-    return out.mul_(std).add_(mean)
 
 
 def build(state_dict: dict, dtype=torch.bfloat16) -> LatentUpscaler3D:

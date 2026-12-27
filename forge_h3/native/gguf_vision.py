@@ -55,8 +55,29 @@ def plain_embeddings(state_dict: dict, dequantize) -> int:
     return changed
 
 
+def _match_weight_dtype_hook(module: torch.nn.Module, args):
+    if not args or not isinstance(args[0], torch.Tensor) or not args[0].is_floating_point():
+        return None
+    weight = getattr(module, "weight", None)
+    if weight is None or getattr(weight, "gguf_cls", None) is not None or not weight.is_floating_point():
+        return None
+    if args[0].dtype == weight.dtype:
+        return None
+    return (args[0].to(dtype=weight.dtype), *args[1:])
+
+
 def cast_to_input(module: torch.nn.Module) -> None:
-    """Forge's GGUF operations build the vision layers without manual cast; the patch embedding gets float32 pixels."""
+    """Keep BF16 vision weights from being permanently upcast to fp32 by Forge's GGUF Linear forward (M1)."""
     for layer in module.modules():
         if hasattr(layer, "parameters_manual_cast"):
             layer.parameters_manual_cast = True
+        weight = getattr(layer, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and getattr(weight, "gguf_cls", None) is None
+            and weight.is_floating_point()
+            and weight.dtype in (torch.bfloat16, torch.float16)
+            and not getattr(layer, "_h3_gguf_dtype_hook", False)
+        ):
+            layer.register_forward_pre_hook(_match_weight_dtype_hook)
+            layer._h3_gguf_dtype_hook = True

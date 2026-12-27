@@ -453,9 +453,60 @@ def collect_control(settings, width, height, frames, ffmpeg=""):
                                settings["mask"], settings["source"], settings["strength"], settings["start"],
                                settings["end"], width, height, frames, ffmpeg,
                                run_preprocessor=lambda name: run_preprocessor(name, min(width, height)),
-                               cancelled=lambda: shared.state.interrupted)
+                               cancelled=lambda: bool(shared.state.interrupted or shared.state.skipped))
     finally:
         finish_preprocessor()
+
+
+def _release_heavy_h3_attrs(p) -> None:
+    """Release heavy per-run tensors/latents/restore callbacks on error or postprocess exit (Bug 7)."""
+    restore_sr = getattr(p, "h3_spot_repair_sampler_restore", None)
+    if callable(restore_sr):
+        try:
+            restore_sr()
+        except Exception:
+            pass
+    p.h3_spot_repair_sampler_restore = None
+    for attr in (
+        "h3_controls",
+        "h3_references",
+        "h3_reference_audios",
+        "h3_reference_videos",
+        "h3_reference_images",
+    ):
+        setattr(p, attr, [])
+    for attr in (
+        "h3_soundtrack",
+        "h3_first_frame",
+        "h3_last_frame",
+        "h3_guide",
+        "h3_continuation_source",
+        "h3_continuation_end_source",
+        "h3_continuation_tail",
+        "h3_continuation_end_head",
+        "h3_continuation_deferred_first",
+        "h3_continuation_deferred_last",
+        "h3_continuation_sample_call",
+        "h3_continuation_full_result",
+        "h3_video_hires_source",
+        "h3_video_hires_windows",
+        "h3_video_hires_prompts",
+        "h3_video_hires_upscaled_source",
+        "h3_video_hires_regen_unet",
+        "h3_video_hires_cond_cache",
+        "h3_video_hires_uc_cache",
+        "h3_video_hires_desmear_holds",
+        "h3_video_hires_desmear_only_latent",
+        "h3_video_hires_desmear_orig_audio",
+        "h3_video_hires_desmear_stretched_audio",
+        "h3_desmear",
+        "h3_desmear_model",
+        "h3_spot_repair_job",
+        "h3_spot_repair_saved",
+        "h3_reserve_low_rank_fn",
+    ):
+        setattr(p, attr, None)
+    p.h3_video_hires_decoupled = False
 
 
 def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios=(), ref_videos=(), keep_soundtrack=True,
@@ -475,6 +526,7 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                         video_hires_settings=video_hires_settings,
                         attention_mode=attention_mode, veda_options=veda_options, desmear=desmear)
     except H3Error as error:
+        _release_heavy_h3_attrs(p)
         set_pending_error(error)
         raise
 
@@ -542,12 +594,21 @@ def _reset_h3_processing_state(p, attention_mode, veda_options) -> None:
     p.h3_video_hires_regen_unet = None
     p.h3_video_hires_cond_cache = None
     p.h3_video_hires_uc_cache = None
+    p.h3_video_hires_desmear_holds = None
+    p.h3_video_hires_desmear_only_latent = None
+    p.h3_video_hires_desmear_orig_audio = None
+    p.h3_video_hires_desmear_stretched_audio = None
     p.h3_desmear = None
     p.h3_desmear_model = None
     p.h3_spot_repair_job = None
     p.h3_spot_repair_saved = None
+    p.h3_spot_repair_sampler_restore = None
     p.h3_sr_bridge_pinned = False
+    p.h3_continuation_deferred_first = None
+    p.h3_continuation_deferred_last = None
     p.h3_continuation_full_result = None
+    p.h3_progress_jobs_per_window = 1
+    p.h3_reserve_low_rank_fn = None
     p.h3_attention_mode = str(attention_mode or veda_bridge.ATTN_DEFAULT)
     p.h3_veda_options = veda_options
 
@@ -647,6 +708,22 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     if is_img2img:
         validate_img2img(p, mode)
         keyframes.settle_preserved_aspect(p)
+    sr_tab = "img2img" if is_img2img else "txt2img"
+    sr_job = spot_repair.get_armed_job(sr_tab) if (not still and not image_model) else None
+    if sr_job is not None and sr_job.spec.mode == "repair":
+        # Decision #6: armed Spot-Repair runs exclusively using its own dimensions and ignores leftover UI state.
+        p.h3_spot_repair_job = sr_job
+        video_hires_settings = None
+        continuation = None
+        control = None
+        control2 = None
+        guide = None
+        first_frame = None
+        last_frame = None
+        desmear = None
+        p.width = sr_job.width
+        p.height = sr_job.height
+        p.batch_size = sr_job.frames
     p.h3_fast = components.dit.variant == "fast"
     p.h3_experimental = components.experimental
     if components.experimental:
@@ -1294,7 +1371,7 @@ def _is_from_latent_decoupled_eligible(p, request, engine) -> bool:
         return False
     if request.output != "Video":
         return False
-    if getattr(engine, "better_sound", False) or getattr(vh, "better_sound", False):
+    if getattr(engine, "better_sound", False):
         return False
     source_state = getattr(p, "h3_video_hires_source", None)
     if source_state is None or getattr(source_state, "video_latent", None) is None:
@@ -1495,6 +1572,9 @@ def _add_control(p):
     prev_video = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
     if prev_video:
         unet._h3_video_reserve = prev_video
+    prev_lr = int(getattr(orig_unet, "_h3_low_rank_reserve", 0) or 0)
+    if prev_lr:
+        unet._h3_low_rank_reserve = prev_lr
     unet.add_extra_model_patcher_during_sampling(engine.control_model[1])
     shapes = engine.generation.shapes
     tokens = shapes.video_size // 24 // 4 + shapes.audio[-1] * 2
@@ -1787,9 +1867,16 @@ def postprocess(p, processed):
         if shared.state.interrupted or shared.state.skipped:
             processed.comments += "H3 video not written: the generation was interrupted\n"
             return
+        sr_job = getattr(p, "h3_spot_repair_job", None)
         _write_video(p, processed, request, generation)
+        if sr_job is not None and getattr(getattr(sr_job, "spec", None), "mode", None) == "repair":
+            sr_tab = "img2img" if _is_img2img(p) else "txt2img"
+            spot_repair.clear_armed_job(sr_tab)
     finally:
-        if decoupled:
+        reset_fn = getattr(patches, "reset_sampling", None)
+        if callable(reset_fn):
+            reset_fn(evict_lora=True)
+        elif decoupled:
             video_hires._end_sampling(patches, evict_lora=True)
         _clear_bridge_bg_lock(p)
         _finish_veda(p)
@@ -1800,28 +1887,7 @@ def postprocess(p, processed):
             p.h3_video_hires_saved = None
         if hasattr(engine, "stage2_hook"):
             engine.stage2_hook = None
-        p.h3_continuation_sample_call = None
-        p.h3_continuation_deferred_last = None
-        p.h3_continuation_deferred_first = None
-        p.h3_continuation_end_source = None
-        p.h3_continuation_end_head = None
-        p.h3_continuation_full_result = None
-        p.h3_video_hires_source = None
-        p.h3_video_hires_windows = None
-        p.h3_video_hires_prompts = None
-        p.h3_video_hires_decoupled = False
-        p.h3_video_hires_upscaled_source = None
-        p.h3_video_hires_regen_unet = None
-        p.h3_video_hires_cond_cache = None
-        p.h3_video_hires_uc_cache = None
-        p.h3_video_hires_desmear_holds = None
-        p.h3_video_hires_desmear_only_latent = None
-        p.h3_video_hires_desmear_orig_audio = None
-        p.h3_video_hires_desmear_stretched_audio = None
-        p.h3_desmear = None
-        p.h3_desmear_model = None
-        p.h3_spot_repair_job = None
-        p.h3_spot_repair_saved = None
+        _release_heavy_h3_attrs(p)
         detail.clear_lora_cache()
         from .native import oom_recovery
 
@@ -2123,7 +2189,9 @@ def _write_video(p, processed, request, generation):
     has_post_upscale = bool(getattr(p, "h3_upscale", None))
     stream_result: dict = {}
     if vh is not None and vh.is_from_latent and (
-        len(vh_windows) > 1 or getattr(p, "h3_video_hires_desmear_only_latent", None) is not None
+        len(vh_windows) > 1
+        or getattr(p, "h3_video_hires_decoupled", False)
+        or getattr(p, "h3_video_hires_desmear_only_latent", None) is not None
     ):
         upscaler_path, regen_lora = p.h3_video_hires_files
         can_stream_vh = cont_source is None and not has_post_upscale
@@ -2215,7 +2283,7 @@ def _write_video(p, processed, request, generation):
         processed.comments += "H3 bridge interrupted before final window; exported partial progress without End clip.\n"
 
     # When stopped cleanly between windows, finish exporting the already-completed windows instead of discarding them.
-    export_cancelled = (lambda: False) if was_interrupted else (lambda: shared.state.interrupted)
+    export_cancelled = (lambda: False) if was_interrupted else (lambda: bool(shared.state.interrupted or shared.state.skipped))
     stitched_prev = ""
     streamed_video = bool(stream_result.get("wrote_video"))
     if continuation is not None and cont_source is not None:

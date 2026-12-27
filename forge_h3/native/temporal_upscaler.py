@@ -671,8 +671,7 @@ def build(state_dict: dict, metadata: dict | None = None, dtype=torch.bfloat16) 
         return model.eval().requires_grad_(False)
 
 
-# Use no_grad (not inference_mode) so outputs passed into postprocess()/sample_img2img allow in-place updates.
-@torch.no_grad()
+# Exit inference_mode (not just no_grad) so outputs called from processing.py:915 stay ordinary mutable tensors.
 def expand_temporal(
     model: TemporalLatentUpscaler,
     video: torch.Tensor,
@@ -684,45 +683,48 @@ def expand_temporal(
     force_chunked: bool = False,
 ) -> torch.Tensor:
     """Expand `video` `[B, 24, T_in, H, W]` onto `target_times` with phase-aligned chunking for long clips."""
-    out_t = len(target_times)
-    h, w = int(video.shape[3]), int(video.shape[4])
-    if force_chunked or (out_t > CHUNK_TRIGGER_T and out_t * h * w > CHUNK_TRIGGER_VOXELS):
-        t_in = int(video.shape[2])
-        chunk_core = CHUNK_CORE
-        halo = CHUNK_HALO
-        out_buf = torch.empty((video.shape[0], video.shape[1], out_t, h, w), dtype=torch.float32, device=video.device)
-        for c0 in range(0, out_t, chunk_core):
-            c1 = min(out_t, c0 + chunk_core)
-            w0 = max(0, c0 - halo)
-            w1 = min(out_t, c1 + halo)
-            sub_targets = list(target_times[w0:w1])
-            t_lo = float(sub_targets[0]) - 6.0
-            t_hi = float(sub_targets[-1]) + 6.0
-            s0 = 0
-            while s0 + 5 < t_in and source_times[s0 + 5] <= t_lo:
-                s0 += 5
-            s1 = t_in
-            while s1 - 1 > s0 + 2 and source_times[s1 - 2] >= t_hi:
-                s1 -= 1
-            if s1 - s0 < 2:
-                s0 = max(0, (s0 // 5) * 5)
-                s1 = min(t_in, max(s0 + 2, s1))
-            sub_out = model.forward_temporal(
-                video[:, :, s0:s1],
-                ratio=ratio,
-                source_times=list(source_times[s0:s1]),
-                target_times=sub_targets,
-                t_embed_max=t_embed_max,
-            )
-            keep_start = c0 - w0
-            keep_end = keep_start + (c1 - c0)
-            out_buf[:, :, c0:c1] = sub_out[:, :, keep_start:keep_end].float()
-            del sub_out
-        return out_buf
-    return model.forward_temporal(
-        video,
-        ratio=ratio,
-        source_times=source_times,
-        target_times=target_times,
-        t_embed_max=t_embed_max,
-    ).float()
+    with torch.inference_mode(False), torch.no_grad():
+        if video.is_inference():
+            video = video.clone()
+        out_t = len(target_times)
+        h, w = int(video.shape[3]), int(video.shape[4])
+        if force_chunked or (out_t > CHUNK_TRIGGER_T and out_t * h * w > CHUNK_TRIGGER_VOXELS):
+            t_in = int(video.shape[2])
+            chunk_core = CHUNK_CORE
+            halo = CHUNK_HALO
+            out_buf = torch.empty((video.shape[0], video.shape[1], out_t, h, w), dtype=torch.float32, device=video.device)
+            for c0 in range(0, out_t, chunk_core):
+                c1 = min(out_t, c0 + chunk_core)
+                w0 = max(0, c0 - halo)
+                w1 = min(out_t, c1 + halo)
+                sub_targets = list(target_times[w0:w1])
+                t_lo = float(sub_targets[0]) - 6.0
+                t_hi = float(sub_targets[-1]) + 6.0
+                s0 = 0
+                while s0 + 5 < t_in and source_times[s0 + 5] <= t_lo:
+                    s0 += 5
+                s1 = t_in
+                while s1 - 1 > s0 + 2 and source_times[s1 - 2] >= t_hi:
+                    s1 -= 1
+                if s1 - s0 < 2:
+                    s0 = max(0, (s0 // 5) * 5)
+                    s1 = min(t_in, max(s0 + 2, s1))
+                sub_out = model.forward_temporal(
+                    video[:, :, s0:s1],
+                    ratio=ratio,
+                    source_times=list(source_times[s0:s1]),
+                    target_times=sub_targets,
+                    t_embed_max=t_embed_max,
+                )
+                keep_start = c0 - w0
+                keep_end = keep_start + (c1 - c0)
+                out_buf[:, :, c0:c1] = sub_out[:, :, keep_start:keep_end].float()
+                del sub_out
+            return out_buf
+        return model.forward_temporal(
+            video,
+            ratio=ratio,
+            source_times=source_times,
+            target_times=target_times,
+            t_embed_max=t_embed_max,
+        ).float()

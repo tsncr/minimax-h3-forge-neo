@@ -355,13 +355,14 @@ class Layer2DiTStepTests(unittest.TestCase):
         ):
             self.rec.run_dit_step(dit, always_oom)
 
+        initial_req = forge_base + extra_preserved
         self.assertEqual(
             load_reqs,
             [
-                forge_base + 1536 * 2**20,
-                forge_base + 3 * gib,
-                forge_base + 6 * gib,
-                total_vram,
+                initial_req + 1536 * 2**20,
+                initial_req + 1536 * 2**20 + 3 * gib,
+                initial_req + 1536 * 2**20 + 3 * gib + 6 * gib,
+                max(initial_req + 1536 * 2**20 + 3 * gib + 6 * gib + 6 * gib, total_vram),
             ],
         )
         self.assertEqual(self.rec.extra_video_reserve_bytes(), 6 * gib)
@@ -549,7 +550,11 @@ class Layer3VaeAndUpscalerTests(unittest.TestCase):
         from forge_h3 import detail
         from forge_h3.native import latent_upscaler
 
-        model = types.SimpleNamespace(conv_in=types.SimpleNamespace(weight=torch.zeros(1, dtype=torch.bfloat16)))
+        ordinary_w = torch.zeros(1, dtype=torch.bfloat16)
+        model = types.SimpleNamespace(
+            conv_in=types.SimpleNamespace(weight=ordinary_w),
+            parameters=lambda: iter([ordinary_w]),
+        )
         patcher = types.SimpleNamespace(model=model)
         unloaded_all = []
         load_inference_flags = []

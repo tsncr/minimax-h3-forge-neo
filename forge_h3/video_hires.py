@@ -1671,7 +1671,8 @@ def _refine_video_chunked(
     pinned_prefix_lat: int = 0,
 ):
     """Run `_run_single_stage2_refine`, auto-chunking when a dilated clip exceeds MAX_REFINE_VIDEO_TOKENS."""
-    max_lat = max_refine_latent_frames(final_w, final_h)
+    budget = resident_video_token_budget(attention_mode=getattr(p, "h3_attention_mode", None))
+    max_lat = max_refine_latent_frames(final_w, final_h, token_budget=budget)
     lat_t = int(upscaled_video.shape[2])
     if lat_t <= max_lat:
         return _run_single_stage2_refine(
@@ -1699,7 +1700,6 @@ def _refine_video_chunked(
     acc_v = None
     cur_patched = patched_unet
     try:
-        engine.guide_latents = None
         if has_pixel_guide:
             engine.guide = None
         if has_controls:
@@ -1722,6 +1722,7 @@ def _refine_video_chunked(
                     sv = sv.clone()
                     sv[:, :, :ch_ov_lat] = acc_v[:, :, -ch_ov_lat:].to(device=sv.device, dtype=sv.dtype)
                     ch_pin = ch_ov_lat
+            engine.guide_latents = saved_guide if (idx == 0 and ch_pin == 0) else None
             sa = slice_source_audio_latent(win_audio, ch.start_lat, ch.frames) if win_audio is not None else None
             chunk_holder: list = []
             ref = _run_single_stage2_refine(
@@ -1764,13 +1765,18 @@ def _refine_video_chunked(
         return None
     from .native.streams import Generation, stream_shapes
 
-    engine.generation = Generation(
+    gen = Generation(
         shapes=stream_shapes(frames, final_w, final_h, audio=getattr(engine, "variant", H3) != H3_IMAGE),
         seed=seed,
         audio_scale=engine.video_shift / engine.audio_shift,
     )
-    zeros_a = torch.zeros(engine.generation.shapes.audio, dtype=torch.float32)
-    return engine.generation.shapes.pack(acc_v, zeros_a).to(device=init_dev, dtype=init_dtype)
+    engine.generation = gen
+    dm = getattr(getattr(getattr(engine, "forge_objects", None), "unet", None), "model", None)
+    dm = getattr(dm, "diffusion_model", None)
+    if dm is not None:
+        dm.generation = gen
+    audio_out = _prepare_refine_audio(engine, win_audio, acc_v.dtype, keep_audio=(win_audio is not None))
+    return gen.shapes.pack(acc_v, audio_out).to(device=init_dev, dtype=init_dtype)
 
 
 def _apply_desmear_if_active(
@@ -2093,6 +2099,15 @@ def install_from_latent_sampler(
                             neg_prompt_text=neg_prompt_text,
                             use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K),
                         )
+                        if desmear_active and getattr(p, "h3_continuation_deferred_last", None) is not None:
+                            # De-Smear can replan window count/boundaries: pre-encode final prompt without last_frame too.
+                            _preencode_window_prompts(
+                                p, engine, vh_windows, vh_prompts, cond_cache, uc_cache,
+                                start_idx=1,
+                                deferred_last=None,
+                                neg_prompt_text=neg_prompt_text,
+                                use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K),
+                            )
                         p.h3_video_hires_cond_cache = cond_cache
                         p.h3_video_hires_uc_cache = uc_cache
 
@@ -2218,7 +2233,7 @@ def install_from_latent_sampler(
                 win1_label = f"Window 1/{len(vh_windows)}" if len(vh_windows) > 1 else "Refine"
                 saved_guide = engine.guide_latents
                 try:
-                    if holds is not None:
+                    if holds is not None or dilated_replanned:
                         engine.guide_latents = None
                     with h3_progress.stage(win1_label):
                         refined = _refine_video_chunked(
@@ -2395,11 +2410,7 @@ def run_from_latent_windows(
     final_w, final_h = request.width, request.height
     target_h_lat, target_w_lat = final_h // 16, final_w // 16
 
-    better_sound_active = bool(
-        getattr(engine, "better_sound", False)
-        or getattr(p, "h3_better_sound", False)
-        or getattr(settings, "better_sound", False)
-    )
+    better_sound_active = bool(getattr(engine, "better_sound", False))
     video_vae = getattr(getattr(engine, "forge_objects", None), "vae", None)
     can_direct_vae = (
         video_vae is not None

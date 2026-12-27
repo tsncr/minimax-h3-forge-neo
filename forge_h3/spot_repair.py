@@ -1034,35 +1034,66 @@ def run_spot_repair(
     runner = sampler_runner or _run_masked_spot_repair_segment
     seed = int(getattr(p, "seeds", [state.seed])[0]) if p is not None else int(state.seed)
 
-    for start_lat, end_lat in windows:
-        seg_v = repaired_v[:, :, start_lat:end_lat].clone()
-        seg_m = latent_mask[:, :, start_lat:end_lat].clone()
-        seg_a = _slice_audio_for_latent_span(src_a, start_lat, end_lat, total_lat_t)
-        refined_v = runner(
-            seg_v,
-            seg_m,
-            seg_a,
-            p=p,
-            engine=engine,
-            spec=spec,
-            width=state.width,
-            height=state.height,
-            seed=seed,
-            cur_c=cur_c,
-            cur_uc=cur_uc,
-            image_cond=image_cond,
-            setup_attention_fn=setup_attention_fn,
-            reserve_video_fn=reserve_video_fn,
-            reserve_low_rank_fn=reserve_low_rank_fn,
-            init_dev=init_dev,
-            init_dtype=init_dtype,
-        )
-        refined_cpu = refined_v.detach().cpu().float()
-        blended = seg_m * refined_cpu + (1.0 - seg_m) * seg_v
-        # Guarantee bit-exact identity wherever seg_m == 0.
-        out_seg = torch.where(seg_m > 0, blended, seg_v)
-        repaired_v[:, :, start_lat:end_lat] = out_seg
-        seg_v = seg_m = seg_a = refined_v = refined_cpu = blended = out_seg = None
+    saved_first = getattr(engine, "first_frame", None) if engine is not None else None
+    saved_last = getattr(engine, "last_frame", None) if engine is not None else None
+    saved_guide_latents = getattr(engine, "guide_latents", None) if engine is not None else None
+    has_guide = engine is not None and hasattr(engine, "guide")
+    saved_guide = getattr(engine, "guide", None) if has_guide else None
+    has_controls = engine is not None and hasattr(engine, "controls")
+    saved_controls = getattr(engine, "controls", None) if has_controls else None
+    try:
+        if engine is not None:
+            if hasattr(engine, "first_frame"):
+                engine.first_frame = None
+            if hasattr(engine, "last_frame"):
+                engine.last_frame = None
+            if hasattr(engine, "guide_latents"):
+                engine.guide_latents = None
+            if has_guide:
+                engine.guide = None
+            if has_controls:
+                engine.controls = []
+        for start_lat, end_lat in windows:
+            seg_v = repaired_v[:, :, start_lat:end_lat].clone()
+            seg_m = latent_mask[:, :, start_lat:end_lat].clone()
+            seg_a = _slice_audio_for_latent_span(src_a, start_lat, end_lat, total_lat_t)
+            refined_v = runner(
+                seg_v,
+                seg_m,
+                seg_a,
+                p=p,
+                engine=engine,
+                spec=spec,
+                width=state.width,
+                height=state.height,
+                seed=seed,
+                cur_c=cur_c,
+                cur_uc=cur_uc,
+                image_cond=image_cond,
+                setup_attention_fn=setup_attention_fn,
+                reserve_video_fn=reserve_video_fn,
+                reserve_low_rank_fn=reserve_low_rank_fn,
+                init_dev=init_dev,
+                init_dtype=init_dtype,
+            )
+            refined_cpu = refined_v.detach().cpu().float()
+            blended = seg_m * refined_cpu + (1.0 - seg_m) * seg_v
+            # Guarantee bit-exact identity wherever seg_m == 0.
+            out_seg = torch.where(seg_m > 0, blended, seg_v)
+            repaired_v[:, :, start_lat:end_lat] = out_seg
+            seg_v = seg_m = seg_a = refined_v = refined_cpu = blended = out_seg = None
+    finally:
+        if engine is not None:
+            if hasattr(engine, "first_frame"):
+                engine.first_frame = saved_first
+            if hasattr(engine, "last_frame"):
+                engine.last_frame = saved_last
+            if hasattr(engine, "guide_latents"):
+                engine.guide_latents = saved_guide_latents
+            if has_guide:
+                engine.guide = saved_guide
+            if has_controls:
+                engine.controls = saved_controls
 
     ckpt_path = Path(job.source_path)
     out_dir = Path(output_dir).resolve() if output_dir else ckpt_path.resolve().parent
@@ -1142,6 +1173,10 @@ def install_repair_sampler(
     def _restore_all():
         for name, orig in originals.items():
             setattr(sampler, name, orig)
+        if getattr(p, "h3_spot_repair_sampler_restore", None) is _restore_all:
+            p.h3_spot_repair_sampler_restore = None
+
+    p.h3_spot_repair_sampler_restore = _restore_all
 
     def _make_wrapper(name):
         def wrapped(*args, **kwargs):

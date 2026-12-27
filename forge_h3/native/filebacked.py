@@ -194,8 +194,13 @@ def _remember(
     original_apply = module._apply
     is_std_apply = getattr(original_apply, "__func__", None) is nn.Module._apply
 
+    module._h3_filebacked_saved = saved
+    if getattr(original_apply, "_h3_filebacked", False):
+        return
+
     def _apply(fn, recurse=True):
-        restored_params, restored_buffers = _restore(module, saved, fn, owners=owners)
+        cur_saved = getattr(module, "_h3_filebacked_saved", saved)
+        restored_params, restored_buffers = _restore(module, cur_saved, fn, owners=owners)
         if not restored_params and not restored_buffers:
             return original_apply(fn, recurse)
         if is_std_apply:
@@ -230,7 +235,78 @@ def _remember(
             for name, value in restored_buffers.items():
                 module._buffers[name] = value
 
+    _apply._h3_filebacked = True
     module._apply = _apply
+
+
+def _clone_unbaked_gguf(param: torch.Tensor) -> torch.Tensor:
+    """Return a detached unbaked copy of a ParameterGGUF so TorchQuant.bake never mutates mmap storage."""
+    cloned_data = param.data.clone()
+    copy_with_data = getattr(param, "copy_with_data", None)
+    if callable(copy_with_data):
+        try:
+            copied = copy_with_data(cloned_data)
+            if hasattr(copied, "baked"):
+                copied.baked = False
+            return copied
+        except Exception:
+            pass
+    cls = type(param)
+    try:
+        copied = cls(
+            cloned_data,
+            gguf_cls=param.gguf_cls,
+            tensor_shape=getattr(param, "real_shape", getattr(param, "tensor_shape", cloned_data.shape)),
+        )
+        if hasattr(copied, "baked"):
+            copied.baked = False
+        return copied
+    except Exception:
+        copied = nn.Parameter(cloned_data, requires_grad=False)
+        for attr in ("gguf_cls", "real_shape", "tensor_shape", "tensor_type", "quant_type"):
+            if hasattr(param, attr):
+                setattr(copied, attr, getattr(param, attr))
+        copied.baked = False
+        return copied
+
+
+def detach_cpu_gguf_before_bake(target: nn.Module | None) -> int:
+    """Clone file-backed CPU unbaked ParameterGGUF tensors before TorchQuant.bake mutates them in-place (C4)."""
+    if target is None or not isinstance(target, nn.Module):
+        return 0
+    detached = 0
+    for module in target.modules():
+        saved: dict[str, _SavedWeight] | None = getattr(module, "_h3_filebacked_saved", None)
+        if not saved:
+            continue
+        for name, entry in saved.items():
+            param = module._parameters.get(name)
+            if param is None or param is not entry.original:
+                continue
+            if (
+                getattr(param, "gguf_cls", None) is not None
+                and param.device.type == "cpu"
+                and not getattr(param, "baked", True)
+            ):
+                module._parameters[name] = _clone_unbaked_gguf(param)
+                detached += 1
+    return detached
+
+
+def ensure_gguf_baked_for_dequant(tensor: torch.Tensor) -> torch.Tensor:
+    """Bake an unbaked ParameterGGUF on demand after partial offload (cloning first on CPU to protect mmap)."""
+    if getattr(tensor, "gguf_cls", None) is None or getattr(tensor, "baked", True):
+        return tensor
+    try:
+        from modules_forge.packages.gguf.quants import TorchQuant
+    except Exception:
+        return tensor
+    target = _clone_unbaked_gguf(tensor) if tensor.device.type == "cpu" else tensor
+    bake_fn = getattr(TorchQuant, "bake", None)
+    if not callable(bake_fn):
+        return target
+    result = bake_fn(target)
+    return result if isinstance(result, torch.Tensor) else target
 
 
 def keep_file_backed(model: nn.Module, storages: set[int]) -> tuple[int, int]:
