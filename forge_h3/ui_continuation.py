@@ -1140,7 +1140,8 @@ class ContinuationFields:
                     value=(
                         f"✅ Armed **Audio Repair** for `{job.basename}` "
                         f"({desc}: frames **{in_f}–{out_f}**, {dur_s:.2f} s). "
-                        "Video stays untouched — edit prompt for the desired audio and click **Generate**."
+                        "Video stays untouched — edit prompt for the desired audio and click **Generate** "
+                        "(stays armed until you click **Clear armed repair**)."
                     ),
                     visible=True,
                 )

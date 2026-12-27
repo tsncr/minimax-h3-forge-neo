@@ -1102,11 +1102,8 @@ def postprocess(p, processed):
         if shared.state.interrupted or shared.state.skipped:
             processed.comments += "H3 video not written: the generation was interrupted\n"
             return
-        sr_job = (_st.spot_repair.job if (_st := get_run_state(p)) is not None else None)
+        # Armed spot/audio repairs stay armed across retries until explicitly cleared by the user.
         _write_video(p, processed, request, generation)
-        if sr_job is not None and spot_repair.is_in_place_repair_mode(getattr(getattr(sr_job, "spec", None), "mode", None)):
-            sr_tab = "img2img" if _is_img2img(p) else "txt2img"
-            spot_repair.clear_armed_job(sr_tab)
     finally:
         reset_fn = getattr(patches, "reset_sampling", None)
         if callable(reset_fn):

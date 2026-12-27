@@ -302,41 +302,45 @@ class Phase1OrchestrationFixesTests(unittest.TestCase):
         p = types.SimpleNamespace(h3_state=H3RunState(better_sound_requested=True, video_hires=VideoHiresRunState(settings=vh, windows=[object(), object()], source=types.SimpleNamespace(video_latent=torch.zeros(1, 24, 12, 4, 4))), spot_repair=SpotRepairRunState(job=None)))
         self.assertTrue(integration._is_from_latent_decoupled_eligible(p, req, engine))
 
-    def test_bug4_spot_repair_auto_disarms_on_postprocess_success(self):
+    def test_spot_repair_stays_armed_after_postprocess_success(self):
         from forge_h3 import integration, spot_repair
 
-        spec = spot_repair.SpotRepairSpec(mode="repair", in_frame=0, out_frame=5)
-        job = spot_repair.ArmedSpotRepairJob(
-            tab="txt2img", source_path="clip.h3cont.safetensors", spec=spec,
-            basename="clip", width=256, height=256, frames=22, area_pct=10.0,
-        )
-        spot_repair.arm_job("txt2img", job)
-        try:
-            gen = types.SimpleNamespace(
-                frames=torch.zeros(1, 3, 22, 256, 256),
-                skip_video_decode=False,
-                veda=None,
-            )
-            engine = types.SimpleNamespace(generation=gen, release_generation=lambda: None)
-            p = types.SimpleNamespace(sd_model=engine, h3_state=H3RunState(request=types.SimpleNamespace(output="Video"), video_hires=VideoHiresRunState(decoupled=False), spot_repair=SpotRepairRunState(job=job)))
-            processed = types.SimpleNamespace(comments="")
-            fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
-            fake_patches = types.SimpleNamespace(reset_sampling=lambda **_k: None, end_sampling=lambda **_k: None)
-            fake_modules = types.SimpleNamespace(shared=fake_shared)
-            with (
-                patch.dict(
-                    sys.modules,
-                    {
-                        "modules": fake_modules,
-                        "modules.shared": fake_shared,
-                        "forge_h3.native.patches": fake_patches,
-                    },
-                ),
-                patch.object(integration, "_is_img2img", return_value=False),
-                patch.object(integration, "_write_video", return_value=None),
-                contextlib.nullcontext(),
-            ):
-                integration.postprocess(p, processed)
-            self.assertIsNone(spot_repair.get_armed_job("txt2img"))
-        finally:
-            spot_repair.clear_armed_job("txt2img")
+        for mode in ("repair", "audio_repair"):
+            with self.subTest(mode=mode):
+                spec = spot_repair.SpotRepairSpec(mode=mode, in_frame=0, out_frame=5)
+                job = spot_repair.ArmedSpotRepairJob(
+                    tab="txt2img", source_path="clip.h3cont.safetensors", spec=spec,
+                    basename="clip", width=256, height=256, frames=22, area_pct=10.0,
+                )
+                spot_repair.arm_job("txt2img", job)
+                try:
+                    gen = types.SimpleNamespace(
+                        frames=torch.zeros(1, 3, 22, 256, 256),
+                        skip_video_decode=False,
+                        veda=None,
+                    )
+                    engine = types.SimpleNamespace(generation=gen, release_generation=lambda: None)
+                    p = types.SimpleNamespace(sd_model=engine, h3_state=H3RunState(request=types.SimpleNamespace(output="Video"), video_hires=VideoHiresRunState(decoupled=False), spot_repair=SpotRepairRunState(job=job)))
+                    processed = types.SimpleNamespace(comments="")
+                    fake_shared = types.SimpleNamespace(state=types.SimpleNamespace(interrupted=False, skipped=False))
+                    fake_patches = types.SimpleNamespace(reset_sampling=lambda **_k: None, end_sampling=lambda **_k: None)
+                    fake_modules = types.SimpleNamespace(shared=fake_shared)
+                    with (
+                        patch.dict(
+                            sys.modules,
+                            {
+                                "modules": fake_modules,
+                                "modules.shared": fake_shared,
+                                "forge_h3.native.patches": fake_patches,
+                            },
+                        ),
+                        patch.object(integration, "_is_img2img", return_value=False),
+                        patch.object(integration, "_write_video", return_value=None),
+                        contextlib.nullcontext(),
+                    ):
+                        integration.postprocess(p, processed)
+                    self.assertIs(spot_repair.get_armed_job("txt2img"), job)
+                    spot_repair.clear_armed_job("txt2img")
+                    self.assertIsNone(spot_repair.get_armed_job("txt2img"))
+                finally:
+                    spot_repair.clear_armed_job("txt2img")
