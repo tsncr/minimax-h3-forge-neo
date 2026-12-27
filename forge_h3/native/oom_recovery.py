@@ -17,7 +17,7 @@ DEFAULT_MLP_CHUNK = 4096
 MIN_TOKEN_CHUNK = 512
 DEFAULT_VAE_MAX_TILE_BATCH = 4
 
-DIT_STEP_BUMPS_BYTES = (3 * 2**30, 6 * 2**30, 12 * 2**30)
+DIT_STEP_BUMPS_BYTES = (1536 * 2**20, 3 * 2**30, 6 * 2**30)
 VAE_BUMPS_BYTES = (2 * 2**30, 4 * 2**30, 8 * 2**30)
 
 _GIB = float(2**30)
@@ -281,10 +281,10 @@ def run_dit_op(op_name: str, fn, *, dit_model=None, block_index: int | None = No
         if ok:
             return result
 
-    # Rung 2: halve token chunks and bump future video reserve to at least 2 GiB.
+    # Rung 2: halve token chunks and bump future video reserve gently.
     chunk_changed = _halve_chunks()
     prev_reserve = _state.extra_video_reserve_bytes
-    _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, 2 * 2**30)
+    _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, DIT_STEP_BUMPS_BYTES[0])
     reserve_changed = _state.extra_video_reserve_bytes > prev_reserve
     if chunk_changed or reserve_changed:
         clear_gpu_cache()
@@ -309,7 +309,24 @@ def run_dit_op(op_name: str, fn, *, dit_model=None, block_index: int | None = No
     raise last_exc
 
 
-def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 3):
+def _estimate_forge_base_memory(dit_model, unet_patcher) -> int:
+    """Estimate Forge Neo's baseline memory_required([1, 1, 1, packed]) for the active generation, or 0."""
+    try:
+        generation = getattr(dit_model, "generation", None)
+        shapes = getattr(generation, "shapes", None)
+        mem_fn = getattr(getattr(unet_patcher, "model", None), "memory_required", None)
+        if shapes is None or not callable(mem_fn):
+            return 0
+        packed = int(shapes.video_size)
+        audio = getattr(shapes, "audio", ())
+        if len(audio) >= 4:
+            packed += int(audio[1]) * int(audio[2]) * int(audio[3])
+        return max(0, int(mem_fn([1, 1, 1, packed])))
+    except Exception:
+        return 0
+
+
+def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
     """Layer 2 recovery: retry a single DiT denoising step while progressively shedding KModel VRAM."""
     try:
         return fn()
@@ -318,9 +335,11 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 3):
             raise
         last_exc = exc
 
+    start_extra = _state.extra_video_reserve_bytes
     attempt = 0
     while attempt < max_retries:
         attempt += 1
+        is_final = attempt >= max_retries
         unet_patcher, prev_loaded = _find_loaded_patcher(dit_model)
         _state.disable_lora_cache = True
         prev_chunks = (_state.proj_chunk, _state.mlp_chunk)
@@ -329,30 +348,53 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 3):
         _state.mlp_chunk = min(_state.mlp_chunk, target_chunk)
 
         bump = DIT_STEP_BUMPS_BYTES[min(attempt - 1, len(DIT_STEP_BUMPS_BYTES) - 1)]
-        _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, bump)
+        ratchet_bump = DIT_STEP_BUMPS_BYTES[-1] if is_final else bump
 
         if unet_patcher is not None:
+            forge_base = _estimate_forge_base_memory(dit_model, unet_patcher)
             unload_all_models()
-            total_vram = _total_vram_bytes(device)
-            if attempt >= max_retries and total_vram > 0:
-                target_free = total_vram
-            elif total_vram > 0 and prev_loaded > 0:
-                target_free = max(bump, total_vram - max(0, prev_loaded - bump))
+            if is_final:
+                total_vram = _total_vram_bytes(device)
+                target_req = max(forge_base + DIT_STEP_BUMPS_BYTES[-1], total_vram)
+            elif forge_base > 0:
+                target_req = forge_base + bump
             else:
-                target_free = bump
+                extra_preserved = int(getattr(unet_patcher, "extra_preserved_memory_during_sampling", 0) or 0)
+                free_now = 0
+                try:
+                    from backend import memory_management
+
+                    get_free = getattr(memory_management, "get_free_memory", None)
+                    if callable(get_free):
+                        free_now = int(get_free(device) or 0)
+                except Exception:
+                    free_now = 0
+                if free_now > 0 and prev_loaded > 0:
+                    target_req = max(bump, free_now - max(0, prev_loaded - bump) - extra_preserved)
+                else:
+                    target_req = bump
+            _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, start_extra + ratchet_bump)
             try:
                 from backend import memory_management
 
-                memory_management.load_models_gpu([unet_patcher], memory_required=int(target_free))
+                memory_management.load_models_gpu([unet_patcher], memory_required=int(target_req))
             except Exception:
                 clear_gpu_cache()
-            print(
-                f"[MiniMax H3] OOM in DiT step: shedding KModel VRAM "
-                f"(target free ~{target_free / _GIB:.1f} GiB, chunk={_state.proj_chunk}); "
-                f"retrying this step only ({attempt}/{max_retries})",
-                flush=True,
-            )
+            if is_final:
+                print(
+                    f"[MiniMax H3] OOM in DiT step: switching KModel to minimal VRAM offload "
+                    f"(chunk={_state.proj_chunk}); retrying this step only ({attempt}/{max_retries})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[MiniMax H3] OOM in DiT step: shedding ~{bump / _GIB:.1f} GiB from KModel "
+                    f"(memory_required ~{target_req / _GIB:.1f} GiB, chunk={_state.proj_chunk}); "
+                    f"retrying this step only ({attempt}/{max_retries})",
+                    flush=True,
+                )
         else:
+            _state.extra_video_reserve_bytes = max(_state.extra_video_reserve_bytes, start_extra + ratchet_bump)
             evict_lora_caches(disable_future=True)
             unload_other_models(keep_model=dit_model)
             clear_gpu_cache()

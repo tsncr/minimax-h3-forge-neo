@@ -139,7 +139,7 @@ class Layer1DiTOpTests(unittest.TestCase):
         self.assertTrue(self.rec.lora_cache_disabled())
         self.assertEqual(self.rec.proj_chunk_size(), 2048)
         self.assertEqual(self.rec.mlp_chunk_size(), 2048)
-        self.assertEqual(self.rec.extra_video_reserve_bytes(), 2 * 2**30)
+        self.assertEqual(self.rec.extra_video_reserve_bytes(), 1536 * 2**20)
         self.assertEqual(self.rec.snapshot()["recoveries"], 1)
 
     def test_mlp_oom_retries_only_mlp_and_matches(self):
@@ -298,16 +298,73 @@ class Layer2DiTStepTests(unittest.TestCase):
         self.assertEqual(len(unloaded_all), 1)
         self.assertEqual(len(load_calls), 1)
         self.assertEqual(load_calls[0][0], [unet_patcher])
-        self.assertGreaterEqual(load_calls[0][1], 3 * 2**30)
+        self.assertGreaterEqual(load_calls[0][1], 1536 * 2**20)
         self.assertEqual(saw_weight_fn_restored_on_reload, [[orig_patch]])
         self.assertEqual(layer.weight_function, [orig_patch])
-        self.assertEqual(self.rec.extra_video_reserve_bytes(), 3 * 2**30)
+        self.assertEqual(self.rec.extra_video_reserve_bytes(), 1536 * 2**20)
         self.assertEqual(out.shape, x.shape)
         # Verify lora.low_rank respects lora_cache_disabled() directly.
         self.assertTrue(self.rec.lora_cache_disabled())
         with self.lora.low_rank(dit):
             self.assertEqual(self.lora.last_stats().get("budget_bytes"), 0)
             self.assertFalse(self.lora.last_stats().get("cached"))
+
+    def test_dit_step_sheds_gently_without_double_counting_reserves(self):
+        # Reproduce 24 GiB RTX 3090: prev_loaded=15.0 GiB, forge_base=2.6 GiB, extra_preserved=2.2 GiB.
+        gib = 2**30
+        forge_base = int(2.6 * gib)
+        extra_preserved = int(2.2 * gib)
+        prev_loaded = 15 * gib
+        total_vram = 24 * gib
+
+        dit = types.SimpleNamespace(
+            generation=types.SimpleNamespace(
+                shapes=types.SimpleNamespace(video_size=24 * 22 * 72 * 128, audio=(1, 32, 2, 120))
+            )
+        )
+        unet_patcher = types.SimpleNamespace(
+            model=types.SimpleNamespace(diffusion_model=dit, memory_required=lambda _shape: forge_base),
+            extra_preserved_memory_during_sampling=extra_preserved,
+        )
+
+        class _LM:
+            def __init__(self, model):
+                self.model = model
+
+            def model_loaded_memory(self):
+                return prev_loaded
+
+            def model_unload(self):
+                pass
+
+        load_reqs: list[int] = []
+        stubs, mm = _fake_backend_mm(
+            loaded_models=[_LM(unet_patcher)],
+            unload_all_cb=lambda: None,
+            load_models_cb=lambda _models, memory_required=0: load_reqs.append(memory_required),
+        )
+        mm.current_loaded_models = [_LM(unet_patcher)]
+
+        def always_oom():
+            raise _cuda_oom()
+
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(self.rec, "_total_vram_bytes", return_value=total_vram),
+            self.assertRaises(RuntimeError),
+        ):
+            self.rec.run_dit_step(dit, always_oom)
+
+        self.assertEqual(
+            load_reqs,
+            [
+                forge_base + 1536 * 2**20,
+                forge_base + 3 * gib,
+                forge_base + 6 * gib,
+                total_vram,
+            ],
+        )
+        self.assertEqual(self.rec.extra_video_reserve_bytes(), 6 * gib)
 
     def test_extra_video_reserve_flows_into_integration_reserve_video(self):
         from forge_h3 import integration
@@ -630,10 +687,10 @@ class Layer4MultiWindowTests(unittest.TestCase):
         self.assertEqual(res[7], 3)  # completed
         self.assertFalse(res[9])  # was_interrupted
         self.assertEqual(seed_attempts, [2, 2, 3])
-        # Window 3 automatically receives the ratcheted +3 GiB reserve from Window 2's retry.
-        self.assertEqual(self.rec.extra_video_reserve_bytes(), 3 * 2**30)
+        # Window 3 automatically receives the ratcheted +1.5 GiB reserve from Window 2's retry.
+        self.assertEqual(self.rec.extra_video_reserve_bytes(), 1536 * 2**20)
         self.assertEqual(reserve_seen_by_seed[0][1], 0)
-        self.assertEqual(reserve_seen_by_seed[-1][1], 3 * 2**30)
+        self.assertEqual(reserve_seen_by_seed[-1][1], 1536 * 2**20)
 
 
 if __name__ == "__main__":
