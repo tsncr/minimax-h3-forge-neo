@@ -37,12 +37,35 @@ _MIN_CACHE_BUDGET_BYTES = 256 * 1024 * 1024
 _MAX_CACHE_BUDGET_BYTES = 16 * 1024 * 1024 * 1024
 # Keep at least 1.0 GiB of live free CUDA VRAM when greedily caching LoRA layers during sampling.
 FREE_VRAM_FLOOR_BYTES = 1024 * 1024 * 1024
+ACTIVATION_SAFETY_PAD_BYTES = 512 * 1024 * 1024
 PREFETCH_MIN_FREE_BYTES = 256 * 1024 * 1024
 
 _ACTIVE_HOOKS: weakref.WeakSet = weakref.WeakSet()
 _ACTIVE_PREFETCHERS: weakref.WeakSet = weakref.WeakSet()
 _EVICTION_COUNT = 0
 _LAST_STATS: dict[str, int | bool] = {}
+
+
+def _sampling_activation_reserve(diffusion_model) -> int:
+    """Estimated DiT activation workspace (bytes) for the active generation so LoRA caching never steals it."""
+    generation = getattr(diffusion_model, "generation", None)
+    shapes = getattr(generation, "shapes", None)
+    if generation is None or shapes is None or not hasattr(shapes, "video"):
+        return 0
+    try:
+        from .engine import still_sampling_memory, video_sampling_memory
+
+        if shapes.video[2] == 1:
+            return int(still_sampling_memory(generation))
+        if getattr(generation, "veda", None) is not None:
+            attn_mode = "veda"
+        elif getattr(generation, "sparse", None) is not None:
+            attn_mode = "sparse"
+        else:
+            attn_mode = "dense"
+        return int(video_sampling_memory(generation, attention_mode=attn_mode))
+    except Exception:
+        return 0
 
 
 def _detect_total_vram_bytes(device=None) -> int | None:
@@ -386,6 +409,7 @@ class LowRankForward:
         self.active = False
         self.cache_on_device = True
         self.cached_bytes = 0
+        self.min_free_bytes = FREE_VRAM_FLOOR_BYTES
         self.prefetcher = None
         self._cache = {}    # (device, dtype) -> [(down, up, scale, row)] ready for the input
         _ACTIVE_HOOKS.add(self)
@@ -429,7 +453,7 @@ class LowRankForward:
                 weight = getattr(self.module, "weight", None)
                 if self.cache_on_device and (weight is None or weight.device == x.device):
                     avail = _free_vram_bytes(x.device)
-                    if avail is None or avail >= FREE_VRAM_FLOOR_BYTES:
+                    if avail is None or avail >= self.min_free_bytes:
                         self._cache = {key: terms}
                         self.cached_bytes = _terms_weight_bytes(self.terms, element_size=_dtype_itemsize(x.dtype))
                     else:
@@ -531,13 +555,20 @@ def low_rank(diffusion_model):
         )
         static_budget = cache_budget_bytes(device=dev)
         effective_budget = static_budget
+        activation_reserve = _sampling_activation_reserve(diffusion_model)
+        if activation_reserve > 0:
+            required_floor = max(FREE_VRAM_FLOOR_BYTES, activation_reserve + ACTIVATION_SAFETY_PAD_BYTES)
+            mid_pass_floor = max(FREE_VRAM_FLOOR_BYTES, activation_reserve - ACTIVATION_SAFETY_PAD_BYTES)
+        else:
+            required_floor = FREE_VRAM_FLOOR_BYTES
+            mid_pass_floor = FREE_VRAM_FLOOR_BYTES
         if dev is not None and CACHE_BUDGET_BYTES == _DEFAULT_CACHE_BUDGET_BYTES:
             avail = _free_vram_bytes(dev)
             if avail is not None:
                 currently_cached = sum(hook.cached_bytes for _, _, hook in swapped if hook._cache)
                 effective_budget = min(
                     _MAX_CACHE_BUDGET_BYTES,
-                    max(0, avail + currently_cached - FREE_VRAM_FLOOR_BYTES),
+                    max(0, avail + currently_cached - required_floor),
                 )
         try:
             from . import oom_recovery
@@ -552,6 +583,7 @@ def low_rank(diffusion_model):
         cached_layers = 0
         streamed_hooks = []
         for module, _functions, hook in swapped:
+            hook.min_free_bytes = mid_pass_floor
             weight = getattr(module, "weight", None)
             offloaded = weight is not None and dev is not None and weight.device != dev
             if offloaded:
@@ -587,6 +619,7 @@ def low_rank(diffusion_model):
             "weight_bytes": total_weight_bytes,
             "cached": all_cached,
             "budget_bytes": effective_budget,
+            "activation_reserve_bytes": activation_reserve,
             "cached_layers": cached_layers,
             "streamed_layers": streamed_layers,
             "cached_bytes": cached_bytes,
@@ -610,6 +643,7 @@ def low_rank(diffusion_model):
         for module, functions, hook in swapped:
             module.weight_function = functions
             hook.prefetcher = None
+            hook.min_free_bytes = FREE_VRAM_FLOOR_BYTES
             hook.active = False
 
 

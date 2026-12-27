@@ -534,6 +534,78 @@ class LoraMemoryTests(unittest.TestCase):
             self.assertEqual(pf._pending, {})
             self.assertEqual(pf._hooks, [])
 
+    def test_live_budget_subtracts_sampling_activation_reserve(self):
+        lora = self._load()
+        torch.manual_seed(9)
+        layers = [_QuantLinear(16, 16) for _ in range(4)]
+        for layer in layers:
+            layer.weight_function = [OnlineLoRAPatch((1.0, _Adapter(torch.randn(16, 4), torch.randn(4, 16)), 1.0, None, None))]
+        model = nn.Sequential(*layers)
+        model.generation = types.SimpleNamespace(
+            shapes=types.SimpleNamespace(video=(1, 24, 22, 72, 128)),
+            veda=object(),
+            sparse=None,
+        )
+        cuda_dev = torch.device("cuda:0")
+        fake_weight = types.SimpleNamespace(device=cuda_dev)
+        # Reproduce the 2048x1152x73f Veda reserve (~4.17 GiB) with ~7.5 GiB free at step start.
+        activation_reserve = int(4.17 * 1024**3)
+        avail = int(7.5 * 1024**3)
+        layer_bytes = (4 * 16 + 16 * 4) * 2
+        seen_modes = []
+
+        def fake_video_mem(_gen, *, attention_mode="default"):
+            seen_modes.append(attention_mode)
+            return activation_reserve
+
+        fake_engine = types.SimpleNamespace(
+            video_sampling_memory=fake_video_mem,
+            still_sampling_memory=lambda _gen: 0,
+        )
+        orig_getattr = getattr
+        with (
+            patch.dict(sys.modules, {"forge_h3.native.engine": fake_engine}),
+            patch.object(lora, "_free_vram_bytes", return_value=avail),
+            patch.object(
+                lora,
+                "getattr",
+                side_effect=lambda obj, name, *d: fake_weight if (name == "weight" and obj in layers) else orig_getattr(obj, name, *d),
+                create=True,
+            ),
+        ):
+            # Force only 2 layers to fit once activation_reserve + pad is subtracted (and check exact budget math).
+            pad = lora.ACTIVATION_SAFETY_PAD_BYTES
+            expected_budget = avail - (activation_reserve + pad)
+            with patch.object(lora, "_terms_weight_bytes", side_effect=lambda terms, seen=None, element_size=2: expected_budget // 2 if seen is not None else layer_bytes):
+                with lora.low_rank(model):
+                    stats = lora.last_stats()
+                    expected_mid_floor = max(lora.FREE_VRAM_FLOOR_BYTES, activation_reserve - pad)
+                    self.assertTrue(all(layer.forward.min_free_bytes == expected_mid_floor for layer in layers))
+                    self.assertEqual([layer.forward.cache_on_device for layer in layers], [True, True, False, False])
+
+        self.assertEqual(seen_modes, ["veda"])
+        self.assertEqual(stats["budget_bytes"], expected_budget)
+        self.assertEqual(stats["activation_reserve_bytes"], activation_reserve)
+        self.assertEqual(stats["cached_layers"], 2)
+        self.assertEqual(stats["streamed_layers"], 2)
+        self.assertTrue(all(layer.forward.min_free_bytes == lora.FREE_VRAM_FLOOR_BYTES for layer in layers))
+
+        # Verify oom_diag prints partial X/Y (Z MB) instead of "streaming".
+        from forge_h3.native import oom_diag
+
+        report = oom_diag.collect_report(
+            RuntimeError("CUDA out of memory"),
+            lora_stats=stats,
+            phase_name="dit_blocks",
+            cuda_stats=None,
+            sys_ram=None,
+            loaded_models=[],
+            progress_text="",
+            live_preview="",
+            engine=None,
+        )
+        self.assertIn("partial 2/4", report)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -377,11 +377,18 @@ def collect_report(
         lines.append(f"[MiniMax H3] H3 job: {', '.join(job_parts)}")
 
     if lora_stats and lora_stats.get("layers", 0) > 0:
-        mode = "cached" if lora_stats.get("cached") else "streaming"
+        layers = int(lora_stats["layers"])
+        cached_layers = int(lora_stats.get("cached_layers") or 0)
+        if lora_stats.get("cached"):
+            mode = "cached"
+        elif 0 < cached_layers < layers:
+            mode = f"partial {cached_layers}/{layers} ({_mb(lora_stats.get('cached_bytes'))})"
+        else:
+            mode = "streaming"
         budget = lora_stats.get("budget_bytes")
         budget_part = f", budget {_mb(budget)}" if budget is not None else ""
         lines.append(
-            f"[MiniMax H3] LoRA: {lora_stats['layers']} layers, {_mb(lora_stats.get('weight_bytes'))} "
+            f"[MiniMax H3] LoRA: {layers} layers, {_mb(lora_stats.get('weight_bytes'))} "
             f"({mode}{budget_part})"
         )
 
