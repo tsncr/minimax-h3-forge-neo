@@ -115,15 +115,17 @@ class MiniMaxH3Model(nn.Module):
         half = torch.cat((t_f, h_f, w_f), dim=-1)              # [S, 48]
         return torch.cat((half, half), dim=-1)                 # [S, 96]
 
-    def _cond_rows(self, latents, rows_of, aug, seed, device):
-        """Concatenated condition rows with condition noise augmentation; every condition restarts the same RNG."""
+    def _cond_rows(self, latents, rows_of, aug, seed, device, per_aug=None):
+        """Concatenated condition rows with condition noise augmentation; optional per-block strengths."""
         rows = []
-        for z in latents:
+        for idx, z in enumerate(latents):
+            a = float(per_aug[idx]) if per_aug is not None else float(aug)
             r = rows_of(z.to(torch.float32))
-            if aug < 1.0:
-                gen = torch.Generator("cpu").manual_seed(seed)
+            if a < 1.0:
+                row_seed = seed if per_aug is None else (seed + idx * 17)
+                gen = torch.Generator("cpu").manual_seed(row_seed)
                 noise = torch.randn(r.shape, generator=gen, dtype=torch.float32)
-                r = aug * r + (1.0 - aug) * noise.to(r.device)
+                r = a * r + (1.0 - a) * noise.to(r.device)
             rows.append(r.to(device))
         return torch.cat(rows, dim=0) if rows else None
 
@@ -141,10 +143,22 @@ class MiniMaxH3Model(nn.Module):
         # float16 compute keeps the residual stream in float32 (half.py)
         dtype = torch.float32 if guard is not None else context.dtype
         seed = int(payload.get("seed", 0))
-        cond_video = self._cond_rows(payload.get("cond_video_latents", []), lambda z: patchify_video(z, self.patch_size),
-                                     payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP), seed, device)
-        cond_audio = self._cond_rows(payload.get("cond_audio_latents", []), pack_audio,
-                                     payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP), seed + 1, device)
+        cond_video = self._cond_rows(
+            payload.get("cond_video_latents", []),
+            lambda z: patchify_video(z, self.patch_size),
+            payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP),
+            seed,
+            device,
+            per_aug=payload.get("cond_video_noise_augs"),
+        )
+        cond_audio = self._cond_rows(
+            payload.get("cond_audio_latents", []),
+            pack_audio,
+            payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP),
+            seed + 1,
+            device,
+            per_aug=payload.get("cond_audio_noise_augs"),
+        )
         all_video_rows = self._merge_rows(patchify_video(video_x.to(torch.float32), self.patch_size), cond_video,
                                           layout.img_update.to(device))
         video_embed = self.video_patch_proj(all_video_rows).to(dtype)
@@ -210,6 +224,7 @@ class MiniMaxH3Model(nn.Module):
         if getattr(generation, "veda", None) is not None:
             options["minimax_h3_veda"] = generation.veda
         pinned_audio = getattr(generation, "pinned_audio", None)
+        gen_audio_mask = getattr(generation, "audio_denoise_mask", None)
         pinned_video = getattr(generation, "pinned_video", None)
         video_mask = getattr(generation, "video_denoise_mask", None)
         veda_runner = getattr(generation, "veda", None)
@@ -233,19 +248,41 @@ class MiniMaxH3Model(nn.Module):
                 for i in range(x.shape[0]):
                     video, audio = shapes.unpack(x[i:i + 1])
                     stream_kwargs = {"minimax_payload": {**payload, "fallback_latent": x[i:i + 1]}}
+                    soft_pin_info = None
                     if video_mask is not None:
                         m = video_mask.to(device=video.device, dtype=video.dtype)
-                        stream_kwargs["denoise_mask"] = m
-                        if pinned_video is not None:
-                            video = torch.where(m > 0, video, pinned_video.to(device=video.device, dtype=video.dtype))
+                        if pinned_video is not None and bool(((m > 1e-4) & (m < 1.0 - 1e-4)).any()):
+                            # Differential soft-denoise masking: threshold soft mask to binary {0, 1} per step
+                            # so 32-head PDD only ever receives on-distribution timesteps.
+                            video_orig = video
+                            sigma_v = float((timestep[i:i + 1].flatten()[0] / 1000.0).float().clamp(min=1e-6))
+                            active = m >= sigma_v
+                            soft_pinned = (m > 1e-4) & (~active)
+                            pin_dev = pinned_video.to(device=video.device, dtype=video.dtype)
+                            video = torch.where(active, video_orig, pin_dev)
+                            if bool(soft_pinned.any()):
+                                soft_pin_info = (soft_pinned, (video_orig - pin_dev) / sigma_v)
+                            stream_kwargs["denoise_mask"] = active.to(dtype=video.dtype)
+                        else:
+                            stream_kwargs["denoise_mask"] = m
+                            if pinned_video is not None:
+                                video = torch.where(m > 0, video, pinned_video.to(device=video.device, dtype=video.dtype))
                     if pinned_audio is not None and audio.numel():
                         stream_kwargs["pinned_audio"] = pinned_audio
-                        stream_kwargs["audio_denoise_mask"] = torch.zeros(
-                            (1, 1, audio.shape[2], audio.shape[3]), device=audio.device, dtype=torch.float32
-                        )
+                        if gen_audio_mask is not None:
+                            stream_kwargs["audio_denoise_mask"] = gen_audio_mask.to(
+                                device=audio.device, dtype=torch.float32
+                            )
+                        else:
+                            stream_kwargs["audio_denoise_mask"] = torch.zeros(
+                                (1, 1, audio.shape[2], audio.shape[3]), device=audio.device, dtype=torch.float32
+                            )
                     # the batch item (prompt / negative prompt) keeps its own sparse-attention statistics
                     v, a = self.forward_streams([video, audio], timestep[i:i + 1], context[i:i + 1],
                                                 {**options, "minimax_h3_item": i}, **stream_kwargs)
+                    if soft_pin_info is not None:
+                        soft_pinned, target_vel = soft_pin_info
+                        v = torch.where(soft_pinned, target_vel, v)
                     outputs.append(shapes.pack(v, a))
             return torch.cat(outputs)
 
@@ -255,16 +292,47 @@ class MiniMaxH3Model(nn.Module):
         """As ComfyUI's model_base.MiniMaxH3.extra_conds: the packed layout, and the keyframe and reference latents as
         condition rows, never denoised, keyframes first; the prompt's vision spans as token tags."""
         payload = {"audio_scale": audio_scale, "seed": seed, "layout": self._layout(text_len, shapes, keyframes, refs)}
+        v_latents, v_augs = [], []
+        a_latents, a_augs = [], []
+        has_custom_v = has_custom_a = False
         if keyframes:
             payload["keyframes"] = keyframes
-            payload["cond_video_latents"] = [kf["latent"] for kf in keyframes if "latent" in kf]
-            payload["cond_audio_latents"] = [kf["audio_latent"] for kf in keyframes if "audio_latent" in kf]
+            for kf in keyframes:
+                if "latent" in kf:
+                    v_latents.append(kf["latent"])
+                    aug = float(kf.get("noise_aug", VISUAL_COND_TIMESTEP))
+                    v_augs.append(aug)
+                    if "noise_aug" in kf and aug < 1.0:
+                        has_custom_v = True
+                if "audio_latent" in kf:
+                    a_latents.append(kf["audio_latent"])
+                    aug = float(kf.get("audio_noise_aug", kf.get("noise_aug", AUDIO_COND_TIMESTEP)))
+                    a_augs.append(aug)
+                    if ("audio_noise_aug" in kf or "noise_aug" in kf) and aug < 1.0:
+                        has_custom_a = True
         if refs:
             payload["refs"] = refs
-            payload["cond_video_latents"] = (payload.get("cond_video_latents", [])
-                                             + [r["latent"] for r in refs if "latent" in r])
-            payload["cond_audio_latents"] = (payload.get("cond_audio_latents", [])
-                                             + [r["audio_latent"] for r in refs if r.get("audio_latent") is not None])
+            for r in refs:
+                if "latent" in r:
+                    v_latents.append(r["latent"])
+                    aug = float(r.get("noise_aug", VISUAL_COND_TIMESTEP))
+                    v_augs.append(aug)
+                    if "noise_aug" in r and aug < 1.0:
+                        has_custom_v = True
+                if r.get("audio_latent") is not None:
+                    a_latents.append(r["audio_latent"])
+                    aug = float(r.get("audio_noise_aug", r.get("noise_aug", AUDIO_COND_TIMESTEP)))
+                    a_augs.append(aug)
+                    if ("audio_noise_aug" in r or "noise_aug" in r) and aug < 1.0:
+                        has_custom_a = True
+        if v_latents:
+            payload["cond_video_latents"] = v_latents
+            if has_custom_v:
+                payload["cond_video_noise_augs"] = v_augs
+        if a_latents:
+            payload["cond_audio_latents"] = a_latents
+            if has_custom_a:
+                payload["cond_audio_noise_augs"] = a_augs
         tags = text_token_tags(text_len, spans)
         if tags is not None:
             payload["text_token_tags"] = tags
@@ -292,7 +360,12 @@ class MiniMaxH3Model(nn.Module):
         # own latent and velocity
         scale = float((minimax_payload or {}).get("audio_scale", 1.0))
         audio_src = x[1]
-        if pinned_audio is not None:
+        partial_audio_pin = (
+            pinned_audio is not None
+            and audio_denoise_mask is not None
+            and bool((audio_denoise_mask > 0).any())
+        )
+        if pinned_audio is not None and not partial_audio_pin:
             # 2-stage video refine: feed clean unscaled Stage-1 audio directly and zero its velocity
             x = [x[0], pinned_audio.to(device=x[0].device, dtype=audio_src.dtype)]
             out = self._forward(x, timestep, context, transformer_options, minimax_payload=minimax_payload,
@@ -301,12 +374,20 @@ class MiniMaxH3Model(nn.Module):
                 out[0] = out[0] * denoise_mask
             out[1] = torch.zeros_like(audio_src)
             return out
+        sigma_a = carry = None
         if scale != 1.0:
             shift_v, shift_a = self._shifts(transformer_options)
             sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
             sigma_a = time_shift_sigma(sigma_v, shift_v, shift_a)
             carry = (sigma_a / sigma_v).to(audio_src.dtype)
-            x = [x[0], audio_src * carry]
+            audio_in = audio_src * carry
+        else:
+            audio_in = audio_src
+        if partial_audio_pin:
+            am = audio_denoise_mask.to(device=audio_in.device, dtype=audio_in.dtype)
+            pin_a = pinned_audio.to(device=audio_in.device, dtype=audio_in.dtype)
+            audio_in = torch.where(am > 0, audio_in, pin_a)
+        x = [x[0], audio_in]
 
         out = self._forward(x, timestep, context, transformer_options, minimax_payload=minimax_payload,
                             denoise_mask=denoise_mask, audio_denoise_mask=audio_denoise_mask)
@@ -319,18 +400,40 @@ class MiniMaxH3Model(nn.Module):
 
         if scale != 1.0:
             # d/d(sigma_v) of the carried variable
-            out[1] = ((1.0 - scale) * (audio_src * carry)
-                      + (1.0 + (scale - 1.0) * sigma_a).to(out[1].dtype) * out[1])
+            scaled_v = ((1.0 - scale) * (audio_src * carry)
+                        + (1.0 + (scale - 1.0) * sigma_a).to(out[1].dtype) * out[1])
+            if partial_audio_pin:
+                out[1] = torch.where(audio_denoise_mask.to(device=out[1].device) > 0, scaled_v, torch.zeros_like(out[1]))
+            else:
+                out[1] = scaled_v
         return out
 
     def _segment_timesteps(self, layout, sigma_v, t_v, t_a, payload, denoise_mask, audio_denoise_mask):
-        """Timestep of every segment, plus per-row timesteps when a mask varies inside the target streams."""
+        """Timestep of every segment, plus per-row timesteps and optional per-block condition overrides."""
         vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
         aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
         # distinct timesteps are known analytically: text/pad follow video, cond rows pin near 1
         seg_t = {"text": t_v, "video": t_v, "audio": t_a,
                  "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
                  "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug)}
+
+        cond_block_t = None
+        v_augs = payload.get("cond_video_noise_augs")
+        a_augs = payload.get("cond_audio_noise_augs")
+        if v_augs or a_augs:
+            cond_block_t = {}
+            vi = ai = 0
+            for seg_idx, (_a, _b, kind) in enumerate(layout.segments):
+                if kind in ("cond", "ref_img"):
+                    if v_augs and vi < len(v_augs):
+                        cond_block_t[seg_idx] = max(t_v, float(v_augs[vi]))
+                    vi += 1
+                elif kind in ("cond_audio", "ref_audio"):
+                    if a_augs and ai < len(a_augs):
+                        cond_block_t[seg_idx] = max(t_a, float(a_augs[ai]))
+                    ai += 1
+            if not cond_block_t:
+                cond_block_t = None
 
         # masked rows run at their own strength: mask value m puts a row at sigma = m * sigma_stream,
         # so its label is 1 - m * sigma, clamped at the cond timestep for fully preserved rows
@@ -352,7 +455,7 @@ class MiniMaxH3Model(nn.Module):
                     seg_t["audio"] = float(rows_t[0])
                 else:
                     audio_rows_t = rows_t
-        return seg_t, video_rows_t, audio_rows_t
+        return seg_t, video_rows_t, audio_rows_t, cond_block_t
 
     def _time_embedding(self, t_vals, dtype):
         if not self.use_adaln_curves:
@@ -407,10 +510,13 @@ class MiniMaxH3Model(nn.Module):
         transformer_options["minimax_h3_sigma"] = float(sigma_v)
         t_v = float(1.0 - sigma_v)
         t_a = float(1.0 - time_shift_sigma(sigma_v, shift_v, shift_a))
-        seg_t, video_rows_t, audio_rows_t = self._segment_timesteps(layout, sigma_v, t_v, t_a, payload,
-                                                                    denoise_mask, audio_denoise_mask)
+        seg_t, video_rows_t, audio_rows_t, cond_block_t = self._segment_timesteps(
+            layout, sigma_v, t_v, t_a, payload, denoise_mask, audio_denoise_mask
+        )
 
         unique_t = {t_v, t_a} | {seg_t[k] for _, _, k in layout.segments}
+        if cond_block_t:
+            unique_t |= set(cond_block_t.values())
         for rows_t in (video_rows_t, audio_rows_t):
             if rows_t is not None:
                 unique_t |= set(rows_t.unique().tolist())
@@ -424,7 +530,7 @@ class MiniMaxH3Model(nn.Module):
             return base[torch.searchsorted(levels, rows_t)]
 
         mod_segments = self._mod_segments(layout, seg_t, t_row, payload.get("text_token_tags"),
-                                          video_rows_t, audio_rows_t, rows_to_mod_index)
+                                          video_rows_t, audio_rows_t, rows_to_mod_index, cond_block_t=cond_block_t)
 
         h = self._embed_and_pack(video_x, audio_x, context, layout, payload, guard)
         if guard is not None:
@@ -492,10 +598,12 @@ class MiniMaxH3Model(nn.Module):
         return [(a, b, mod_idx)]
 
     @staticmethod
-    def _mod_segments(layout, seg_t, t_row, text_tags, video_rows_t, audio_rows_t, rows_to_mod_index):
+    def _mod_segments(layout, seg_t, t_row, text_tags, video_rows_t, audio_rows_t, rows_to_mod_index,
+                      cond_block_t=None):
         mod_segments = []
-        for a, b, kind in layout.segments:
-            row_base = t_row[seg_t[kind]] * 3
+        for seg_idx, (a, b, kind) in enumerate(layout.segments):
+            seg_time = cond_block_t[seg_idx] if (cond_block_t and seg_idx in cond_block_t) else seg_t[kind]
+            row_base = t_row[seg_time] * 3
             if kind == "text" and text_tags is not None:
                 # the presentation text span mixes tags (vision pads carry the video modality): split into tag runs
                 tags = text_tags.view(-1).tolist()

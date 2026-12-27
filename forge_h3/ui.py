@@ -175,6 +175,12 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                                                     "prompt. Your prompt stays as you wrote it, and a line already in "
                                                     "it is not repeated.",
                                                elem_id=f"{self.tab}_h3_frame_instruction")
+                self.last_frame_strength = gr.Slider(
+                    minimum=0.0, maximum=1.0, step=0.05, value=1.0,
+                    label="Last frame strength",
+                    info="1.0 = exact default target; 0.6–0.8 softens the ending anchor to avoid early stalls.",
+                    elem_id=f"{self.tab}_h3_last_frame_strength",
+                )
             # MiniMax-H3-Image only: a black <Picture 1> for part of the denoising (blank_reference.py, aoleg's fork)
             with gr.Accordion("Blank reference (experimental)", open=False, visible=False,
                               elem_id=f"{self.tab}_h3_blank_reference") as self.blank_accordion:
@@ -204,6 +210,12 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                                          label="Reference videos and audio clips", elem_id=f"{self.tab}_h3_ref_media")
                 self.keep_soundtrack = gr.Checkbox(value=True, label="Use each video's soundtrack",
                                                    elem_id=f"{self.tab}_h3_keep_soundtrack")
+                self.ref_strength = gr.Slider(
+                    minimum=0.0, maximum=1.0, step=0.05, value=1.0,
+                    label="Ref strength",
+                    info="1.0 = exact default reference lock; ~0.7 keeps identity with freer pose/lighting.",
+                    elem_id=f"{self.tab}_h3_ref_strength",
+                )
             # any H3 checkpoint (ui_media.py)
             self.guide_fields()
             self.control_fields()
@@ -231,12 +243,13 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
         # frame (integration.PANEL_FRAMES), Better sound (integration.PANEL_BETTER_SOUND), Continuation
         # (integration.PANEL_CONTINUATION), Start/End anchor selectors (integration.PANEL_ANCHORS), Speed/2-Stage
         # (integration.PANEL_ACCEL), Save full stitched latent (integration.PANEL_CONT_SAVE_FULL),
-        # Ignore latent LoRAs (integration.PANEL_HIRES_OVERRIDE_LORAS), and Temporal De-Smear (integration.PANEL_DESMEAR)
+        # Ignore latent LoRAs (integration.PANEL_HIRES_OVERRIDE_LORAS), Temporal De-Smear (integration.PANEL_DESMEAR),
+        # strength dials (integration.PANEL_STRENGTHS), and continuation extras (integration.PANEL_CONT_EXTRAS)
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
                 *self.continuation_inputs, *self.accel_inputs, self.cont_save_full, self.hires_override_loras,
-                *self.desmear_inputs]
+                *self.desmear_inputs, self.last_frame_strength, self.ref_strength, *self.continuation_extra_inputs]
 
     @property
     def frame_infotext_fields(self):

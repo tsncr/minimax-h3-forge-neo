@@ -123,6 +123,67 @@ def _apply_bridge_bg_lock(p, engine, job, continuation) -> None:
     p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(job)
 
 
+def apply_end_overlap_pin(p, engine, continuation, end_guide) -> bool:
+    """Pin an End latent's overlap directly into [-ov_lat:] (and optional audio [-ov_at:]).
+
+    Auto-defers whenever Spot-Repair Studio's `bridge_bg_lock` is already active.
+    """
+    import torch
+
+    if continuation is None or not getattr(continuation, "pin_end_overlap", False) or end_guide is None:
+        return False
+    state = ensure_run_state(p)
+    if state.spot_repair.bridge_bg_pinned:
+        return False
+    generation = getattr(engine, "generation", None)
+    end_v = end_guide.get("latent") if isinstance(end_guide, dict) else None
+    if generation is None or end_v is None:
+        return False
+    if end_v.shape[3:] != generation.shapes.video[3:] or int(end_v.shape[2]) >= int(generation.shapes.video[2]):
+        return False
+    tgt_t = int(generation.shapes.video[2])
+    ov_lat = int(end_v.shape[2])
+    h, w = int(generation.shapes.video[3]), int(generation.shapes.video[4])
+    pinned_v = torch.zeros(generation.shapes.video, dtype=torch.float32)
+    pinned_v[:, :, -ov_lat:] = end_v.detach().cpu().float()
+    mask_v = torch.ones((1, 1, tgt_t, h, w), dtype=torch.float32)
+    mask_v[:, :, -ov_lat:] = 0.0
+    generation.pinned_video = pinned_v
+    generation.video_denoise_mask = mask_v
+    end_a = end_guide.get("audio_latent")
+    if end_a is not None and generation.shapes.audio[-1] > 0:
+        end_a_cpu = end_a.detach().cpu().float()
+        ov_at = min(int(end_a_cpu.shape[-1]), int(generation.shapes.audio[-1]) - 1)
+        if ov_at > 0:
+            pinned_a = torch.zeros(generation.shapes.audio, dtype=torch.float32)
+            pinned_a[..., -ov_at:] = end_a_cpu[..., :ov_at]
+            mask_a = torch.ones(
+                (1, 1, generation.shapes.audio[2], generation.shapes.audio[3]),
+                dtype=torch.float32,
+            )
+            mask_a[..., -ov_at:] = 0.0
+            generation.pinned_audio = pinned_a
+            generation.audio_denoise_mask = mask_a
+    state.continuation.end_overlap_pinned = True
+    return True
+
+
+def clear_end_overlap_pin(p) -> None:
+    """Clear in-place end-overlap pin tensors from `engine.generation` (unless owned by bridge_bg_lock)."""
+    state = get_run_state(p)
+    if state is None or not state.continuation.end_overlap_pinned:
+        return
+    if not state.spot_repair.bridge_bg_pinned:
+        engine = getattr(p, "sd_model", None)
+        generation = getattr(engine, "generation", None)
+        if generation is not None:
+            generation.pinned_video = None
+            generation.video_denoise_mask = None
+            generation.pinned_audio = None
+            generation.audio_denoise_mask = None
+    state.continuation.end_overlap_pinned = False
+
+
 
 
 def _configure_run_progress(p, request, engine, vh, vh_draft, continuation, vh_decoupled: bool) -> None:

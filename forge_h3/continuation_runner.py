@@ -18,6 +18,33 @@ def _check_checkpoint_size(source, request, prefix: str, *, verb: str = "continu
         )
 
 
+def _maybe_trim_frozen_source(video_latent, audio_latent, overlap_frames: int, label: str):
+    keep_f = extend.detect_frozen_tail_latent(
+        video_latent,
+        min_keep_lat=max(4, extend.overlap_latent_t(overlap_frames)),
+    )
+    if keep_f is None:
+        return video_latent, audio_latent
+    keep_lat = extend.latent_frames(keep_f)
+    ov_lat = extend.overlap_latent_t(overlap_frames)
+    if not (ov_lat <= keep_lat < int(video_latent.shape[2])):
+        return video_latent, audio_latent
+    orig_f = extend.pixel_frames(int(video_latent.shape[2]))
+    trimmed_v = video_latent[:, :, :keep_lat].contiguous()
+    trimmed_a = audio_latent
+    if audio_latent is not None:
+        keep_at = min(
+            int(audio_latent.shape[-1]),
+            max(
+                extend.overlap_audio_t(overlap_frames),
+                round(keep_f / FPS * extend.AUDIO_LATENTS_PER_SECOND),
+            ),
+        )
+        trimmed_a = audio_latent[..., :keep_at].contiguous()
+    print(f"[MiniMax H3] Auto-trim frozen tail ({label}): {orig_f}f -> {keep_f}f")
+    return trimmed_v, trimmed_a
+
+
 def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, soundtrack,
                                  allow_inline_split: bool = True,
                                  planned_windows: int | None = None,
@@ -93,9 +120,10 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                     f"Cannot stitch Bridge clips: checkpoints are {'with audio' if start_audio else 'silent'}, "
                     f"so turn 'Include generated audio' {expected} (or uncheck 'Stitch with previous MP4')."
                 )
-        start_tail = extend.slice_tail(
-            start_source.video_latent, start_source.audio_latent, continuation.overlap_frames
-        )
+        sv, sa = start_source.video_latent, start_source.audio_latent
+        if continuation.auto_trim_frozen_tail:
+            sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "start source")
+        start_tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
         end_head = extend.slice_head(
             end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, end_frames
         )
@@ -116,9 +144,10 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                 source.video_latent, source.audio_latent, continuation.overlap_frames, request.frames
             )
         else:
-            state.continuation.tail = extend.slice_tail(
-                source.video_latent, source.audio_latent, continuation.overlap_frames
-            )
+            sv, sa = source.video_latent, source.audio_latent
+            if continuation.auto_trim_frozen_tail:
+                sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "source")
+            state.continuation.tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
     return continuation
 
 
@@ -531,6 +560,12 @@ def run_continuation_windows(
     )
     out_fps = max(1, int(stream_fps or FPS))
     save_full_enabled = bool(getattr(continuation, "save_full_latent", True))
+    match_luma_enabled = bool(getattr(continuation, "match_luma", False))
+    prev_tail_frames = (
+        first_frames[-12:].copy()
+        if (match_luma_enabled and not is_backward and first_frames is not None and len(first_frames) > 0)
+        else None
+    )
     stream_target: Path | None = Path(stream_output_path) if can_stream else None
     writer: media.StreamingVideoWriter | None = None
     stream_blender: _ForwardFrameBlender | None = None
@@ -582,6 +617,7 @@ def run_continuation_windows(
                 direction=continuation.direction,
             )
 
+        from . import sampler_hooks, sampling_setup
         from .native import progress as h3_progress
 
         jobs_per_win = max(1, int((_st.progress_jobs_per_window if (_st := get_run_state(p)) is not None else 1) or 1))
@@ -597,6 +633,7 @@ def run_continuation_windows(
             win_seed = base_seed + idx
             win_prompt = prompts[idx]
             win_prompt_text = extend.strip_lora_tags(win_prompt)
+            win_pin_end_guide = None
             if is_backward:
                 guide_latents = extend.slice_head(
                     last_video_latent, last_audio_latent, continuation.overlap_frames, request.frames
@@ -604,7 +641,10 @@ def run_continuation_windows(
                 engine.first_frame = deferred_first if is_last else None
                 engine.last_frame = None
             else:
-                tail_guide = extend.slice_tail(last_video_latent, last_audio_latent, continuation.overlap_frames)
+                src_v, src_a = last_video_latent, last_audio_latent
+                if continuation.auto_trim_frozen_tail and src_v is not None:
+                    src_v, src_a = _maybe_trim_frozen_source(src_v, src_a, continuation.overlap_frames, f"window {idx}")
+                tail_guide = extend.slice_tail(src_v, src_a, continuation.overlap_frames)
                 guide_latents = (
                     [tail_guide, deferred_end_head]
                     if (continuation.is_bridge and is_last and deferred_end_head is not None)
@@ -612,6 +652,15 @@ def run_continuation_windows(
                 )
                 engine.first_frame = None
                 engine.last_frame = deferred_last if is_last else None
+            vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
+            vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
+            if continuation.pin_end_overlap and vh_draft is None:
+                if is_backward:
+                    win_pin_end_guide = guide_latents
+                    guide_latents = None
+                elif continuation.is_bridge and is_last and deferred_end_head is not None:
+                    win_pin_end_guide = deferred_end_head
+                    guide_latents = [tail_guide]
             # Clear any Window 1 Guide so it does not re-pin over subsequent continuation overlaps.
             _set_engine_guide(engine, None)
             engine.set_guide_latents(guide_latents)
@@ -627,8 +676,6 @@ def run_continuation_windows(
                 if uc_key not in uc_cache:
                     _preencode_remaining_prompts(idx)
                 cur_uc = uc_cache.get(uc_key, cur_uc)
-            vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
-            vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
             win_saved_vh = None
             if vh is not None and vh_draft is not None:
                 draft_w, draft_h = vh_draft
@@ -648,12 +695,28 @@ def run_continuation_windows(
                 )
             else:
                 shape = engine.prepare(request.frames, request.width, request.height, win_seed)
+            win_end_pinned = False
+            if win_pin_end_guide is not None:
+                win_end_pinned = sampling_setup.apply_end_overlap_pin(p, engine, continuation, win_pin_end_guide)
             # prepare() creates a fresh Generation object, so re-apply attention and VRAM reserve per window.
             set_sparse_attention(p)
             if reserve_video is not None:
                 reserve_video(p)
             win_rng = build_window_rng(p, shape, win_seed)
             win_noise = win_rng.next().to(device=orig_x.device, dtype=orig_x.dtype)
+            if win_end_pinned and getattr(engine, "generation", None) is not None:
+                _gen = engine.generation
+                win_noise = sampler_hooks.mask_noise_for_pin(
+                    _gen.shapes,
+                    win_noise,
+                    _gen.pinned_video,
+                    _gen.video_denoise_mask,
+                    device=orig_x.device,
+                    dtype=orig_x.dtype,
+                    pinned_audio=_gen.pinned_audio,
+                    audio_mask=_gen.audio_denoise_mask,
+                    audio_scale=_gen.audio_scale,
+                )
             p_win = copy.copy(p)
             p_win.prompt = win_prompt
             p_win.seeds = [win_seed]
@@ -674,6 +737,19 @@ def run_continuation_windows(
                     reserve_video(p)
                 win_rng = build_window_rng(p, shape, win_seed)
                 win_noise = win_rng.next().to(device=orig_x.device, dtype=orig_x.dtype)
+                if win_end_pinned and getattr(engine, "generation", None) is not None:
+                    _gen = engine.generation
+                    win_noise = sampler_hooks.mask_noise_for_pin(
+                        _gen.shapes,
+                        win_noise,
+                        _gen.pinned_video,
+                        _gen.video_denoise_mask,
+                        device=orig_x.device,
+                        dtype=orig_x.dtype,
+                        pinned_audio=_gen.pinned_audio,
+                        audio_mask=_gen.audio_denoise_mask,
+                        audio_scale=_gen.audio_scale,
+                    )
                 p_win.rng = win_rng
                 p_win.modified_noise = win_noise
                 call_args, call_kwargs = _build_window_sampler_call(
@@ -691,6 +767,8 @@ def run_continuation_windows(
                 samples = oom_recovery.run_window_stage("continuation_window", _sample, on_retry=_re_reserve)
                 if is_interrupted():
                     was_interrupted = True
+                    if win_end_pinned:
+                        sampling_setup.clear_end_overlap_pin(p)
                     if win_saved_vh is not None:
                         video_hires.restore_full_res_state(engine, win_saved_vh)
                         ensure_run_state(p).video_hires.saved_full_res = None
@@ -741,6 +819,8 @@ def run_continuation_windows(
                     elif fps_mult > 1:
                         engine.generation.output_fps_multiplier = fps_mult
                 engine.decode_first_stage(samples)
+                if win_end_pinned:
+                    sampling_setup.clear_end_overlap_pin(p)
             if win_saved_vh is not None:
                 ensure_run_state(p).video_hires.saved_full_res = None
             gen = engine.generation
@@ -753,6 +833,17 @@ def run_continuation_windows(
             gen.frames = None
             gen.waveform = None
             gen.pinned_audio = None
+            if match_luma_enabled:
+                ov_v = continuation.overlap_frames * fps_mult
+                if not is_backward and prev_tail_frames is not None:
+                    win_frames = extend.level_match(prev_tail_frames, win_frames, body_skip=ov_v + 6)
+                    if len(win_frames) > ov_v + 1:
+                        win_frames = win_frames.copy()
+                        win_frames[ov_v:] = extend.luma_match(win_frames[ov_v:])
+                elif is_backward and acc_frames is not None and len(acc_frames) > 0:
+                    win_frames = extend.level_match(acc_frames[:12], win_frames, body_skip=0)
+                if not is_backward and len(win_frames) > 0:
+                    prev_tail_frames = win_frames[-12:].copy()
             if stream_blender is not None:
                 stream_blender.push_next(win_frames)
                 acc_frame_count = stream_blender.total_frames

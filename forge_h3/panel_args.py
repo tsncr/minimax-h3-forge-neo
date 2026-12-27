@@ -15,10 +15,10 @@ _safe_subfolder = video_save.safe_subfolder
 
 # StableDiffusionProcessing.distilled_cfg_scale when a request does not set it
 API_DEFAULT_DISTILLED_CFG = 3.5
-# Append-only positional ABI for `ui.Panel.inputs` (indices 0..61).
+# Append-only positional ABI for `ui.Panel.inputs` (indices 0..66).
 # Never reorder or insert into earlier slices — older API callers and scripts may pass shorter lists.
 # New controls are appended at the end (e.g. `PANEL_CONT_SAVE_FULL = 57`, `PANEL_HIRES_OVERRIDE_LORAS = 58`,
-# `PANEL_DESMEAR = slice(59, 62)`).
+# `PANEL_DESMEAR = slice(59, 62)`, `PANEL_STRENGTHS = slice(62, 64)`, `PANEL_CONT_EXTRAS = slice(64, 67)`).
 # After Output, audio, Audio shift and the 22 media inputs `panel_media` takes:
 PANEL_BLANK = slice(25, 28)
 # then its Last frame and the frame instruction box
@@ -38,6 +38,10 @@ PANEL_CONT_SAVE_FULL = 57
 PANEL_HIRES_OVERRIDE_LORAS = 58
 # then Temporal De-Smear mode, repair steps, and Output 48 fps (ui_accel.py), default ("Off", 2, False)
 PANEL_DESMEAR = slice(59, 62)
+# then Last frame strength and Ref strength sliders (ui.py), default (1.0, 1.0)
+PANEL_STRENGTHS = slice(62, 64)
+# then Continuation extras (auto_trim_frozen_tail, match_luma, pin_end_overlap) (ui_continuation.py), default all False
+PANEL_CONT_EXTRAS = slice(64, 67)
 
 
 def _pad_slice(values, sl: slice) -> list:
@@ -254,9 +258,28 @@ def panel_better_sound(values) -> bool:
     return len(values) > PANEL_BETTER_SOUND and bool(values[PANEL_BETTER_SOUND])
 
 
+def panel_strengths(values) -> dict:
+    """Parse PANEL_STRENGTHS (last_frame_strength, ref_strength) with safe default 1.0."""
+    last_raw, ref_raw = _pad_slice(values, PANEL_STRENGTHS)
+
+    def _clamp(v) -> float:
+        if v is None or v == "":
+            return 1.0
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return 1.0
+
+    return {"last_frame_strength": _clamp(last_raw), "ref_strength": _clamp(ref_raw)}
+
+
 def panel_continuation(values) -> extend.ContinuationSettings:
     """The panel's Continuation controls; derives direction from Start/End modes when PANEL_ANCHORS is present."""
     save_full = True if len(values) <= PANEL_CONT_SAVE_FULL else (values[PANEL_CONT_SAVE_FULL] is not False)
+    auto_trim, match_luma, pin_end = _pad_slice(values, PANEL_CONT_EXTRAS)
+    auto_trim_b = bool(auto_trim)
+    match_luma_b = bool(match_luma)
+    pin_end_b = bool(pin_end)
     if len(values) > PANEL_CONTINUATION.stop:
         (save_latent, cont_from, windows, overlap, crossfade, stitch_previous,
          window_prompts, _direction, cont_to) = _pad_slice(values, PANEL_CONTINUATION)
@@ -265,9 +288,12 @@ def panel_continuation(values) -> extend.ContinuationSettings:
             start_mode, end_mode, save_latent, cont_from, cont_to,
             windows, overlap, crossfade, stitch_previous, window_prompts,
             save_full_latent=save_full,
+            auto_trim_frozen_tail=auto_trim_b,
+            match_luma=match_luma_b,
+            pin_end_overlap=pin_end_b,
         )
     raw = _pad_slice(values, PANEL_CONTINUATION)
-    return extend.parse_settings([*raw, save_full])
+    return extend.parse_settings([*raw, save_full, auto_trim_b, match_luma_b, pin_end_b])
 
 
 def panel_accel(values) -> dict:

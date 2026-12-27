@@ -1378,6 +1378,9 @@ class ContinuationSettings:
     direction: str = DIRECTION_FORWARD
     continue_to: str = ""
     save_full_latent: bool = True
+    auto_trim_frozen_tail: bool = False
+    match_luma: bool = False
+    pin_end_overlap: bool = False
 
     @property
     def is_backward(self) -> bool:
@@ -1410,9 +1413,10 @@ class ContinuationSettings:
 
 def parse_settings(values) -> ContinuationSettings:
     """Build ContinuationSettings from the panel slice (defaults cleanly when API omits them)."""
-    padded = (list(values) + [None] * 10)[:10]
+    padded = (list(values) + [None] * 13)[:13]
     (save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
-     window_prompts, direction, continue_to, save_full_latent) = padded
+     window_prompts, direction, continue_to, save_full_latent,
+     auto_trim_frozen_tail, match_luma, pin_end_overlap) = padded
     continue_from = extract_file_path(continue_from)
     win = 1 if windows in (None, "") else integer(windows, "Continuation windows")
     if not 1 <= win <= MAX_WINDOWS:
@@ -1437,6 +1441,9 @@ def parse_settings(values) -> ContinuationSettings:
         direction=direction_norm,
         continue_to=continue_to,
         save_full_latent=save_full,
+        auto_trim_frozen_tail=bool(auto_trim_frozen_tail),
+        match_luma=bool(match_luma),
+        pin_end_overlap=bool(pin_end_overlap),
     )
 
 
@@ -1553,7 +1560,8 @@ def _format_anchor_ready(
 
 def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end_latent,
                             windows, overlap, crossfade, stitch_previous, window_prompts="",
-                            save_full_latent=True) -> ContinuationSettings:
+                            save_full_latent=True, auto_trim_frozen_tail=False,
+                            match_luma=False, pin_end_overlap=False) -> ContinuationSettings:
     """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent)."""
     s_mode = parse_anchor_mode(start_mode)
     e_mode = parse_anchor_mode(end_mode)
@@ -1569,6 +1577,7 @@ def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end
     return parse_settings([
         save_latent, continue_from, windows, overlap, crossfade, stitch_previous,
         window_prompts, direction, continue_to, save_full_latent,
+        auto_trim_frozen_tail, match_luma, pin_end_overlap,
     ])
 
 
@@ -1710,6 +1719,12 @@ def plan_infotext(settings: ContinuationSettings, source: ContinuationState | No
         params[LATENT_INFOTEXT] = source.path.name
     if end_source is not None:
         params[LATENT_END_INFOTEXT] = end_source.path.name
+    if settings.auto_trim_frozen_tail:
+        params["H3 Auto-trim frozen tail"] = True
+    if settings.match_luma:
+        params["H3 Match luma"] = True
+    if settings.pin_end_overlap:
+        params["H3 Pin end overlap"] = True
     return params
 
 
@@ -2017,6 +2032,174 @@ def valid_front_trim_starts(total_frames: int) -> list[int]:
     while total - drop >= MIN_TRIM_FRAMES:
         out.append(drop)
         drop += 17
+    return out
+
+
+def _downsample_frames_for_freeze(frames: np.ndarray, sample_size: int) -> np.ndarray:
+    arr = np.asarray(frames)
+    if arr.dtype != np.float32:
+        arr = arr.astype(np.float32)
+        if np.asarray(frames).dtype != np.uint8 and float(np.max(arr)) <= 1.5:
+            arr = arr * 255.0
+    h, w = int(arr.shape[1]), int(arr.shape[2])
+    longest = max(h, w)
+    if sample_size > 0 and longest > sample_size:
+        stride = max(1, (longest + sample_size - 1) // sample_size)
+        arr = arr[:, ::stride, ::stride, :]
+    return arr
+
+
+def _snap_down_17k5(frame_idx: int, total_frames: int, *, min_keep_frames: int) -> int | None:
+    if frame_idx < min_keep_frames or frame_idx >= total_frames:
+        return None
+    if frame_idx < 5:
+        return None
+    snapped = 5 + ((int(frame_idx) - 5) // 17) * 17
+    if snapped < min_keep_frames or snapped >= total_frames:
+        return None
+    return snapped
+
+
+def detect_frozen_tail(
+    frames: np.ndarray,
+    *,
+    max_check_frames: int = 96,
+    sample_size: int = 192,
+    tail_window: int = 15,
+    landed_thresh: float = 4.0,
+    step_thresh: float = 2.0,
+    min_keep_frames: int = 17,
+) -> int | None:
+    """Detect a stalled/frozen ending using two gates (landed median + frame-to-frame static).
+
+    Returns a snapped H3 `17k + 5` pixel frame count to keep (matching `5k + 2` latents), or `None`.
+    """
+    if frames is None or getattr(frames, "ndim", 0) != 4:
+        return None
+    total = int(frames.shape[0])
+    win = max(2, int(tail_window))
+    if total <= max(int(min_keep_frames), win) + 1:
+        return None
+    start_off = max(0, total - max(win + 2, int(max_check_frames)))
+    small = _downsample_frames_for_freeze(frames[start_off:], int(sample_size))
+    n = int(small.shape[0])
+    landed = np.median(small[-win:], axis=0)
+    freeze_local = n - 1
+    frozen_count = 0
+    for i in range(n - 1, 0, -1):
+        diff_landed = float(np.mean(np.abs(small[i] - landed)))
+        diff_step = float(np.mean(np.abs(small[i] - small[i - 1])))
+        if diff_landed <= landed_thresh and diff_step <= step_thresh:
+            freeze_local = i
+            frozen_count += 1
+        else:
+            break
+    if frozen_count < 2:
+        return None
+    freeze_start = start_off + freeze_local
+    return _snap_down_17k5(freeze_start, total, min_keep_frames=int(min_keep_frames))
+
+
+def detect_frozen_tail_latent(
+    video_latent: torch.Tensor,
+    *,
+    min_keep_lat: int = 4,
+    landed_thresh: float = 0.08,
+    step_thresh: float = 0.04,
+) -> int | None:
+    """Detect a stalled/frozen tail in a `[1, C, T_lat, H, W]` video latent on CPU.
+
+    Returns a snapped H3 `17k + 5` pixel frame count (corresponding to `5k + 2` latents), or `None`.
+    """
+    if video_latent is None or video_latent.ndim != 5:
+        return None
+    lat = video_latent[:1].detach().float().cpu()
+    t_lat = int(lat.shape[2])
+    if t_lat <= max(int(min_keep_lat), 4):
+        return None
+    tail_k = min(3, t_lat)
+    landed = lat[:, :, -tail_k:].median(dim=2).values
+    freeze_lat = t_lat - 1
+    frozen_count = 0
+    for i in range(t_lat - 1, 0, -1):
+        cur = lat[:, :, i]
+        prev = lat[:, :, i - 1]
+        diff_landed = float((cur - landed).abs().mean().item())
+        diff_step = float((cur - prev).abs().mean().item())
+        if diff_landed <= landed_thresh and diff_step <= step_thresh:
+            freeze_lat = i
+            frozen_count += 1
+        else:
+            break
+    if frozen_count < 2:
+        return None
+    if freeze_lat < 2 or freeze_lat < int(min_keep_lat):
+        return None
+    snapped_lat = 2 + ((freeze_lat - 2) // 5) * 5
+    if snapped_lat < int(min_keep_lat) or snapped_lat >= t_lat:
+        return None
+    return pixel_frames(snapped_lat)
+
+
+def _mean_luma(frames: np.ndarray) -> float:
+    arr = np.asarray(frames, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    if arr.shape[-1] >= 3:
+        return float(np.mean(0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]))
+    return float(np.mean(arr))
+
+
+def level_match(
+    prev_frames: np.ndarray,
+    next_frames: np.ndarray,
+    *,
+    clamp: tuple[float, float] = (0.82, 1.22),
+    tail_frames: int = 12,
+    body_skip: int = 6,
+) -> np.ndarray:
+    """Scale `next_frames` luminance to match `prev_frames`' closing level, preventing exposure drift."""
+    if prev_frames is None or next_frames is None or len(prev_frames) == 0 or len(next_frames) == 0:
+        return next_frames
+    tail = prev_frames[-max(1, int(tail_frames)):]
+    skip = min(max(0, int(body_skip)), max(0, len(next_frames) - 1))
+    body = next_frames[skip:skip + max(1, int(tail_frames))]
+    prev_l = _mean_luma(tail)
+    next_l = _mean_luma(body)
+    if prev_l < 1.0 or next_l < 1.0:
+        return next_frames
+    gain = float(np.clip(prev_l / next_l, clamp[0], clamp[1]))
+    if abs(gain - 1.0) < 1e-3:
+        return next_frames
+    scaled = np.clip(next_frames.astype(np.float32) * gain, 0.0, 255.0)
+    return np.rint(scaled).astype(np.uint8)
+
+
+def luma_match(
+    frames: np.ndarray,
+    *,
+    settle_frames: int = 6,
+    body_frames: int = 12,
+    clamp: tuple[float, float] = (0.85, 1.18),
+) -> np.ndarray:
+    """Flatten the brief post-overlap exposure flash on `frames[:settle_frames]` onto its settled body level."""
+    if frames is None or len(frames) <= 1:
+        return frames
+    settle = min(max(0, int(settle_frames)), len(frames) - 1)
+    if settle == 0:
+        return frames
+    body_end = min(len(frames), settle + max(1, int(body_frames)))
+    body_l = _mean_luma(frames[settle:body_end])
+    if body_l < 1.0:
+        return frames
+    out = frames.copy()
+    for i in range(settle):
+        fl = _mean_luma(out[i:i + 1])
+        if fl < 1.0:
+            continue
+        gain = float(np.clip(body_l / fl, clamp[0], clamp[1]))
+        if abs(gain - 1.0) >= 1e-3:
+            out[i] = np.rint(np.clip(out[i].astype(np.float32) * gain, 0.0, 255.0)).astype(np.uint8)
     return out
 
 

@@ -20,6 +20,8 @@ class MediaRunState:
     soundtrack: Any = None
     soundtrack_choice: Any = None
     upscale: Any = None
+    last_frame_strength: float = 1.0
+    ref_strength: float = 1.0
 
 
 @dataclass
@@ -32,6 +34,7 @@ class ContinuationRunState:
     deferred_first: Any = None
     deferred_last: Any = None
     full_result: Any = None
+    end_overlap_pinned: bool = False
 
 
 @dataclass
@@ -164,6 +167,7 @@ class H3RunState:
         self.continuation.deferred_first = None
         self.continuation.deferred_last = None
         self.continuation.full_result = None
+        self.continuation.end_overlap_pinned = False
 
         self.video_hires.source = None
         self.video_hires.saved_full_res = None

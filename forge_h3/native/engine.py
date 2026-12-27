@@ -348,6 +348,11 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.reference_audios = [torch.as_tensor(clip, dtype=torch.float32) for clip in audios]
         self.first_frame = self.last_frame = None
 
+    def set_conditioning_strengths(self, *, last_frame_strength: float = 1.0, ref_strength: float = 1.0) -> None:
+        """Set optional per-block noise-augmentation strengths (1.0 = exact default target, 0.0 = fully soft)."""
+        self.last_frame_strength = max(0.0, min(1.0, float(last_frame_strength)))
+        self.ref_strength = max(0.0, min(1.0, float(ref_strength)))
+
     def set_guide(self, guide) -> None:
         """Called by the script for every generation: a references.Guide, or None."""
         self.guide = guide
@@ -486,26 +491,42 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
     def prepare(self, frames: int, width: int, height: int, seed: int) -> tuple[int, ...]:
         """Start a generation: remember its shapes; returns the shape of the packed latent (without the batch)."""
         shapes = stream_shapes(frames, width, height, audio=self.variant != H3_IMAGE)
+        last_strength = max(0.0, min(1.0, float(getattr(self, "last_frame_strength", 1.0))))
+        ref_strength = max(0.0, min(1.0, float(getattr(self, "ref_strength", 1.0))))
         indices = [index for index, image in ((0, self.first_frame), (frames - 1, self.last_frame)) if image is not None]
-        keyframes = [{"resolved_frame_index": index, "latent": latent}
-                     for index, latent in zip(indices, self._encode_keyframes(width, height))]
+        keyframes = []
+        for index, latent in zip(indices, self._encode_keyframes(width, height)):
+            entry = {"resolved_frame_index": index, "latent": latent}
+            if self.last_frame is not None and index == frames - 1 and last_strength < 1.0:
+                entry["noise_aug"] = last_strength
+            keyframes.append(entry)
         if self.guide is not None:
             keyframes.append(self._encode_guide(self.guide, shapes))
         if self.guide_latents is not None:
             from ..extend import pack_guide_latents_list
             keyframes.extend(pack_guide_latents_list(self.guide_latents, shapes))
         # each reference on its own grid (ComfyUI MiniMaxH3ReferenceToVideo's ref_blocks)
-        refs = [{"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": latent}
-                for image, latent in zip(self.references, self._encode_images(self.references))]
+        refs = []
+        for image, latent in zip(self.references, self._encode_images(self.references)):
+            ref_entry = {"kind": "image", "latent_h": image.shape[1] // 16, "latent_w": image.shape[2] // 16, "latent": latent}
+            if ref_strength < 1.0:
+                ref_entry["noise_aug"] = ref_strength
+            refs.append(ref_entry)
         # then the videos with their soundtracks, then the standalone audio clips, which only the audio VAE sees
         for video in self.reference_videos:
             latent = self._encode_video(video.frames)
             sound = self._encode_audios([torch.as_tensor(video.soundtrack, dtype=torch.float32)]) if video.soundtrack is not None else []
-            refs.append({"kind": "video_audio" if sound else "video", "latent_t": latent.shape[2],
+            ref_entry = {"kind": "video_audio" if sound else "video", "latent_t": latent.shape[2],
                          "latent_h": latent.shape[3], "latent_w": latent.shape[4], "latent": latent,
-                         "ref_audio_t": sound[0].shape[-1] if sound else 0, "audio_latent": sound[0] if sound else None})
-        refs += [{"kind": "audio", "ref_audio_t": latent.shape[-1], "audio_latent": latent}
-                 for latent in self._encode_audios(self.reference_audios)]
+                         "ref_audio_t": sound[0].shape[-1] if sound else 0, "audio_latent": sound[0] if sound else None}
+            if ref_strength < 1.0:
+                ref_entry["noise_aug"] = ref_strength
+            refs.append(ref_entry)
+        for latent in self._encode_audios(self.reference_audios):
+            ref_entry = {"kind": "audio", "ref_audio_t": latent.shape[-1], "audio_latent": latent}
+            if ref_strength < 1.0:
+                ref_entry["noise_aug"] = ref_strength
+            refs.append(ref_entry)
         blank = None
         window = getattr(self, "blank_window", None)
         if window is not None and refs:
@@ -758,9 +779,21 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                 raise H3Error("H3 sampling produced NaN or Inf values: the video would come out black or as noise. Try "
                               "another sampler, scheduler or attention option.")
             video, audio = generation.shapes.unpack(x[:1].float())
+            pin_v = getattr(generation, "pinned_video", None)
+            mask_v = getattr(generation, "video_denoise_mask", None)
+            if pin_v is not None and mask_v is not None:
+                mv = mask_v.to(device=video.device, dtype=torch.float32)
+                video = torch.where(mv <= 1e-4, pin_v.to(device=video.device, dtype=video.dtype), video)
             # the sampler carries the audio scaled onto the video schedule (ComfyUI MiniMaxH3.process_latent_out)
             pinned = getattr(generation, "pinned_audio", None)
-            audio = pinned.to(device=audio.device, dtype=torch.float32) if pinned is not None else audio / generation.audio_scale
+            mask_a = getattr(generation, "audio_denoise_mask", None)
+            if pinned is not None and mask_a is not None and bool((mask_a > 0).any()):
+                ma = mask_a.to(device=audio.device, dtype=torch.float32)
+                audio = torch.where(ma > 0, audio / generation.audio_scale, pinned.to(device=audio.device, dtype=torch.float32))
+            elif pinned is not None:
+                audio = pinned.to(device=audio.device, dtype=torch.float32)
+            else:
+                audio = audio / generation.audio_scale
             capture = bool(getattr(self, "capture_latents", False))
             skip_capture = bool(getattr(generation, "skip_latent_capture", False))
             if capture:

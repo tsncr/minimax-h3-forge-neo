@@ -627,9 +627,10 @@ class SpotRepairRoutesTests(unittest.TestCase):
                 panel = ui.Panel(False)
                 panel.bind("test")
 
-            # Strict ABI invariant
-            self.assertEqual(len(panel.inputs), 62)
-            self.assertEqual(len(panel.inputs), integration.PANEL_DESMEAR.stop)
+            # Strict append-only ABI invariant (0..61 unchanged)
+            self.assertEqual(integration.PANEL_DESMEAR.stop, 62)
+            self.assertEqual(len(panel.inputs), 67)
+            self.assertEqual(len(panel.inputs), integration.PANEL_CONT_EXTRAS.stop)
 
             # New DOM contract elem_ids exist strictly outside Panel.inputs
             self.assertEqual(panel.route_spot_repair_btn.elem_id, "txt2img_h3_route_spot_repair")

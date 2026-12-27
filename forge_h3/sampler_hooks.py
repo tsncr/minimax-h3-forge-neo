@@ -153,20 +153,30 @@ def preencode_window_prompts(
 def mask_noise_for_pin(
     shapes,
     raw_noise: torch.Tensor,
-    pinned_video: torch.Tensor,
+    pinned_video: torch.Tensor | None,
     video_mask: torch.Tensor | None,
     *,
     device,
     dtype,
+    pinned_audio: torch.Tensor | None = None,
+    audio_mask: torch.Tensor | None = None,
+    audio_scale: float = 1.0,
 ) -> torch.Tensor:
-    """Stamp pinned video latent positions into initial noise for bit-exact CONST flow matching."""
-    if video_mask is None:
+    """Stamp pinned video (and optional audio) latent positions into initial noise for bit-exact CONST flow matching."""
+    has_video_pin = video_mask is not None and pinned_video is not None
+    has_audio_pin = audio_mask is not None and pinned_audio is not None
+    if not has_video_pin and not has_audio_pin:
         return raw_noise
     noise_v, noise_a = shapes.unpack(raw_noise[:1])
-    mask_dev = video_mask.to(device=device, dtype=dtype)
-    pin_dev = pinned_video.to(device=device, dtype=dtype)
-    masked_noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
-    return shapes.pack(masked_noise_v, noise_a).to(device=device, dtype=dtype)
+    if has_video_pin:
+        mask_dev = video_mask.to(device=device, dtype=dtype)
+        pin_dev = pinned_video.to(device=device, dtype=dtype)
+        noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
+    if has_audio_pin and noise_a.numel():
+        am = audio_mask.to(device=device, dtype=dtype)
+        pin_a = pinned_audio.to(device=device, dtype=dtype) * float(audio_scale)
+        noise_a = torch.where(am > 0, noise_a, pin_a)
+    return shapes.pack(noise_v, noise_a).to(device=device, dtype=dtype)
 
 
 def run_masked_euler_pass(

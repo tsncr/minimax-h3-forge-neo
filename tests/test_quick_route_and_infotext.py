@@ -809,9 +809,10 @@ class QuickRouteAndPanelAbiTests(unittest.TestCase):
                 panel = ui.Panel(False)
                 panel.bind("test")
 
-            # Strict ABI check
-            self.assertEqual(len(panel.inputs), 62)
-            self.assertEqual(len(panel.inputs), integration.PANEL_DESMEAR.stop)
+            # Strict append-only ABI check (0..61 unchanged, 62..66 appended for Phase 5)
+            self.assertEqual(integration.PANEL_DESMEAR.stop, 62)
+            self.assertEqual(len(panel.inputs), 67)
+            self.assertEqual(len(panel.inputs), integration.PANEL_CONT_EXTRAS.stop)
             self.assertEqual(panel.inputs[integration.PANEL_BLANK], [panel.blank, panel.blank_from, panel.blank_to])
             self.assertIs(panel.inputs[integration.PANEL_BETTER_SOUND], panel.better_sound)
             self.assertIs(panel.inputs[integration.PANEL_CONT_SAVE_FULL], panel.cont_save_full)
@@ -819,6 +820,14 @@ class QuickRouteAndPanelAbiTests(unittest.TestCase):
             self.assertEqual(
                 panel.inputs[integration.PANEL_DESMEAR],
                 [panel.desmear_mode, panel.desmear_steps, panel.desmear_48fps],
+            )
+            self.assertEqual(
+                panel.inputs[integration.PANEL_STRENGTHS],
+                [panel.last_frame_strength, panel.ref_strength],
+            )
+            self.assertEqual(
+                panel.inputs[integration.PANEL_CONT_EXTRAS],
+                [panel.cont_auto_trim_frozen, panel.cont_match_luma, panel.cont_pin_end_overlap],
             )
 
             # Quick-route row lives inside prompt_bar and outside Panel.inputs

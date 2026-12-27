@@ -74,6 +74,9 @@ from .panel_args import (
     PANEL_BLANK as PANEL_BLANK,
 )
 from .panel_args import (
+    PANEL_CONT_EXTRAS as PANEL_CONT_EXTRAS,
+)
+from .panel_args import (
     PANEL_CONT_SAVE_FULL as PANEL_CONT_SAVE_FULL,
 )
 from .panel_args import (
@@ -87,6 +90,9 @@ from .panel_args import (
 )
 from .panel_args import (
     PANEL_HIRES_OVERRIDE_LORAS as PANEL_HIRES_OVERRIDE_LORAS,
+)
+from .panel_args import (
+    PANEL_STRENGTHS as PANEL_STRENGTHS,
 )
 from .panel_args import (
     RELATIVE_PATHS_SETTING as RELATIVE_PATHS_SETTING,
@@ -159,6 +165,9 @@ from .panel_args import (
 )
 from .panel_args import (
     panel_media as panel_media,
+)
+from .panel_args import (
+    panel_strengths as panel_strengths,
 )
 from .panel_args import (
     run_preprocessor as run_preprocessor,
@@ -248,6 +257,12 @@ from .sampling_setup import (
 from .sampling_setup import (
     _use_pi_h3 as _use_pi_h3,
 )
+from .sampling_setup import (
+    apply_end_overlap_pin as apply_end_overlap_pin,
+)
+from .sampling_setup import (
+    clear_end_overlap_pin as clear_end_overlap_pin,
+)
 from .video_export import (
     _export_and_stitch_continuation as _export_and_stitch_continuation,
 )
@@ -307,7 +322,8 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                    guide=None, ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                    last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None,
                    first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
-                   attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None):
+                   attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None,
+                   last_frame_strength=1.0, ref_strength=1.0):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
     state = H3RunState(better_sound_requested=bool(better_sound))
     p.h3_state = state
@@ -318,7 +334,8 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                         continuation=continuation, first_frame=first_frame,
                         first_frame_scale=first_frame_scale, last_frame_scale=last_frame_scale,
                         video_hires_settings=video_hires_settings,
-                        attention_mode=attention_mode, veda_options=veda_options, desmear=desmear)
+                        attention_mode=attention_mode, veda_options=veda_options, desmear=desmear,
+                        last_frame_strength=last_frame_strength, ref_strength=ref_strength)
     except H3Error as error:
         _release_heavy_h3_attrs(p)
         set_pending_error(error)
@@ -332,6 +349,7 @@ def script_before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, *me
     accel = panel_accel(values)
     try:
         before_process(p, output, include_audio, audio_shift, **panel_media(media), **panel_frames(values),
+                       **panel_strengths(values),
                        better_sound=panel_better_sound(values), continuation=panel_continuation(values),
                        video_hires_settings=accel["video_hires"], attention_mode=accel["attention_mode"],
                        veda_options=accel["veda_options"], desmear=accel["desmear"])
@@ -415,8 +433,12 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
                     ref_media=(), control=None, control2=None, soundtrack=GENERATED_SOUNDTRACK, upscale=None,
                     last_frame=None, frame_instruction=False, continuation=None, first_frame=None,
                     first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
-                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None):
+                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None,
+                    last_frame_strength=1.0, ref_strength=1.0):
     _reset_h3_processing_state(p, attention_mode, veda_options)
+    _st = ensure_run_state(p)
+    _st.media.last_frame_strength = max(0.0, min(1.0, float(last_frame_strength if last_frame_strength is not None else 1.0)))
+    _st.media.ref_strength = max(0.0, min(1.0, float(ref_strength if ref_strength is not None else 1.0)))
     info = select_h3(p)
     if info is None:
         return
@@ -765,6 +787,16 @@ def process(p, blank=False, blank_from=blank_reference.DEFAULT_START, blank_to=b
     p.extra_generation_params.update({"H3 Reference audios": request.reference_audios} if request.reference_audios else {})
     p.extra_generation_params.update({"H3 First frame": True} if request.first_frame else {})
     p.extra_generation_params.update({"H3 Last frame": True} if request.last_frame else {})
+    _media_st = ensure_run_state(p).media
+    if hasattr(engine, "set_conditioning_strengths"):
+        engine.set_conditioning_strengths(
+            last_frame_strength=_media_st.last_frame_strength,
+            ref_strength=_media_st.ref_strength,
+        )
+    if request.last_frame and _media_st.last_frame_strength < 1.0:
+        p.extra_generation_params["H3 Last frame strength"] = round(_media_st.last_frame_strength, 3)
+    if (request.references or request.reference_videos or request.reference_audios) and _media_st.ref_strength < 1.0:
+        p.extra_generation_params["H3 Ref strength"] = round(_media_st.ref_strength, 3)
     _set_frame_instruction(p, engine, request)
 
     from .native.presets import PRESET, SHIFT, preset_arch, preset_values
@@ -903,7 +935,33 @@ def before_sampling(p, noise):
             desmear_model=desmear_model if desmear_active else None,
         )
     else:
+        pin_end_guide = None
+        bridge_bg_will_run = bool(
+            sr_job is not None
+            and sr_job.spec.mode == "bridge_bg_lock"
+            and sr_job.spec.lock_background
+            and continuation is not None
+            and continuation.is_bridge
+        )
+        pin_end_active = bool(
+            continuation is not None
+            and getattr(continuation, "pin_end_overlap", False)
+            and request.output == "Video"
+            and not bridge_bg_will_run
+        )
+        if pin_end_active:
+            cont_tail = ensure_run_state(p).continuation.tail
+            if continuation.is_backward and isinstance(cont_tail, dict):
+                pin_end_guide = cont_tail
+                if hasattr(engine, "set_guide_latents"):
+                    engine.set_guide_latents(None)
+            elif continuation.is_bridge and isinstance(cont_tail, list) and len(cont_tail) == 2:
+                pin_end_guide = cont_tail[1]
+                if hasattr(engine, "set_guide_latents"):
+                    engine.set_guide_latents([cont_tail[0]])
         shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
+        if pin_end_guide is not None and not ensure_run_state(p).spot_repair.bridge_bg_pinned:
+            apply_end_overlap_pin(p, engine, continuation, pin_end_guide)
         if (continuation is not None and continuation.windows > 1) or desmear_active:
             _capture_continuation_sample(p)
         if desmear_active:
@@ -957,6 +1015,21 @@ def before_sampling(p, noise):
         if key:
             p.rng = edit_noise.ShuffledRNG(p.rng, key, engine.generation.shapes.video)
     p.modified_noise = p.rng.next().to(device=noise.device, dtype=noise.dtype)
+    if ensure_run_state(p).continuation.end_overlap_pinned and getattr(engine, "generation", None) is not None:
+        from . import sampler_hooks
+
+        _gen = engine.generation
+        p.modified_noise = sampler_hooks.mask_noise_for_pin(
+            _gen.shapes,
+            p.modified_noise,
+            _gen.pinned_video,
+            _gen.video_denoise_mask,
+            device=noise.device,
+            dtype=noise.dtype,
+            pinned_audio=_gen.pinned_audio,
+            audio_mask=_gen.audio_denoise_mask,
+            audio_scale=_gen.audio_scale,
+        )
     if getattr(p, "init_latent", None) is not None:
         # img2img samples from init_latent at full denoise; the packed start is pure noise
         p.init_latent = torch.zeros_like(p.modified_noise)
@@ -1036,6 +1109,7 @@ def postprocess(p, processed):
         elif decoupled:
             video_hires._end_sampling(patches, evict_lora=True)
         _clear_bridge_bg_lock(p)
+        clear_end_overlap_pin(p)
         _finish_veda(p)
         _restore_continuation_sampler(p)
         saved_vh = (_st.video_hires.saved_full_res if (_st := get_run_state(p)) is not None else None)

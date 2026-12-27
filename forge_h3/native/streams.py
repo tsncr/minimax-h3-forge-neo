@@ -87,6 +87,8 @@ class Generation:
     # Clean frozen video tokens pinned during masked Temporal De-Smear Pass-2 repair (video_denoise_mask = 0)
     pinned_video: torch.Tensor | None = None
     video_denoise_mask: torch.Tensor | None = None
+    # Optional slice-aware audio denoise mask [1, 1, 2, T_a] (0 = pinned, 1 = generated)
+    audio_denoise_mask: torch.Tensor | None = None
     # Per-frame dilation hold map applied after video VAE decode to recover exact 24 fps frame count
     hold_map: list[int] | None = None
     # Output frame rate multiplier applied during video decode (1 = 24 fps, 2 = 48 fps De-Smear)

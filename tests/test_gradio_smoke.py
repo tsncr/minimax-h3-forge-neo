@@ -155,8 +155,20 @@ class GradioSmoke(unittest.TestCase):
             self.assertEqual(panel.desmear_mode.value, "Off")
             self.assertEqual(panel.desmear_steps.value, 2)
             self.assertFalse(panel.desmear_48fps.value)
-            self.assertEqual(len(panel.inputs), integration.PANEL_DESMEAR.stop)
-            self.assertEqual(len(panel.inputs), 62)
+            self.assertEqual(panel.inputs[integration.PANEL_STRENGTHS], [
+                panel.last_frame_strength, panel.ref_strength,
+            ])
+            self.assertEqual(panel.last_frame_strength.value, 1.0)
+            self.assertEqual(panel.ref_strength.value, 1.0)
+            self.assertEqual(panel.inputs[integration.PANEL_CONT_EXTRAS], [
+                panel.cont_auto_trim_frozen, panel.cont_match_luma, panel.cont_pin_end_overlap,
+            ])
+            self.assertFalse(panel.cont_auto_trim_frozen.value)
+            self.assertFalse(panel.cont_match_luma.value)
+            self.assertFalse(panel.cont_pin_end_overlap.value)
+            self.assertEqual(integration.PANEL_DESMEAR.stop, 62)
+            self.assertEqual(len(panel.inputs), integration.PANEL_CONT_EXTRAS.stop)
+            self.assertEqual(len(panel.inputs), 67)
             self.assertIs(sound, panel.better_sound)
             self.assertFalse(panel.better_sound.value)
             self.assertEqual((sound_value({"H3 Better sound": "on"}), sound_value({})), (True, None))

@@ -156,6 +156,25 @@ class ContinuationFields:
                                                 value=extend.DEFAULT_CROSSFADE_FRAMES,
                                                 scale=1, min_width=130,
                                                 label="Crossfade", elem_id=f"{self.tab}_h3_cont_crossfade")
+            with gr.Row(equal_height=False, elem_id=f"{self.tab}_h3_cont_extras_row"):
+                self.cont_auto_trim_frozen = gr.Checkbox(
+                    value=False,
+                    label="Auto-trim frozen tail",
+                    info="Detect and trim stalled/frozen tail frames on the H3 17k+5 grid before slicing the overlap.",
+                    elem_id=f"{self.tab}_h3_cont_auto_trim_frozen",
+                )
+                self.cont_match_luma = gr.Checkbox(
+                    value=False,
+                    label="Match brightness across seams",
+                    info="Flatten post-overlap exposure flashes and prevent luminance drift on pixel-stitched multi-window continuations.",
+                    elem_id=f"{self.tab}_h3_cont_match_luma",
+                )
+                self.cont_pin_end_overlap = gr.Checkbox(
+                    value=False,
+                    label="Pin end overlap in-place (Backward / Bridge)",
+                    info="Off by default. Pins the End latent's overlap tokens directly in-place instead of using soft end-cond rows to reduce end-seam snaps. Auto-defers to Spot-Repair Studio's Bridge BG lock.",
+                    elem_id=f"{self.tab}_h3_cont_pin_end_overlap",
+                )
             self.cont_plan = gr.Markdown("", elem_id=f"{self.tab}_h3_cont_plan")
             self.cont_prompts = gr.Textbox(
                 lines=3,
@@ -240,6 +259,9 @@ class ContinuationFields:
                     self.trim_preview_right.do_not_save_to_config = True
                     start_hidden(self.trim_preview_right)
                 with gr.Row():
+                    self.trim_detect_frozen_btn = gr.Button(
+                        "Detect frozen tail", variant="secondary", elem_id=f"{self.tab}_h3_trim_detect_frozen"
+                    )
                     self.trim_save_btn = gr.Button(
                         "Trim & Save", variant="secondary", elem_id=f"{self.tab}_h3_trim_save"
                     )
@@ -274,6 +296,11 @@ class ContinuationFields:
             self.start_mode, self.start_frame, self.end_mode,
             self.start_frame_scale, self.end_frame_scale,
         ]
+
+    @property
+    def continuation_extra_inputs(self):
+        """Exact PANEL_CONT_EXTRAS slice order (indices 64..66, appended at the end of ui.Panel.inputs)."""
+        return [self.cont_auto_trim_frozen, self.cont_match_luma, self.cont_pin_end_overlap]
 
     def bind_continuation(self, native_frames, components, preset_allows_fn):
         """Create and bind callbacks for the H3 prompt bar and continuation controls."""
@@ -939,6 +966,31 @@ class ContinuationFields:
                 queue=False,
                 show_progress=False,
             )
+        def on_detect_frozen_tail(file_obj):
+            if not extend.extract_file_path(file_obj):
+                return gr.update(), gr.update(value="⚠️ Select a `.h3cont` or `.h3full` latent first.", visible=True)
+            try:
+                state = extend.load_checkpoint(file_obj)
+                suggested = extend.detect_frozen_tail_latent(state.video_latent)
+                valid = extend.valid_trim_frame_counts(state.frames)
+                if suggested is not None and suggested in valid:
+                    return (
+                        gr.update(value=suggested),
+                        gr.update(
+                            value=f"✅ Frozen tail detected — suggested cutoff: {suggested}f (was {state.frames}f).",
+                            visible=True,
+                        ),
+                    )
+                return gr.update(), gr.update(value="ℹ️ No frozen tail detected.", visible=True)
+            except (H3Error, TypeError, ValueError, OSError) as exc:
+                return gr.update(), gr.update(value=f"⚠️ {exc}", visible=True)
+
+        self.trim_detect_frozen_btn.click(
+            on_detect_frozen_tail,
+            inputs=[self.trim_source],
+            outputs=[self.trim_frames, self.trim_status],
+            queue=False,
+        )
         self.trim_save_btn.click(
             on_trim_save,
             inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
