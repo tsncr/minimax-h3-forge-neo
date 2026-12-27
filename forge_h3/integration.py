@@ -1248,10 +1248,6 @@ def _is_from_latent_decoupled_eligible(p, request, engine) -> bool:
         return False
     if request.output != "Video":
         return False
-    desmear = getattr(p, "h3_desmear", None)
-    desmear_model = getattr(p, "h3_desmear_model", None)
-    if desmear is not None and desmear.active and desmear_model:
-        return False
     if getattr(engine, "better_sound", False) or getattr(vh, "better_sound", False):
         return False
     source_state = getattr(p, "h3_video_hires_source", None)
@@ -2073,7 +2069,9 @@ def _write_video(p, processed, request, generation):
     fps_mult = max(1, export_fps // FPS)
     has_post_upscale = bool(getattr(p, "h3_upscale", None))
     stream_result: dict = {}
-    if vh is not None and vh.is_from_latent and len(vh_windows) > 1:
+    if vh is not None and vh.is_from_latent and (
+        len(vh_windows) > 1 or getattr(p, "h3_video_hires_desmear_only_latent", None) is not None
+    ):
         upscaler_path, regen_lora = p.h3_video_hires_files
         can_stream_vh = cont_source is None and not has_post_upscale
         (frames, audio, last_video_latent, last_audio_latent,

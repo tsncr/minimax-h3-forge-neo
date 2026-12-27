@@ -1763,6 +1763,66 @@ class FromLatentTests(unittest.TestCase):
         # B and C encoded ONCE in a single batch before Window 2's sample; Window 4 reuses cached cond_B.
         self.assertEqual(events, ["encode:B", "encode:C", "sample:cond_B", "sample:cond_C", "sample:cond_B"])
 
+    def test_merges_adjacent_same_prompt_windows_up_to_budget(self):
+        from pathlib import Path
+
+        # Three 90f (27-latent) overlapping windows with the exact same stripped prompt.
+        specs_same = (
+            extend.window_spec_entry(0, 27, overlap_frames=0, prompt="<lora:acc:1.0> a snake slithering", seed=1),
+            extend.window_spec_entry(20, 47, overlap_frames=22, prompt="a snake slithering", seed=2),
+            extend.window_spec_entry(40, 67, overlap_frames=22, prompt="a snake slithering", seed=3),
+        )
+        state_same = extend.ContinuationState(
+            path=Path("same.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 67, 36, 64),
+            audio_latent=None,
+            frames=extend.pixel_frames(67),
+            width=1024,
+            height=576,
+            seed=3,
+            is_full=True,
+            window_specs=specs_same,
+        )
+        # With large 1K budget, all 3 merge into 1 continuous seamless window preserving Window 0's LoRA tag.
+        merged_one = video_hires.plan_latent_upscale_windows(
+            state_same, 1024, 576, overlap_frames=22, token_budget=256_000
+        )
+        self.assertEqual(len(merged_one), 1)
+        self.assertEqual((merged_one[0].start_lat, merged_one[0].end_lat), (0, 67))
+        self.assertIn("<lora:acc:1.0>", merged_one[0].prompt)
+
+        # With a 52-latent ceiling (52 * 18 * 32 = 29,952 tokens), first two (47 lat) merge, third stays separate -> 2 windows.
+        merged_two = video_hires.plan_latent_upscale_windows(
+            state_same, 1024, 576, overlap_frames=22, token_budget=52 * 18 * 32
+        )
+        self.assertEqual(len(merged_two), 2)
+        self.assertEqual((merged_two[0].start_lat, merged_two[0].end_lat), (0, 47))
+        self.assertEqual((merged_two[1].start_lat, merged_two[1].end_lat), (40, 67))
+
+        # Distinct prompts must NEVER merge even when they fit together in the budget.
+        specs_diff = (
+            extend.window_spec_entry(0, 27, overlap_frames=0, prompt="scene A", seed=1),
+            extend.window_spec_entry(20, 47, overlap_frames=22, prompt="scene B", seed=2),
+            extend.window_spec_entry(40, 67, overlap_frames=22, prompt="scene B", seed=3),
+        )
+        state_diff = extend.ContinuationState(
+            path=Path("diff.h3full.safetensors"),
+            video_latent=torch.zeros(1, 24, 67, 36, 64),
+            audio_latent=None,
+            frames=extend.pixel_frames(67),
+            width=1024,
+            height=576,
+            seed=3,
+            is_full=True,
+            window_specs=specs_diff,
+        )
+        merged_diff = video_hires.plan_latent_upscale_windows(
+            state_diff, 1024, 576, overlap_frames=22, token_budget=256_000
+        )
+        self.assertEqual(len(merged_diff), 2)
+        self.assertEqual((merged_diff[0].start_lat, merged_diff[0].end_lat, merged_diff[0].prompt), (0, 27, "scene A"))
+        self.assertEqual((merged_diff[1].start_lat, merged_diff[1].end_lat, merged_diff[1].prompt), (20, 67, "scene B"))
+
 
 if __name__ == "__main__":
     unittest.main()

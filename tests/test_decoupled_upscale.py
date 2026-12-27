@@ -62,6 +62,7 @@ class _FakeVideoVAEModel:
         self.fail_error = fail_error
         self.chunk_size = chunk_size
         self.calls: list[tuple[tuple[int, ...], bool]] = []
+        self.keep_calls: list[list[int] | None] = []
         self._attempt = 0
 
     def decode(self, z, output_buffer=None, *, keep_frame_indices=None, emit_chunk=None):
@@ -69,6 +70,7 @@ class _FakeVideoVAEModel:
 
         self._attempt += 1
         self.calls.append((tuple(z.shape), emit_chunk is not None))
+        self.keep_calls.append(list(keep_frame_indices) if keep_frame_indices is not None else None)
         total_px = extend.pixel_frames(int(z.shape[2]))
         h_px, w_px = int(z.shape[3]) * 16, int(z.shape[4]) * 16
         if emit_chunk is not None:
@@ -970,7 +972,7 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertEqual(full_write_indices, [4, 8, 9, 9])
 
     def test_fallback_to_per_window_path_when_desmear_or_better_sound_active(self):
-        from forge_h3 import detail, integration, temporal_desmear, video_hires
+        from forge_h3 import detail, extend, integration, temporal_desmear, video_hires
 
         wins, source = _make_windows(3)
 
@@ -1034,8 +1036,8 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertEqual(len(v_model_bs.calls), 0)
             self.assertFalse(stream_res["wrote_video"])
 
-        # 2) De-Smear active -> _is_from_latent_decoupled_eligible returns False AND run_from_latent_windows uses per-window path.
-        engine_ds, v_model_ds, _, _, _ = _build_decoupled_engine(better_sound=False)
+        # 2) De-Smear active -> NOW decoupled (full-clip De-Smear once, single-pass VAE decode with hold collapse).
+        engine_ds, v_model_ds, a_model_ds, _, _ = _build_decoupled_engine(better_sound=False)
         engine_ds.prepare(39, 128, 128, 100)
         desmear_cfg = temporal_desmear.DesmearSettings(mode=temporal_desmear.MODE_AUTO, steps=2, output_48fps=False)
         p_ds = types.SimpleNamespace(
@@ -1053,32 +1055,56 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 "kwargs": {},
             },
         )
-        self.assertFalse(integration._is_from_latent_decoupled_eligible(p_ds, req, engine_ds))
+        self.assertTrue(integration._is_from_latent_decoupled_eligible(p_ds, req, engine_ds))
+
+        desmear_calls = []
+        upscale_calls = []
+        guide_latents_seen = []
+
+        class _TrackGuideSampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                guide_latents_seen.append(engine_ds.guide_latents)
+                return x
+
+        ds_stubs, _ds_shared, _ds_events, _ds_unloads = self._make_runtime_patches(_TrackGuideSampler())
+        full_src_frames = extend.pixel_frames(int(source.video_latent.shape[2]))
+        full_holds = temporal_desmear.build_block_holds(full_src_frames, [1, 2, 1, 1, 1])
+        dil_lat_t = extend.latent_frames(sum(full_holds))
+
+        def _fake_desmear(v, _a, **_k):
+            desmear_calls.append(tuple(v.shape))
+            return torch.full((1, 24, dil_lat_t, v.shape[-2], v.shape[-1]), 0.5), full_holds
+
+        from forge_h3 import media
 
         with (
-            patch.dict(sys.modules, stubs),
-            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.ones((1, 24, lat.shape[2], h, w))),
-            patch.object(temporal_desmear, "desmear_latent", side_effect=lambda v, _a, **_k: (v, None)),
+            patch.dict(sys.modules, ds_stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: (
+                upscale_calls.append(tuple(lat.shape)) or torch.ones((1, 24, lat.shape[2], h, w))
+            )),
+            patch.object(temporal_desmear, "desmear_latent", side_effect=_fake_desmear),
             patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
             tempfile.TemporaryDirectory() as tmp,
         ):
             stream_res_ds: dict = {}
+            full_ckpt = Path(tmp) / "out_ds.h3full.safetensors"
             res_ds = video_hires.run_from_latent_windows(
                 p_ds, req, settings, engine_ds,
                 source_state=source,
                 windows=wins,
                 prompts=["scene 1", "scene 2", "scene 3"],
-                first_frames=np.zeros((39, 128, 128, 3), dtype=np.uint8),
-                first_audio=np.zeros((2, round(39 / 24.0 * 32000)), dtype=np.float32),
-                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
-                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=None,
+                first_audio_latent=None,
                 upscaler_path="u.safetensors",
                 regen_lora=None,
                 crossfade_frames=6,
                 checkpoint_path=Path(tmp) / "out_ds.h3cont.safetensors",
-                full_checkpoint_path=Path(tmp) / "out_ds.h3full.safetensors",
-                save_latent=False,
-                save_full_latent=False,
+                full_checkpoint_path=full_ckpt,
+                save_latent=True,
+                save_full_latent=True,
                 setup_attention_fn=lambda _p: None,
                 reserve_video_fn=lambda _p: None,
                 desmear=desmear_cfg,
@@ -1086,10 +1112,200 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
                 stream_output_path=Path(tmp) / "out_ds.mp4",
                 stream_result=stream_res_ds,
             )
-            self.assertEqual(res_ds[7], 3)
-            self.assertEqual(engine_ds.decode_first_stage_calls, 2)
-            self.assertEqual(len(v_model_ds.calls), 0)
-            self.assertFalse(stream_res_ds["wrote_video"])
+            # Full-clip De-Smear ran ONCE; upscaler ran ONCE on the dilated clip.
+            self.assertEqual(len(desmear_calls), 1)
+            self.assertEqual(desmear_calls[0][2], int(source.video_latent.shape[2]))
+            self.assertEqual(len(upscale_calls), 1)
+            self.assertEqual(upscale_calls[0][2], dil_lat_t)
+            # Zero per-window VAE decodes; single Phase 3 streaming Video VAE decode with keep_frame_indices.
+            self.assertEqual(engine_ds.decode_first_stage_calls, 0)
+            self.assertEqual(len(v_model_ds.calls), 1)
+            self.assertIsNotNone(v_model_ds.keep_calls[0])
+            self.assertEqual(
+                v_model_ds.keep_calls[0],
+                temporal_desmear.hold_map_frame_indices(full_holds, multiplier=1),
+            )
+            self.assertTrue(stream_res_ds["wrote_video"])
+            self.assertFalse(stream_res_ds["wrote_final_full"])
+            # Every refined subchunk after the first MUST have non-None tail_guide!
+            if len(guide_latents_seen) > 1:
+                self.assertTrue(all(g is not None for g in guide_latents_seen[1:]))
+            # Dilated latents are NEVER persisted as 24fps checkpoints.
+            self.assertIsNone(res_ds[2])
+            self.assertIsNone(res_ds[4])
+            self.assertFalse(full_ckpt.exists())
+            self.assertEqual(len(a_model_ds.calls), 1)
+
+    def test_desmear_same_size_skips_redundant_spatial_refine(self):
+        from forge_h3 import detail, extend, media, temporal_desmear, video_hires
+
+        wins, source = _make_windows(3, prompts=["snake", "snake", "snake"])
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_CURRENT,
+            steps=3,
+            strength=0.88,
+            keep_audio=True,
+        )
+        # Same size: 64x64 -> 64x64 (matches _make_windows source size).
+        req = types.SimpleNamespace(width=64, height=64, include_audio=True, output="Video")
+        engine, v_model, a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 64, 64, 100)
+        desmear_cfg = temporal_desmear.DesmearSettings(mode=temporal_desmear.MODE_FULL_2X, steps=2, output_48fps=False)
+        sample_calls = []
+
+        class _NoSampleAllowed:
+            def sample_img2img(self, *_a, **_k):
+                sample_calls.append(1)
+                raise AssertionError("1.0x De-Smear-only must skip redundant spatial refine!")
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_NoSampleAllowed())
+        full_src_frames = extend.pixel_frames(int(source.video_latent.shape[2]))
+        full_holds = temporal_desmear.build_block_holds(full_src_frames, [2] * 10)
+        dil_lat_t = extend.latent_frames(sum(full_holds))
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="snake",
+            negative_prompt="",
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_desmear=desmear_cfg,
+            h3_desmear_model="desmear.safetensors",
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=AssertionError("1.0x must not invoke upscaler")),
+            patch.object(
+                temporal_desmear,
+                "desmear_latent",
+                return_value=(torch.full((1, 24, dil_lat_t, 4, 4), 0.25), full_holds),
+            ),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            stream_res: dict = {}
+            res = video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["snake", "snake", "snake"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=None,
+                first_audio_latent=None,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out_1x.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out_1x.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                desmear=desmear_cfg,
+                desmear_model="desmear.safetensors",
+                stream_output_path=Path(tmp) / "out_1x.mp4",
+                stream_result=stream_res,
+            )
+            self.assertEqual(sample_calls, [])
+            self.assertEqual(len(v_model.calls), 1)
+            self.assertEqual(v_model.calls[0][0][2], dil_lat_t)
+            self.assertEqual(
+                v_model.keep_calls[0],
+                temporal_desmear.hold_map_frame_indices(full_holds, multiplier=1),
+            )
+            self.assertEqual(len(a_model.calls), 1)
+            self.assertTrue(stream_res["wrote_video"])
+            self.assertIsNone(res[4])
+
+    def test_truncate_holds_and_desmear_interrupt_sync(self):
+        from forge_h3 import extend, media, video_hires
+
+        holds = [2, 2, 2, 1, 1, 2, 2]  # sum = 12
+        self.assertEqual(video_hires._truncate_holds(holds, 6), [2, 2, 2])
+        self.assertEqual(video_hires._truncate_holds(holds, 7), [2, 2, 2, 1])
+        self.assertEqual(video_hires._truncate_holds(holds, 12), holds)
+        self.assertEqual(video_hires._truncate_holds(holds, 100), holds)
+
+        # Mid-loop interrupt during Phase 2 with full_holds decodes a synced partial clip without index errors.
+        wins, source = _make_windows(3, prompts=["a", "a", "a"])
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_CURRENT,
+            steps=2,
+            strength=0.55,
+            keep_audio=True,
+        )
+        req = types.SimpleNamespace(width=128, height=128, include_audio=True, output="Video")
+        engine, v_model, a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(39, 128, 128, 100)
+        full_holds = [2] * extend.pixel_frames(int(source.video_latent.shape[2]))
+        dil_lat = extend.latent_frames(sum(full_holds))
+        full_up = torch.ones((1, 24, dil_lat, 8, 8))
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            prompt="a",
+            negative_prompt="",
+            h3_video_hires=settings,
+            h3_video_hires_windows=wins,
+            h3_video_hires_source=source,
+            h3_video_hires_upscaled_source=(0, full_up),
+            h3_video_hires_desmear_holds=full_holds,
+            h3_video_hires_desmear_orig_audio=source.audio_latent,
+            h3_video_hires_desmear_stretched_audio=torch.zeros((1, 32, 2, round(sum(full_holds) / 24.0 * 40))),
+            h3_continuation_sample_call={
+                "kind": "sample",
+                "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                "kwargs": {},
+            },
+        )
+
+        class _UnusedSampler:
+            def sample_img2img(self, _p, x, *_a, **_k):
+                return x
+
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_UnusedSampler(), interrupted=True)
+        with (
+            patch.dict(sys.modules, stubs),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            res = video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["a", "a", "a"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=torch.ones((1, 24, 12, 8, 8)),
+                first_audio_latent=torch.zeros((1, 32, 2, 65)),
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "int.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "int.h3full.safetensors",
+                save_latent=True,
+                save_full_latent=True,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=Path(tmp) / "int.mp4",
+                stream_result={},
+            )
+            self.assertTrue(res[9])  # was_interrupted
+            self.assertEqual(len(v_model.calls), 1)
+            keep = v_model.keep_calls[0]
+            self.assertIsNotNone(keep)
+            self.assertLess(keep[-1], extend.pixel_frames(12))
+            self.assertEqual(len(a_model.calls), 1)
+            self.assertIsNone(p.h3_video_hires_desmear_holds)
 
     def test_end_to_end_decoupled_window1_through_postprocess_streaming_export(self):
         from PIL import Image

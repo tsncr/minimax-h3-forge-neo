@@ -534,6 +534,38 @@ def _valid_stored_specs(specs, total_lat: int) -> bool:
     return True
 
 
+def _merge_adjacent_specs(raw_specs: list[dict], max_lat: int) -> list[dict]:
+    """Merge contiguous/overlapping same-prompt specs when their combined span fits in max_lat."""
+    if len(raw_specs) <= 1:
+        return list(raw_specs)
+    merged: list[dict] = []
+    for nxt in raw_specs:
+        if not merged:
+            merged.append(dict(nxt))
+            continue
+        cur = merged[-1]
+        cur_prompt = extend.strip_lora_tags(str(cur.get("prompt") or ""))
+        nxt_prompt = extend.strip_lora_tags(str(nxt.get("prompt") or ""))
+        cur_start = int(cur["start_lat"])
+        cur_end = int(cur["end_lat"])
+        nxt_start = int(nxt["start_lat"])
+        nxt_end = int(nxt["end_lat"])
+        combined_len = nxt_end - cur_start
+        if (
+            cur_prompt == nxt_prompt
+            and nxt_start <= cur_end
+            and nxt_end > cur_end
+            and combined_len <= int(max_lat)
+            and combined_len >= 2
+            and (combined_len - 2) % 5 == 0
+        ):
+            cur["end_lat"] = nxt_end
+            cur["frames"] = extend.pixel_frames(combined_len)
+        else:
+            merged.append(dict(nxt))
+    return merged
+
+
 def plan_latent_upscale_windows(
     source,
     target_w: int,
@@ -565,6 +597,8 @@ def plan_latent_upscale_windows(
     else:
         eff_budget = token_budget
         sub_max_lat = max_refine_latent_frames(target_w, target_h, token_budget)
+
+    raw_specs = _merge_adjacent_specs(raw_specs, sub_max_lat)
 
     planned: list[LatentUpscaleWindow] = []
     for idx, spec in enumerate(raw_specs):
@@ -1084,6 +1118,114 @@ def _noop_mm():
     )
 
 
+def _truncate_holds(holds: list[int], max_dilated_frames: int) -> list[int]:
+    """Return the longest prefix of `holds` whose dilated pixel frame count fits within `max_dilated_frames`."""
+    budget = max(0, int(max_dilated_frames))
+    out: list[int] = []
+    acc = 0
+    for h in holds:
+        h_int = max(1, int(h))
+        if acc + h_int > budget:
+            break
+        out.append(h_int)
+        acc += h_int
+    if not out and holds and budget > 0:
+        out.append(budget)
+    return out
+
+
+def _is_desmear_only_same_size(
+    settings: VideoHiresSettings,
+    source_w: int,
+    source_h: int,
+    final_w: int,
+    final_h: int,
+    holds: list[int] | None,
+) -> bool:
+    """True when 1.0x De-Smear already repaired bursts at native size so redundant spatial re-noising should be skipped."""
+    return bool(
+        holds is not None
+        and (int(source_w), int(source_h)) == (int(final_w), int(final_h))
+        and settings.refiner != REFINER_REGEN_2K
+    )
+
+
+def _plan_dilated_windows(
+    orig_windows: list[LatentUpscaleWindow],
+    orig_prompts: list[str],
+    holds: list[int],
+    dilated_total_lat: int,
+    target_w: int,
+    target_h: int,
+    *,
+    overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
+    attention_mode: str | None = None,
+    model_bytes: int | None = None,
+) -> tuple[list[LatentUpscaleWindow], list[str]]:
+    """Re-plan phase-aligned Stage-2 refine windows over a full-clip De-Smear dilated latent."""
+    from .temporal_desmear import LEGAL_STEP
+
+    dil_total = int(dilated_total_lat)
+    if attention_mode is not None or model_bytes is not None:
+        eff_budget = resident_video_token_budget(attention_mode=attention_mode, model_bytes=model_bytes)
+        sub_max_lat = max_refine_latent_frames(target_w, target_h, eff_budget, overlap_frames=overlap_frames)
+    else:
+        sub_max_lat = max_refine_latent_frames(target_w, target_h)
+
+    prompts_list = list(orig_prompts) if orig_prompts else [""]
+    first_tags = extend.extract_lora_tags(prompts_list[0])
+    stripped = [extend.strip_lora_tags(pr) for pr in prompts_list]
+    base_seed = int(orig_windows[0].seed) if orig_windows and orig_windows[0].seed else 0
+
+    # Group contiguous original windows sharing the same stripped prompt.
+    groups: list[tuple[int, int, str, int]] = []
+    if len(set(stripped)) <= 1 or len(orig_windows) <= 1:
+        groups.append((0, dil_total, stripped[0] if stripped else "", base_seed))
+    else:
+        raw_groups: list[tuple[int, int, str, int]] = []
+        for idx, win in enumerate(orig_windows):
+            pr = stripped[min(idx, len(stripped) - 1)]
+            w_seed = int(win.seed) if win.seed else (base_seed + idx)
+            if raw_groups and raw_groups[-1][2] == pr:
+                ps, _pe, pp, psd = raw_groups[-1]
+                raw_groups[-1] = (ps, int(win.end_lat), pp, psd)
+            else:
+                raw_groups.append((int(win.start_lat), int(win.end_lat), pr, w_seed))
+        orig_offset = int(orig_windows[0].start_lat)
+        prev_start = 0
+        for g_idx, (gs, ge, g_prompt, g_seed) in enumerate(raw_groups):
+            if g_idx == len(raw_groups) - 1:
+                dil_end = dil_total
+            else:
+                end_px = min(len(holds), ((max(0, ge - orig_offset)) // 5) * LEGAL_STEP)
+                dil_px = sum(holds[:end_px])
+                dil_end = ((dil_px // LEGAL_STEP) * 5) + 2
+                dil_end = max(prev_start + 7, min(dil_total - 5, dil_end))
+            groups.append((prev_start, dil_end, g_prompt, g_seed))
+            if g_idx < len(raw_groups) - 1:
+                ov_lat = max(2, ((extend.latent_frames(overlap_frames) - 2) // 5) * 5 + 2)
+                next_s = max(0, ((dil_end - ov_lat) // 5) * 5)
+                if next_s <= prev_start:
+                    next_s = prev_start + 5
+                prev_start = next_s
+
+    planned: list[LatentUpscaleWindow] = []
+    out_prompts: list[str] = []
+    for g_idx, (gs, ge, g_prompt, g_seed) in enumerate(groups):
+        first_ov = 0 if not planned else extend.pixel_frames(planned[-1].end_lat - gs)
+        chunks = _chunk_latent_span(
+            gs, ge, sub_max_lat, overlap_frames,
+            first_overlap_frames=first_ov,
+            prompt=g_prompt,
+            seed=g_seed,
+            source_window_index=g_idx,
+        )
+        for ch in chunks:
+            planned.append(ch)
+            out_prompts.append(extend.prepend_lora_tags(first_tags, g_prompt) if not out_prompts else g_prompt)
+    return planned, out_prompts
+
+
 def _decode_decoupled_phase3(
     p,
     request,
@@ -1096,10 +1238,12 @@ def _decode_decoupled_phase3(
     stream_infotext: str = "",
     stream_fps: int = FPS,
     was_interrupted: bool = False,
+    hold_map: list[int] | None = None,
+    fps_mult: int = 1,
 ):
     """Phase 3 of decoupled From latent: unload KModel once, single-pass Video VAE decode (+ streaming FFmpeg),
     and single-pass Audio VAE decode."""
-    from . import continuation_runner, media
+    from . import continuation_runner, media, temporal_desmear
     from .native import oom_diag, oom_recovery
 
     try:
@@ -1120,7 +1264,17 @@ def _decode_decoupled_phase3(
     vae_patcher = getattr(video_vae, "patcher", None)
     vae_mm = mm if (mm is not None and vae_patcher is not None) else _noop_mm()
 
-    _, _, _, h_lat, w_lat = full_video_latent.shape
+    eff_mult = max(1, int(fps_mult or 1))
+    _, _, lat_t, h_lat, w_lat = full_video_latent.shape
+    keep_indices: list[int] | None = None
+    if hold_map:
+        decoded_dilated_frames = extend.pixel_frames(int(lat_t))
+        eff_holds = _truncate_holds(hold_map, decoded_dilated_frames)
+        if eff_holds:
+            keep_indices = temporal_desmear.hold_map_frame_indices(eff_holds, multiplier=eff_mult)
+            if keep_indices and keep_indices[-1] >= decoded_dilated_frames:
+                keep_indices = [i for i in keep_indices if i < decoded_dilated_frames]
+
     is_sol = False
     try:
         from .native import sol_vae as _sol_mod
@@ -1145,10 +1299,12 @@ def _decode_decoupled_phase3(
     if is_sol and hasattr(vae_model, "decode_memory"):
         base_video_mem = max(base_video_mem, int(vae_model.decode_memory(full_video_latent.shape, vae_dtype)))
 
+    accepts_keep = _accepts_kwarg(vae_model.decode, "keep_frame_indices")
     can_stream = (
         stream_output_path is not None
         and _accepts_kwarg(vae_model.decode, "emit_chunk")
         and not is_sol
+        and (keep_indices is None or accepts_keep)
     )
     writer_cancelled = (lambda: False) if was_interrupted else continuation_runner.is_interrupted
 
@@ -1212,6 +1368,8 @@ def _decode_decoupled_phase3(
                         raise H3Error(
                             f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}"
                         )
+                    if keep_indices is None and eff_mult > 1:
+                        tchw = tchw.repeat_interleave(eff_mult, dim=0)
                     chunk_u8 = continuation_runner.frames_to_uint8(tchw)
                     if preview_thumb is None and len(chunk_u8) > 0:
                         preview_thumb = chunk_u8[:1].copy()
@@ -1219,7 +1377,10 @@ def _decode_decoupled_phase3(
 
                 with torch.inference_mode(), oom_diag.phase("video_vae_decode"):
                     video_in = full_video_latent.to(vae_device, vae_dtype)
-                    vae_model.decode(video_in, emit_chunk=_on_chunk)
+                    if keep_indices is not None:
+                        vae_model.decode(video_in, keep_frame_indices=keep_indices, emit_chunk=_on_chunk)
+                    else:
+                        vae_model.decode(video_in, emit_chunk=_on_chunk)
 
             with torch.no_grad():
                 oom_recovery.run_vae_decode(
@@ -1245,9 +1406,13 @@ def _decode_decoupled_phase3(
                 writer.abort()
 
     # Non-streaming single-pass decode (e.g. unit tests with stream_output_path=None, cont_source stitch, or SolVideoVAE).
+    pass_keep_full = keep_indices is not None and accepts_keep
+
     def _do_full_decode():
         with torch.inference_mode(), oom_diag.phase("video_vae_decode"):
             video_in = full_video_latent.to(vae_device, vae_dtype)
+            if pass_keep_full:
+                return vae_model.decode(video_in, keep_frame_indices=keep_indices)
             return vae_model.decode(video_in)
 
     with torch.no_grad():
@@ -1264,6 +1429,11 @@ def _decode_decoupled_phase3(
         raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
     frames_tchw = pixels[0].float().cpu().movedim(1, 0)
     del pixels
+    if keep_indices is not None and not pass_keep_full:
+        valid_keep = [i for i in keep_indices if 0 <= i < frames_tchw.shape[0]]
+        frames_tchw = frames_tchw[valid_keep].contiguous()
+    elif keep_indices is None and eff_mult > 1:
+        frames_tchw = frames_tchw.repeat_interleave(eff_mult, dim=0).contiguous()
     acc_frames = continuation_runner.frames_to_uint8(frames_tchw)
     del frames_tchw
     decoded_audio = _decode_audio_once()
@@ -1736,25 +1906,49 @@ def install_from_latent_sampler(
             engine = p.sd_model
             final_w, final_h = request.width, request.height
             target_h_lat, target_w_lat = final_h // 16, final_w // 16
-            win_video = source_state.video_latent[:, :, win0.start_lat:win0.end_lat]
-            win_audio = slice_source_audio_latent(source_state.audio_latent, win0.start_lat, win0.frames)
+            cur_win0 = win0
+            win_video = source_state.video_latent[:, :, cur_win0.start_lat:cur_win0.end_lat]
+            win_audio = slice_source_audio_latent(source_state.audio_latent, cur_win0.start_lat, cur_win0.frames)
             orig_win_audio = win_audio
 
-            win_video, holds = _apply_desmear_if_active(
-                win_video,
-                orig_win_audio if request.include_audio else None,
-                desmear=desmear, desmear_model=desmear_model,
-                p=p, engine=engine, width=source_state.width, height=source_state.height, seed=seed,
-                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
-                setup_attention_fn=setup_attention_fn,
-                reserve_video_fn=reserve_video_fn,
-                reserve_low_rank_fn=reserve_low_rank_fn,
-                init_dev=init_ref.device, init_dtype=init_ref.dtype,
-            )
-
-            decoupled = bool(getattr(p, "h3_video_hires_decoupled", False) and holds is None)
             vh_windows = list(getattr(p, "h3_video_hires_windows", None) or ())
             vh_prompts = list(getattr(p, "h3_video_hires_prompts", None) or ())
+            decoupled = bool(getattr(p, "h3_video_hires_decoupled", False))
+            desmear_active = bool(desmear is not None and desmear.active and desmear_model)
+            fps_mult = desmear.frame_multiplier if desmear_active else 1
+            holds = None
+            dilated_replanned = False
+
+            if not (decoupled and len(vh_windows) > 1):
+                win_video, holds = _apply_desmear_if_active(
+                    win_video,
+                    orig_win_audio if request.include_audio else None,
+                    desmear=desmear, desmear_model=desmear_model,
+                    p=p, engine=engine, width=source_state.width, height=source_state.height, seed=seed,
+                    cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                    setup_attention_fn=setup_attention_fn,
+                    reserve_video_fn=reserve_video_fn,
+                    reserve_low_rank_fn=reserve_low_rank_fn,
+                    init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                )
+                if _is_desmear_only_same_size(settings, source_state.width, source_state.height, final_w, final_h, holds):
+                    print(
+                        "[MiniMax H3] From latent 1.0x + De-Smear: motion bursts repaired; "
+                        "skipping redundant same-size spatial refine"
+                    )
+                    temporal_desmear.prepare_hold_decode(
+                        engine, holds, final_w, final_h, seed,
+                        orig_video_latent=None,
+                        orig_audio_latent=orig_win_audio,
+                        include_audio=request.include_audio,
+                        output_fps_multiplier=fps_mult,
+                    )
+                    engine.generation.skip_latent_capture = True
+                    zeros_a = torch.zeros(engine.generation.shapes.audio, dtype=torch.float32)
+                    return engine.generation.shapes.pack(win_video, zeros_a).to(
+                        device=init_ref.device, dtype=init_ref.dtype
+                    )
+
             patched_unet = None
             unet_holder: list | None = None
             orig_gen = getattr(engine, "generation", None)
@@ -1772,6 +1966,10 @@ def install_from_latent_sampler(
                 p.h3_video_hires_regen_unet = None
                 p.h3_video_hires_cond_cache = None
                 p.h3_video_hires_uc_cache = None
+                p.h3_video_hires_desmear_holds = None
+                p.h3_video_hires_desmear_only_latent = None
+                p.h3_video_hires_desmear_orig_audio = None
+                p.h3_video_hires_desmear_stretched_audio = None
                 try:
                     detail.clear_lora_cache()
                 except Exception:
@@ -1801,10 +1999,77 @@ def install_from_latent_sampler(
                         p.h3_video_hires_cond_cache = cond_cache
                         p.h3_video_hires_uc_cache = uc_cache
 
-                    # Phase 1: Upscale the full source latent span ONCE on CPU and offload LatentUpscaler3D before DiT.
                     full_start = min(w.start_lat for w in vh_windows)
                     full_end = max(w.end_lat for w in vh_windows)
                     src_span = source_state.video_latent[:, :, full_start:full_end]
+                    span_offset = full_start
+                    eff_win0 = cur_win0
+
+                    # Phase 0.5: Run Temporal De-Smear ONCE across the full clip so window seams are never broken.
+                    if desmear_active:
+                        full_px = extend.pixel_frames(int(src_span.shape[2]))
+                        full_audio = slice_source_audio_latent(source_state.audio_latent, full_start, full_px)
+                        print(
+                            f"[MiniMax H3] From latent full-clip De-Smear ({source_state.width}x{source_state.height}, "
+                            f"{src_span.shape[2]} latent frames)"
+                        )
+                        src_span, full_holds = _apply_desmear_if_active(
+                            src_span,
+                            full_audio if request.include_audio else None,
+                            desmear=desmear, desmear_model=desmear_model,
+                            p=p, engine=engine, width=source_state.width, height=source_state.height, seed=seed,
+                            cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                            setup_attention_fn=setup_attention_fn,
+                            reserve_video_fn=reserve_video_fn,
+                            reserve_low_rank_fn=reserve_low_rank_fn,
+                            init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                        )
+                        p.h3_video_hires_desmear_holds = full_holds
+                        p.h3_video_hires_desmear_orig_audio = full_audio
+                        if _is_desmear_only_same_size(
+                            settings, source_state.width, source_state.height, final_w, final_h, full_holds
+                        ):
+                            print(
+                                "[MiniMax H3] From latent 1.0x + De-Smear: motion bursts repaired across full clip; "
+                                "skipping redundant same-size spatial refine"
+                            )
+                            p.h3_video_hires_desmear_only_latent = src_span.detach().cpu().float().contiguous()
+                            if getattr(engine, "generation", None) is not None:
+                                if prev_skip_v:
+                                    engine.generation.skip_video_decode = True
+                                if prev_skip_a:
+                                    engine.generation.skip_audio_decode = True
+                            return torch.zeros_like(init_ref)
+                        if full_holds is not None:
+                            dilated_replanned = True
+                            span_offset = 0
+                            continuation = getattr(p, "h3_continuation", None)
+                            ov_frames = (
+                                continuation.overlap_frames
+                                if continuation is not None
+                                else extend.DEFAULT_OVERLAP_FRAMES
+                            )
+                            vh_windows, vh_prompts = _plan_dilated_windows(
+                                vh_windows, vh_prompts, full_holds, int(src_span.shape[2]),
+                                final_w, final_h,
+                                overlap_frames=ov_frames,
+                                attention_mode=getattr(p, "h3_attention_mode", None),
+                            )
+                            p.h3_video_hires_windows = vh_windows
+                            p.h3_video_hires_prompts = vh_prompts
+                            eff_win0 = vh_windows[0]
+                            dilated_px = sum(full_holds)
+                            stretched_a = (
+                                temporal_desmear.stretch_audio_latent(
+                                    full_audio, full_holds, round(dilated_px / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+                                )
+                                if request.include_audio
+                                else None
+                            )
+                            p.h3_video_hires_desmear_stretched_audio = stretched_a
+                            orig_win_audio = slice_source_audio_latent(stretched_a, eff_win0.start_lat, eff_win0.frames)
+
+                    # Phase 1: Upscale the full source latent span ONCE on CPU and offload LatentUpscaler3D before DiT.
                     action = "refine (same size)" if src_span.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
                     print(
                         f"[MiniMax H3] From latent upfront {action} ({len(vh_windows)} windows): "
@@ -1813,12 +2078,15 @@ def install_from_latent_sampler(
                     )
                     upscaled_source = _upscale_or_copy(src_span, target_h_lat, target_w_lat, upscaler_path)
                     _unload_upscaler()
-                    p.h3_video_hires_upscaled_source = (full_start, upscaled_source)
-                    upscaled_video = upscaled_source[:, :, win0.start_lat - full_start : win0.end_lat - full_start]
+                    p.h3_video_hires_upscaled_source = (span_offset, upscaled_source)
+                    upscaled_video = upscaled_source[
+                        :, :, eff_win0.start_lat - span_offset : eff_win0.end_lat - span_offset
+                    ]
 
                     # Phase 2 (Window 1): Build persistent patched UNet once and keep KModel + LoRA cache resident.
                     patched_unet = _build_persistent_refine_unet(engine, settings, base_unet, regen_lora)
                     unet_holder = []
+                    cur_win0 = eff_win0
                 else:
                     action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
                     print(
@@ -1828,7 +2096,7 @@ def install_from_latent_sampler(
                     )
                     upscaled_video = _upscale_or_copy(win_video, target_h_lat, target_w_lat, upscaler_path)
 
-                refine_frames = sum(holds) if holds is not None else win0.frames
+                refine_frames = sum(holds) if holds is not None else cur_win0.frames
                 refine_audio = (
                     temporal_desmear.stretch_audio_latent(
                         orig_win_audio, holds, round(refine_frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
@@ -1836,8 +2104,9 @@ def install_from_latent_sampler(
                     if (holds is not None and request.include_audio)
                     else orig_win_audio
                 )
+                need_prepare = (holds is not None) or dilated_replanned
                 shape = None
-                if holds is None:
+                if not need_prepare:
                     shape = (1, 1, engine.generation.shapes.video_size + (
                         math.prod(engine.generation.shapes.audio[1:])
                         if len(engine.generation.shapes.audio) >= 4 else 0
@@ -1856,7 +2125,7 @@ def install_from_latent_sampler(
                         reserve_video_fn=reserve_video_fn,
                         reserve_low_rank_fn=reserve_low_rank_fn,
                         init_dev=init_ref.device, init_dtype=init_ref.dtype,
-                        prepare_engine=(holds is not None), shape=shape,
+                        prepare_engine=need_prepare, shape=shape,
                         patched_unet=patched_unet,
                         evict_lora_on_end=not decoupled,
                         unet_holder=unet_holder,
@@ -1886,7 +2155,6 @@ def install_from_latent_sampler(
                 engine.generation.skip_video_decode = True
             if prev_skip_a:
                 engine.generation.skip_audio_decode = True
-            fps_mult = desmear.frame_multiplier if (desmear is not None and desmear.active and desmear_model) else 1
             if holds is not None:
                 engine.generation.hold_map = holds
                 engine.generation.pinned_audio = orig_win_audio if request.include_audio else None
@@ -2032,20 +2300,34 @@ def run_from_latent_windows(
         and callable(getattr(getattr(video_vae, "first_stage_model", None), "decode", None))
     )
     decoupled_eligible = bool(
-        not desmear_active
-        and not better_sound_active
+        not better_sound_active
         and getattr(source_state, "video_latent", None) is not None
         and can_direct_vae
     )
     if first_frames is None and not decoupled_eligible:
         raise H3Error("2-Stage From latent decoupled mode requires Video VAE decode support.")
 
+    full_holds = getattr(p, "h3_video_hires_desmear_holds", None)
+    desmear_only_latent = getattr(p, "h3_video_hires_desmear_only_latent", None)
+    desmear_orig_audio = getattr(p, "h3_video_hires_desmear_orig_audio", None)
+    desmear_stretched_audio = getattr(p, "h3_video_hires_desmear_stretched_audio", None)
+    can_save_latents = full_holds is None
+
     full_ckpt_dirty = False
     last_running_total = prev_total_frames
     last_trailing_ov = 0
 
+    def _clear_desmear_attrs() -> None:
+        p.h3_video_hires_desmear_holds = None
+        p.h3_video_hires_desmear_only_latent = None
+        p.h3_video_hires_desmear_orig_audio = None
+        p.h3_video_hires_desmear_stretched_audio = None
+
     def _flush_full_checkpoint(video_ref: str, total_f: int) -> bool:
         nonlocal full_ckpt_dirty
+        if not can_save_latents:
+            full_ckpt_dirty = False
+            return False
         if not (save_latent and save_full_latent and full_video_latent is not None):
             return False
         if completed <= 1 and len(refined_specs) <= 1:
@@ -2067,208 +2349,317 @@ def run_from_latent_windows(
         upscaled_offset = 0
         regen_unet = None
         try:
-            # Phase 0: Upfront unique-prompt pre-encoding (instant if already cached by Window 1).
-            _preencode_window_prompts(
-                p, engine, windows, prompts, cond_cache, uc_cache,
-                start_idx=1,
-                deferred_last=deferred_last,
-                neg_prompt_text=neg_prompt_text,
-                use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K),
-            )
-
-            # Phase 1: Upfront full-clip LatentUpscaler3D ONCE, then unload upscaler before DiT.
-            if len(windows) > 1:
-                span_start = min(w.start_lat for w in windows[1:])
-                span_end = max(w.end_lat for w in windows[1:])
-                cached_up = getattr(p, "h3_video_hires_upscaled_source", None)
-                if (
-                    isinstance(cached_up, tuple)
-                    and len(cached_up) == 2
-                    and cached_up[1] is not None
-                    and span_start >= int(cached_up[0])
-                    and span_end <= int(cached_up[0]) + int(cached_up[1].shape[2])
-                    and cached_up[1].shape[-2:] == (target_h_lat, target_w_lat)
-                ):
-                    upscaled_offset, upscaled_source = int(cached_up[0]), cached_up[1]
-                else:
-                    halo_start = max(0, span_start - latent_upscaler.TEMPORAL_CHUNK_HALO)
-                    src_span = source_state.video_latent[:, :, halo_start:span_end]
-                    action = "refine (same size)" if src_span.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
-                    print(
-                        f"[MiniMax H3] From latent Phase 1 upfront {action}: "
-                        f"{source_state.width}x{source_state.height} -> {final_w}x{final_h} "
-                        f"({src_span.shape[2]} latent frames for windows 2..{len(windows)})"
-                    )
-                    upscaled_source = _upscale_or_copy(src_span, target_h_lat, target_w_lat, upscaler_path)
-                    upscaled_offset = halo_start
-                    _unload_upscaler()
-
-            # Save Window 1 lightweight .h3cont checkpoint before Phase 2 starts.
-            if full_video_latent is not None:
-                last_running_total = prev_total_frames + max(
-                    0, extend.pixel_frames(int(full_video_latent.shape[2])) - cont_overlap
-                )
-            if save_latent and last_video_latent is not None:
-                extend.save_single_window_checkpoint(
-                    checkpoint_path, last_video_latent, last_audio_latent,
-                    width=final_w, height=final_h,
-                    prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
-                    frames=windows[0].frames, previous_video=prev_video_path,
-                    window_index=base_window_index + 1, total_frames=last_running_total,
+            if desmear_only_latent is not None:
+                # 1.0x De-Smear-only path completed during Window 1 hook: jump straight to Phase 3 decode.
+                full_video_latent = desmear_only_latent
+                completed = len(windows)
+                can_save_latents = False
+                full_ckpt_dirty = False
+            else:
+                # Phase 0: Upfront unique-prompt pre-encoding (instant if already cached by Window 1).
+                _preencode_window_prompts(
+                    p, engine, windows, prompts, cond_cache, uc_cache,
+                    start_idx=1,
+                    deferred_last=deferred_last,
+                    neg_prompt_text=neg_prompt_text,
+                    use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K),
                 )
 
-            # Phase 2: Persistent KModel + single patched regen_unet latent-only DiT refine loop.
-            regen_unet = getattr(p, "h3_video_hires_regen_unet", None)
-            if regen_unet is None and len(windows) > 1:
-                regen_unet = _build_persistent_refine_unet(engine, settings, base_unet, regen_lora)
-            try:
-                for idx in range(1, len(windows)):
-                    if continuation_runner.is_interrupted():
-                        was_interrupted = True
-                        print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
-                        break
-                    win = windows[idx]
-                    is_last = idx == len(windows) - 1
-                    win_prompt = prompts[idx]
-                    win_prompt_text = extend.strip_lora_tags(win_prompt)
-                    win_seed = int(win.seed) if win.seed else (base_seed + idx)
-
-                    tail_guide = (
-                        extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
-                        if last_video_latent is not None
-                        else None
-                    )
-                    is_bridge = bool(continuation is not None and continuation.is_bridge and deferred_end_head is not None)
-                    guide_latents = (
-                        ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
-                        if (is_bridge and is_last)
-                        else tail_guide
-                    )
-                    engine.first_frame = None
-                    engine.last_frame = deferred_last if is_last else None
-                    continuation_runner.set_engine_guide(engine, None)
-                    engine.set_guide_latents(guide_latents)
-                    engine.set_capture_latents(True)
-
-                    has_first = engine.first_frame is not None
-                    has_last = engine.last_frame is not None
-                    cur_c = cond_cache[(win_prompt_text, has_first, has_last)]
-                    if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
-                        cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc)
-
-                    upscaled_video = upscaled_source[
-                        :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
-                    ]
-                    win_audio = slice_source_audio_latent(source_state.audio_latent, win.start_lat, win.frames)
+                # Phase 0.5 (standalone callers): run full-clip De-Smear once if Window 1 didn't already run it.
+                standalone_desmear_src = None
+                if full_holds is None and desmear_active and len(windows) > 1:
+                    span_start_all = min(w.start_lat for w in windows)
+                    span_end_all = max(w.end_lat for w in windows)
+                    full_src_v = source_state.video_latent[:, :, span_start_all:span_end_all]
+                    full_px = extend.pixel_frames(int(full_src_v.shape[2]))
+                    full_src_a = slice_source_audio_latent(source_state.audio_latent, span_start_all, full_px)
                     print(
-                        f"[MiniMax H3] From latent Phase 2 refine window {idx + 1}/{len(windows)}: "
-                        f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f"
+                        f"[MiniMax H3] From latent full-clip De-Smear ({source_state.width}x{source_state.height}, "
+                        f"{full_src_v.shape[2]} latent frames)"
                     )
-                    unet_holder: list = []
-                    refined = _refine_video_chunked(
-                        p, engine, settings,
-                        upscaled_video=upscaled_video, win_audio=win_audio,
-                        frames=win.frames, final_w=final_w, final_h=final_h, seed=win_seed,
-                        regen_lora=regen_lora, base_unet=base_unet,
+                    repaired_v, full_holds = _apply_desmear_if_active(
+                        full_src_v,
+                        full_src_a if request.include_audio else None,
+                        desmear=desmear, desmear_model=desmear_model,
+                        p=p, engine=engine, width=source_state.width, height=source_state.height, seed=base_seed,
                         cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
                         setup_attention_fn=setup_attention_fn,
                         reserve_video_fn=reserve_video_fn,
                         reserve_low_rank_fn=reserve_low_rank_fn,
                         init_dev=init_ref.device, init_dtype=init_ref.dtype,
-                        prepare_engine=True,
-                        patched_unet=regen_unet,
-                        evict_lora_on_end=False,
-                        unet_holder=unet_holder,
                     )
-                    if unet_holder:
-                        regen_unet = unet_holder[0]
-                    if refined is None or continuation_runner.is_interrupted():
-                        was_interrupted = True
-                        print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
-                        break
-
-                    # Unpack refined latent directly to CPU (skip per-window VAE decode!).
-                    gen = engine.generation
-                    ref_v, ref_a = gen.shapes.unpack(refined[:1].float())
-                    if not bool(torch.isfinite(ref_v.amax()) and torch.isfinite(ref_v.amin())):
-                        raise H3Error(
-                            "H3 sampling produced NaN or Inf values: the video would come out black or as noise. "
-                            "Try another sampler, scheduler or attention option."
+                    desmear_orig_audio = full_src_a
+                    if _is_desmear_only_same_size(
+                        settings, source_state.width, source_state.height, final_w, final_h, full_holds
+                    ):
+                        print(
+                            "[MiniMax H3] From latent 1.0x + De-Smear: motion bursts repaired across full clip; "
+                            "skipping redundant same-size spatial refine"
                         )
-                    last_video_latent = ref_v.detach().cpu().float().contiguous()
-                    pinned = getattr(gen, "pinned_audio", None)
-                    if pinned is not None:
-                        last_audio_latent = pinned.detach().cpu().float().contiguous()
-                    elif len(gen.shapes.audio) >= 4 and gen.shapes.audio[-1] > 0:
-                        last_audio_latent = (ref_a / gen.audio_scale).detach().cpu().float().contiguous()
-                    else:
+                        desmear_only_latent = repaired_v.detach().cpu().float().contiguous()
+                        full_video_latent = desmear_only_latent
+                        completed = len(windows)
+                        can_save_latents = False
+                        full_ckpt_dirty = False
+                    elif full_holds is not None:
+                        can_save_latents = False
+                        standalone_desmear_src = repaired_v
+                        windows, prompts = _plan_dilated_windows(
+                            windows, prompts, full_holds, int(repaired_v.shape[2]),
+                            final_w, final_h,
+                            overlap_frames=(
+                                continuation.overlap_frames
+                                if continuation is not None
+                                else extend.DEFAULT_OVERLAP_FRAMES
+                            ),
+                            attention_mode=getattr(p, "h3_attention_mode", None),
+                        )
+                        dilated_px = sum(full_holds)
+                        desmear_stretched_audio = (
+                            temporal_desmear.stretch_audio_latent(
+                                full_src_a, full_holds, round(dilated_px / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+                            )
+                            if request.include_audio
+                            else None
+                        )
+                        # Re-seed cond_cache for replanned prompts if needed.
+                        _preencode_window_prompts(
+                            p, engine, windows, prompts, cond_cache, uc_cache,
+                            start_idx=0,
+                            deferred_last=deferred_last,
+                            neg_prompt_text=neg_prompt_text,
+                            use_cfg=(getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K),
+                        )
+                        # Reset loop to refine dilated windows cleanly from Window 0.
+                        full_video_latent = None
+                        full_audio_latent = None
+                        last_video_latent = None
                         last_audio_latent = None
-                    last_seed = win_seed
-                    completed += 1
+                        refined_specs = []
+                        completed = 0
 
-                    # Release per-window GPU intermediates while keeping KModel + LoRA cache resident.
-                    refined = None
-                    ref_v = None
-                    ref_a = None
-                    upscaled_video = None
-                    gen.pinned_audio = None
+                if desmear_only_latent is None:
+                    start_loop_idx = 0 if standalone_desmear_src is not None else 1
+                    # Phase 1: Upfront full-clip LatentUpscaler3D ONCE, then unload upscaler before DiT.
+                    if len(windows) > start_loop_idx:
+                        span_start = min(w.start_lat for w in windows[start_loop_idx:])
+                        span_end = max(w.end_lat for w in windows[start_loop_idx:])
+                        cached_up = getattr(p, "h3_video_hires_upscaled_source", None)
+                        if (
+                            standalone_desmear_src is None
+                            and isinstance(cached_up, tuple)
+                            and len(cached_up) == 2
+                            and cached_up[1] is not None
+                            and span_start >= int(cached_up[0])
+                            and span_end <= int(cached_up[0]) + int(cached_up[1].shape[2])
+                            and cached_up[1].shape[-2:] == (target_h_lat, target_w_lat)
+                        ):
+                            upscaled_offset, upscaled_source = int(cached_up[0]), cached_up[1]
+                        else:
+                            if standalone_desmear_src is not None:
+                                halo_start = 0
+                                src_span = standalone_desmear_src
+                            else:
+                                halo_start = max(0, span_start - latent_upscaler.TEMPORAL_CHUNK_HALO)
+                                src_span = source_state.video_latent[:, :, halo_start:span_end]
+                            action = (
+                                "refine (same size)"
+                                if src_span.shape[-2:] == (target_h_lat, target_w_lat)
+                                else "upscale"
+                            )
+                            print(
+                                f"[MiniMax H3] From latent Phase 1 upfront {action}: "
+                                f"{source_state.width}x{source_state.height} -> {final_w}x{final_h} "
+                                f"({src_span.shape[2]} latent frames for windows {start_loop_idx + 1}..{len(windows)})"
+                            )
+                            upscaled_source = _upscale_or_copy(src_span, target_h_lat, target_w_lat, upscaler_path)
+                            upscaled_offset = halo_start
+                            _unload_upscaler()
 
-                    win_spec = [
-                        extend.window_spec_entry(
-                            0, int(last_video_latent.shape[2]),
-                            overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
+                    # Save Window 1 lightweight .h3cont checkpoint before Phase 2 starts.
+                    if full_video_latent is not None:
+                        last_running_total = prev_total_frames + max(
+                            0, extend.pixel_frames(int(full_video_latent.shape[2])) - cont_overlap
                         )
-                    ]
-                    if full_video_latent is None:
-                        full_video_latent = last_video_latent
-                        full_audio_latent = last_audio_latent
-                        refined_specs = win_spec
-                    else:
-                        full_video_latent, full_audio_latent, refined_specs = extend.stitch_latent_and_specs(
-                            full_video_latent, full_audio_latent, refined_specs,
-                            last_video_latent, last_audio_latent, win_spec,
-                            overlap_frames=win.overlap_frames, prepend=False,
-                            validate_accumulated=(idx == 1),
-                        )
-                    full_ckpt_dirty = True
-                    last_trailing_ov = (
-                        continuation.overlap_frames
-                        if (is_bridge and is_last and deferred_end_head is not None)
-                        else 0
-                    )
-                    completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
-                    last_running_total = prev_total_frames + max(0, completed_px - cont_overlap - last_trailing_ov)
-                    if save_latent:
+                    if can_save_latents and save_latent and last_video_latent is not None:
                         extend.save_single_window_checkpoint(
                             checkpoint_path, last_video_latent, last_audio_latent,
                             width=final_w, height=final_h,
-                            prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
-                            frames=win.frames, previous_video=prev_video_path,
-                            window_index=base_window_index + completed, total_frames=last_running_total,
+                            prompt=prompts[0], seed=base_seed, reference_prompt=prompts[0],
+                            frames=windows[0].frames, previous_video=prev_video_path,
+                            window_index=base_window_index + 1, total_frames=last_running_total,
                         )
-                    # Throttle expensive .h3full rewrites to every FULL_CHECKPOINT_INTERVAL windows (final flushed after Phase 3).
-                    if completed % FULL_CHECKPOINT_INTERVAL == 0 and idx < len(windows) - 1:
-                        _flush_full_checkpoint(prev_video_path, last_running_total)
-            finally:
-                try:
-                    from .native import patches as _patches
-                except ImportError:
-                    _patches = None
-                _end_sampling(_patches, evict_lora=True)
-                if base_unet is not None:
-                    engine.forge_objects.unet = base_unet
-                upscaled_source = None
-                regen_unet = None
-                p.h3_video_hires_upscaled_source = None
-                p.h3_video_hires_regen_unet = None
-                p.h3_video_hires_cond_cache = None
-                p.h3_video_hires_uc_cache = None
+
+                    # Phase 2: Persistent KModel + single patched regen_unet latent-only DiT refine loop.
+                    regen_unet = getattr(p, "h3_video_hires_regen_unet", None)
+                    if regen_unet is None and len(windows) > start_loop_idx:
+                        regen_unet = _build_persistent_refine_unet(engine, settings, base_unet, regen_lora)
+                    audio_cond_source = (
+                        desmear_stretched_audio
+                        if (full_holds is not None and desmear_stretched_audio is not None)
+                        else source_state.audio_latent
+                    )
+                    try:
+                        for idx in range(start_loop_idx, len(windows)):
+                            if continuation_runner.is_interrupted():
+                                was_interrupted = True
+                                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                                break
+                            win = windows[idx]
+                            is_last = idx == len(windows) - 1
+                            win_prompt = prompts[idx]
+                            win_prompt_text = extend.strip_lora_tags(win_prompt)
+                            win_seed = int(win.seed) if win.seed else (base_seed + idx)
+
+                            tail_guide = (
+                                extend.slice_tail(last_video_latent, last_audio_latent, win.overlap_frames)
+                                if (last_video_latent is not None and win.overlap_frames > 0)
+                                else None
+                            )
+                            is_bridge = bool(
+                                continuation is not None and continuation.is_bridge and deferred_end_head is not None
+                            )
+                            guide_latents = (
+                                ([tail_guide, deferred_end_head] if tail_guide is not None else deferred_end_head)
+                                if (is_bridge and is_last)
+                                else tail_guide
+                            )
+                            engine.first_frame = None
+                            engine.last_frame = deferred_last if is_last else None
+                            continuation_runner.set_engine_guide(engine, None)
+                            engine.set_guide_latents(guide_latents)
+                            engine.set_capture_latents(True)
+
+                            has_first = engine.first_frame is not None
+                            has_last = engine.last_frame is not None
+                            cur_c = cond_cache[(win_prompt_text, has_first, has_last)]
+                            if getattr(p, "cfg_scale", 1.0) != 1.0 and settings.refiner != REFINER_REGEN_2K:
+                                cur_uc = uc_cache.get((neg_prompt_text, has_first, has_last), cur_uc)
+
+                            upscaled_video = upscaled_source[
+                                :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
+                            ]
+                            win_audio = slice_source_audio_latent(audio_cond_source, win.start_lat, win.frames)
+                            print(
+                                f"[MiniMax H3] From latent Phase 2 refine window {idx + 1}/{len(windows)}: "
+                                f"{final_w}x{final_h}, {win.frames}f, overlap {win.overlap_frames}f"
+                            )
+                            unet_holder: list = []
+                            refined = _refine_video_chunked(
+                                p, engine, settings,
+                                upscaled_video=upscaled_video, win_audio=win_audio,
+                                frames=win.frames, final_w=final_w, final_h=final_h, seed=win_seed,
+                                regen_lora=regen_lora, base_unet=base_unet,
+                                cur_c=cur_c, cur_uc=cur_uc, image_cond=image_cond,
+                                setup_attention_fn=setup_attention_fn,
+                                reserve_video_fn=reserve_video_fn,
+                                reserve_low_rank_fn=reserve_low_rank_fn,
+                                init_dev=init_ref.device, init_dtype=init_ref.dtype,
+                                prepare_engine=True,
+                                patched_unet=regen_unet,
+                                evict_lora_on_end=False,
+                                unet_holder=unet_holder,
+                            )
+                            if unet_holder:
+                                regen_unet = unet_holder[0]
+                            if refined is None or continuation_runner.is_interrupted():
+                                was_interrupted = True
+                                print(f"[MiniMax H3] From latent stopped after {completed}/{len(windows)} windows.")
+                                break
+
+                            # Unpack refined latent directly to CPU (skip per-window VAE decode!).
+                            gen = engine.generation
+                            ref_v, ref_a = gen.shapes.unpack(refined[:1].float())
+                            if not bool(torch.isfinite(ref_v.amax()) and torch.isfinite(ref_v.amin())):
+                                raise H3Error(
+                                    "H3 sampling produced NaN or Inf values: the video would come out black or as noise. "
+                                    "Try another sampler, scheduler or attention option."
+                                )
+                            last_video_latent = ref_v.detach().cpu().float().contiguous()
+                            pinned = getattr(gen, "pinned_audio", None)
+                            if pinned is not None:
+                                last_audio_latent = pinned.detach().cpu().float().contiguous()
+                            elif len(gen.shapes.audio) >= 4 and gen.shapes.audio[-1] > 0:
+                                last_audio_latent = (ref_a / gen.audio_scale).detach().cpu().float().contiguous()
+                            else:
+                                last_audio_latent = None
+                            last_seed = win_seed
+                            completed += 1
+
+                            # Release per-window GPU intermediates while keeping KModel + LoRA cache resident.
+                            refined = None
+                            ref_v = None
+                            ref_a = None
+                            upscaled_video = None
+                            gen.pinned_audio = None
+
+                            win_spec = [
+                                extend.window_spec_entry(
+                                    0, int(last_video_latent.shape[2]),
+                                    overlap_frames=win.overlap_frames, prompt=win_prompt, seed=win_seed,
+                                )
+                            ]
+                            if full_video_latent is None:
+                                full_video_latent = last_video_latent
+                                full_audio_latent = last_audio_latent
+                                refined_specs = win_spec
+                            else:
+                                full_video_latent, full_audio_latent, refined_specs = extend.stitch_latent_and_specs(
+                                    full_video_latent, full_audio_latent, refined_specs,
+                                    last_video_latent, last_audio_latent, win_spec,
+                                    overlap_frames=win.overlap_frames, prepend=False,
+                                    validate_accumulated=(idx == start_loop_idx),
+                                )
+                            full_ckpt_dirty = can_save_latents
+                            last_trailing_ov = (
+                                continuation.overlap_frames
+                                if (is_bridge and is_last and deferred_end_head is not None)
+                                else 0
+                            )
+                            completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
+                            last_running_total = prev_total_frames + max(
+                                0, completed_px - cont_overlap - last_trailing_ov
+                            )
+                            if can_save_latents and save_latent:
+                                extend.save_single_window_checkpoint(
+                                    checkpoint_path, last_video_latent, last_audio_latent,
+                                    width=final_w, height=final_h,
+                                    prompt=win_prompt, seed=win_seed, reference_prompt=prompts[0],
+                                    frames=win.frames, previous_video=prev_video_path,
+                                    window_index=base_window_index + completed, total_frames=last_running_total,
+                                )
+                            # Throttle expensive .h3full rewrites (final flushed after Phase 3).
+                            if (
+                                can_save_latents
+                                and completed % FULL_CHECKPOINT_INTERVAL == 0
+                                and idx < len(windows) - 1
+                            ):
+                                _flush_full_checkpoint(prev_video_path, last_running_total)
+                    finally:
+                        try:
+                            from .native import patches as _patches
+                        except ImportError:
+                            _patches = None
+                        _end_sampling(_patches, evict_lora=True)
+                        if base_unet is not None:
+                            engine.forge_objects.unet = base_unet
+                        upscaled_source = None
+                        regen_unet = None
+                        p.h3_video_hires_upscaled_source = None
+                        p.h3_video_hires_regen_unet = None
+                        p.h3_video_hires_cond_cache = None
+                        p.h3_video_hires_uc_cache = None
 
             # Phase 3: Unload KModel once + single-pass Video VAE decode (+ streaming FFmpeg) + single-pass Audio VAE.
             # Always runs for the completed partial clip even when interrupted mid-loop!
             if full_video_latent is not None:
                 completed_px = extend.pixel_frames(int(full_video_latent.shape[2]))
-                if settings.keep_audio and source_state.audio_latent is not None:
+                if full_holds is not None:
+                    eff_holds = _truncate_holds(full_holds, completed_px)
+                    audio_src = desmear_orig_audio if desmear_orig_audio is not None else source_state.audio_latent
+                    if settings.keep_audio and audio_src is not None and eff_holds:
+                        full_audio_latent = slice_source_audio_latent(audio_src, 0, len(eff_holds))
+                elif settings.keep_audio and source_state.audio_latent is not None:
                     full_audio_latent = slice_source_audio_latent(
                         source_state.audio_latent, windows[0].start_lat, completed_px
                     )
@@ -2279,9 +2670,13 @@ def run_from_latent_windows(
                     stream_infotext=stream_infotext,
                     stream_fps=stream_fps,
                     was_interrupted=was_interrupted,
+                    hold_map=full_holds,
+                    fps_mult=fps_mult,
                 )
                 if wrote_video:
-                    final_total_frames = prev_total_frames + max(0, written_frames - cont_overlap - last_trailing_ov)
+                    final_total_frames = prev_total_frames + max(
+                        0, written_frames // fps_mult - cont_overlap - last_trailing_ov
+                    )
                     final_prev_video = extend.portable_video_path(
                         out_path,
                         base_dir=Path(full_checkpoint_path).parent,
@@ -2307,11 +2702,19 @@ def run_from_latent_windows(
             p.h3_video_hires_regen_unet = None
             p.h3_video_hires_cond_cache = None
             p.h3_video_hires_uc_cache = None
+            _clear_desmear_attrs()
             try:
                 detail.clear_lora_cache()
             except Exception:
                 pass
 
+        if full_holds is not None:
+            # Never persist dilated De-Smear latents as 24 fps continuation checkpoints.
+            return (
+                acc_frames, acc_audio, None, None,
+                None, None, [],
+                completed, last_seed, was_interrupted,
+            )
         return (
             acc_frames, acc_audio, last_video_latent, last_audio_latent,
             full_video_latent, full_audio_latent, refined_specs,
@@ -2456,7 +2859,11 @@ def run_from_latent_windows(
                 crossfade_frames=crossfade_frames,
                 fps_multiplier=fps_mult,
             )
-            last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
+            if gen.video_latent is not None:
+                last_video_latent, last_audio_latent = gen.video_latent, gen.audio_latent
+            elif last_video_latent is None and upscaled_video is not None:
+                last_video_latent = upscaled_video.detach().cpu().float().contiguous()
+                last_audio_latent = orig_win_audio
             last_seed = win_seed
             completed += 1
             # Release per-window intermediates before the next window loads models.

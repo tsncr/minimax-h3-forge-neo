@@ -208,6 +208,26 @@ def _hook_replace_state_dict() -> None:
     loader.replace_state_dict = replace_state_dict
 
 
+def _vae_video_load_dtype(state_dict: dict, prefix: str = "video.") -> torch.dtype:
+    """Keep fp16/bf16 video VAE weights in their file dtype when runtime uses that dtype (avoids 2x fp32 RAM copy)."""
+    try:
+        from .engine import _video_vae_dtype
+
+        target = _video_vae_dtype()
+    except Exception:
+        target = torch.float32
+    if target == torch.float32:
+        return torch.float32
+    try:
+        video_sd = {k: v for k, v in state_dict.items() if k.startswith(prefix)} if prefix else state_dict
+        file_dt = floating_dtype(video_sd)
+    except Exception:
+        return target
+    if file_dt in (torch.float16, torch.bfloat16) and file_dt == target:
+        return file_dt
+    return target
+
+
 def _load_image_vae(state_dict: dict, name: str, vae_class, pair_class):
     # an image model's picture VAE alone (P-H3-Image, MiniMax-H3-Image); an int8 file quantizes the decoder linears as
     # Kijai's H3 video VAE does
@@ -215,13 +235,18 @@ def _load_image_vae(state_dict: dict, name: str, vae_class, pair_class):
         raise ValueError(f"{name} has no audio VAE: deselect the H3 audio VAE under VAE / Text Encoder")
     layers = vae.video_layers(state_dict)
     storages = filebacked.file_storages(state_dict)
+    meta_dev = torch.device("meta")
     with no_init_weights():
         video = None
         if vae.is_quantized(state_dict, "video."):
-            with using_forge_operations(device=memory_management.cpu, dtype=torch.float32, manual_cast_enabled=True,
+            with using_forge_operations(device=meta_dev, dtype=torch.float32, manual_cast_enabled=True,
                                         extra_dtype={"mixed_ops": True, "TE": False}):
                 video = vae_class(num_layers=layers)
-        with using_forge_operations(device=memory_management.cpu, dtype=torch.float32, extra_dtype="vae"):
+        else:
+            video_dtype = _vae_video_load_dtype(state_dict, "video.")
+            with using_forge_operations(device=meta_dev, dtype=video_dtype, extra_dtype="vae"):
+                video = vae_class(num_layers=layers)
+        with using_forge_operations(device=meta_dev, dtype=torch.float32, extra_dtype="vae"):
             pair = pair_class(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name=f"{name} VAE")
     _file_backed(f"{name} VAE", pair, storages)
@@ -251,7 +276,7 @@ def _load_flux2_vae(state_dict: dict):
     if int(state_dict["decoder.conv_in.weight"].shape[0]) == 384:  # the FLUX.2 small decoder
         config["dch"] = 96
     with no_init_weights():
-        with using_forge_operations(device=memory_management.cpu, dtype=memory_management.vae_dtype(), extra_dtype="vae"):
+        with using_forge_operations(device=torch.device("meta"), dtype=memory_management.vae_dtype(), extra_dtype="vae"):
             flux2 = AutoencoderKLFlux2.from_config(config)
     load_state_dict(flux2, state_dict, ignore_start="loss.", log_name="FLUX.2 VAE")
     _file_backed("FLUX.2 VAE", flux2, storages)
@@ -288,17 +313,20 @@ def _load_vae(state_dict: dict) -> vae.AutoencoderMiniMaxH3:
     # WanGP's Sol-H3-VAE file: H3's encoder with Sol's windowed decoder (sol_vae.py); LightVAE Lite is H3's VAE with
     # 12 decoder layers
     video_class = sol_vae.SolVideoVAE if vae.is_sol_vae(state_dict, "video.") else vae.MiniMaxH3VideoVAE
+    meta_dev = torch.device("meta")
     with no_init_weights():
         video = None
         if vae.is_quantized(state_dict, "video."):
             # Kijai's int8 video VAE: Forge's mixed-precision operations read each layer's comfy_quant; the audio VAE
             # stays on plain operations in fp32
-            with using_forge_operations(device=memory_management.cpu, dtype=torch.float32, manual_cast_enabled=True,
+            with using_forge_operations(device=meta_dev, dtype=torch.float32, manual_cast_enabled=True,
                                         extra_dtype={"mixed_ops": True, "TE": False}):
                 video = video_class(num_layers=layers)
-        with using_forge_operations(device=memory_management.cpu, dtype=torch.float32, extra_dtype="vae"):
-            if video is None and video_class is not vae.MiniMaxH3VideoVAE:
+        else:
+            video_dtype = _vae_video_load_dtype(state_dict, "video.")
+            with using_forge_operations(device=meta_dev, dtype=video_dtype, extra_dtype="vae"):
                 video = video_class(num_layers=layers)
+        with using_forge_operations(device=meta_dev, dtype=torch.float32, extra_dtype="vae"):
             pair = vae.AutoencoderMiniMaxH3(video_layers=layers, video=video)
     load_state_dict(pair, state_dict, log_name="MiniMax H3 VAE")
     _file_backed("MiniMax H3 VAE", pair, storages)

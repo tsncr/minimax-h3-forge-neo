@@ -92,7 +92,7 @@ def _restore(
         tensor = module._parameters.get(name) if is_param else module._buffers.get(name)
         if tensor is None:
             continue
-        ref = entry.raw_data if entry.raw_data is not None else entry.original
+        ref = entry.original if entry.keep_whole else (entry.raw_data if entry.raw_data is not None else entry.original)
         if tensor.shape != ref.shape or tensor.dtype != ref.dtype:
             continue
         # a pure move to the CPU (not a cast): the file view replaces the copy that fn would make
@@ -209,7 +209,7 @@ def keep_file_backed(model: nn.Module, storages: set[int]) -> tuple[int, int]:
             if storage is not None and storage in storages:
                 whole = _keep_whole(tensor)
                 if whole:
-                    raw_data = None if hasattr(tensor, "_qdata") else tensor.data
+                    raw_data = None if (hasattr(tensor, "_qdata") or hasattr(tensor, "gguf_cls")) else tensor.data
                     saved[name] = _SavedWeight(tensor, raw_data, storage, True)
                 else:
                     raw_data = tensor.data

@@ -221,9 +221,9 @@ class FileBackedGGUFAndVaeTests(unittest.TestCase):
 
         with _import_patches(real_filebacked=filebacked) as patches:
             class _TinyPair(nn.Module):
-                def __init__(self, video_layers=0, video=None):
+                def __init__(self, video_layers=0, num_layers=0, video=None):
                     super().__init__()
-                    self.video = nn.Linear(4, 4, bias=False)
+                    self.video = video if video is not None else nn.Linear(4, 4, bias=False)
                     self.audio = nn.Linear(4, 4, bias=False)
 
             w_v = torch.randn(4, 4)
@@ -263,6 +263,143 @@ class FileBackedGGUFAndVaeTests(unittest.TestCase):
             self.assertEqual(recorded_fb[0][0], "P-H3-Image VAE")
             self.assertIs(recorded_fb[0][1], img_pair)
             self.assertIn(w_v.untyped_storage().data_ptr(), recorded_fb[0][2])
+
+    def test_filebacked_restores_parameter_gguf_with_logical_real_shape_after_bake(self):
+        from forge_h3.native.filebacked import file_storages, keep_file_backed
+
+        class _RealShapeGGUF(nn.Parameter):
+            def __new__(cls, data: torch.Tensor, real_shape: tuple[int, ...], gguf_cls: str = "Q4_K", baked: bool = False):
+                param = super().__new__(cls, data, requires_grad=False)
+                param.real_shape = torch.Size(real_shape)
+                param.gguf_cls = gguf_cls
+                param.baked = baked
+                return param
+
+            @property
+            def shape(self):
+                return self.real_shape
+
+            def copy_with_data(self, data):
+                return _RealShapeGGUF(data, self.real_shape, self.gguf_cls, self.baked)
+
+            def to(self, *args, **kwargs):
+                return self.copy_with_data(torch.Tensor.to(self.data, *args, **kwargs).clone())
+
+        # Packed Q4_K bytes have a completely different tensor.data.shape than logical real_shape (64, 256).
+        raw = torch.randint(0, 255, (64, 144), dtype=torch.uint8)
+        orig_ptr = raw.untyped_storage().data_ptr()
+        original = _RealShapeGGUF(raw, real_shape=(64, 256), gguf_cls="Q4_K", baked=False)
+        mod = nn.Module()
+        mod.register_parameter("weight", original)
+
+        def gguf_apply(fn, recurse=True):
+            mod._parameters["weight"] = fn(mod._parameters["weight"])
+            return mod
+
+        mod._apply = gguf_apply
+        backed, total = keep_file_backed(mod, file_storages({"weight": original}))
+        self.assertEqual((backed, total), (64 * 144, 64 * 144))
+
+        # Simulate Forge GPU move + Q4_K.bake_inner expanding data from 144 -> 160 bytes/block.
+        baked_meta = _RealShapeGGUF(
+            torch.empty((64, 160), dtype=torch.uint8, device="meta"),
+            real_shape=(64, 256),
+            gguf_cls="Q4_K",
+            baked=True,
+        )
+        mod._parameters["weight"] = baked_meta
+        mod._apply(lambda t: t.to("cpu", copy=True) if not t.is_meta else torch.empty(t.data.shape, dtype=t.dtype))
+
+        restored = mod._parameters["weight"]
+        self.assertIs(restored, original)
+        self.assertEqual(restored.data_ptr(), orig_ptr)
+        self.assertFalse(restored.baked)
+        self.assertEqual(tuple(restored.shape), (64, 256))
+        self.assertEqual(tuple(restored.data.shape), (64, 144))
+
+    def test_patches_load_vae_uses_meta_device_and_keeps_fp16_file_dtype(self):
+        from forge_h3.native import filebacked
+
+        with _import_patches(real_filebacked=filebacked) as patches:
+            recorded_ops = []
+
+            @contextlib.contextmanager
+            def _capture_ops(**kwargs):
+                recorded_ops.append(kwargs)
+                yield
+
+            class _MetaVideo(nn.Module):
+                def __init__(self, num_layers=12):
+                    super().__init__()
+                    dt = recorded_ops[-1]["dtype"]
+                    dev = recorded_ops[-1]["device"]
+                    self.weight = nn.Parameter(torch.empty(4, 4, dtype=dt, device=dev), requires_grad=False)
+
+            class _MetaPair(nn.Module):
+                def __init__(self, video_layers=0, video=None):
+                    super().__init__()
+                    self.video = video if video is not None else _MetaVideo(video_layers)
+                    dt = recorded_ops[-1]["dtype"]
+                    dev = recorded_ops[-1]["device"]
+                    self.audio = nn.Linear(4, 4, bias=False, dtype=dt, device=dev)
+
+            w_v = torch.randn(4, 4, dtype=torch.float16)
+            w_a = torch.randn(4, 4, dtype=torch.float32)
+            sd = {"video.weight": w_v, "audio.weight": w_a}
+            patches.floating_dtype = lambda d: next(iter(d.values())).dtype if d else None
+            eng_stub = types.ModuleType("forge_h3.native.engine")
+            eng_stub._video_vae_dtype = lambda: torch.float16
+
+            def _sim_load_sd(model, state, **_k):
+                is_meta = any(p.is_meta for p in model.parameters())
+                self.assertTrue(is_meta, "VAE must be built on meta so Forge uses assign=True")
+                model.load_state_dict(state, strict=False, assign=is_meta)
+
+            with (
+                patch.dict(sys.modules, {"forge_h3.native.engine": eng_stub}),
+                patch.object(patches, "using_forge_operations", _capture_ops),
+                patch.object(patches, "load_state_dict", _sim_load_sd),
+                patch.object(patches.h3_image, "is_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.ph3, "is_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "video_layers", lambda *_a, **_k: 12, create=True),
+                patch.object(patches.vae, "is_sol_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "is_quantized", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "AutoencoderMiniMaxH3", _MetaPair, create=True),
+                patch.object(patches.vae, "MiniMaxH3VideoVAE", _MetaVideo, create=True),
+            ):
+                pair = patches._load_vae(sd)
+
+            self.assertEqual(pair.video.weight.dtype, torch.float16)
+            self.assertEqual(pair.video.weight.data_ptr(), w_v.data_ptr())
+            self.assertEqual(pair.audio.weight.dtype, torch.float32)
+            self.assertEqual(pair.audio.weight.data_ptr(), w_a.data_ptr())
+            self.assertEqual(recorded_ops[0]["device"].type, "meta")
+            self.assertEqual(recorded_ops[0]["dtype"], torch.float16)
+            self.assertEqual(recorded_ops[1]["device"].type, "meta")
+            self.assertEqual(recorded_ops[1]["dtype"], torch.float32)
+
+            # --fp32-vae still loads video weights in float32.
+            recorded_ops.clear()
+            eng_stub._video_vae_dtype = lambda: torch.float32
+            with (
+                patch.dict(sys.modules, {"forge_h3.native.engine": eng_stub}),
+                patch.object(patches, "using_forge_operations", _capture_ops),
+                patch.object(patches, "load_state_dict", lambda m, s, **_k: m.load_state_dict(
+                    {k: v.to(torch.float32) if k.startswith("video.") else v for k, v in s.items()},
+                    strict=False, assign=True,
+                )),
+                patch.object(patches.h3_image, "is_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.ph3, "is_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "video_layers", lambda *_a, **_k: 12, create=True),
+                patch.object(patches.vae, "is_sol_vae", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "is_quantized", lambda *_a, **_k: False, create=True),
+                patch.object(patches.vae, "AutoencoderMiniMaxH3", _MetaPair, create=True),
+                patch.object(patches.vae, "MiniMaxH3VideoVAE", _MetaVideo, create=True),
+            ):
+                pair_fp32 = patches._load_vae(sd)
+
+            self.assertEqual(pair_fp32.video.weight.dtype, torch.float32)
+            self.assertEqual(recorded_ops[0]["dtype"], torch.float32)
 
 
 @unittest.skipIf(torch is None, "needs torch")
