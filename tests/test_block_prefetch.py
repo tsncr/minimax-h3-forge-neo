@@ -98,10 +98,20 @@ class BlockPrefetchTests(unittest.TestCase):
         block_prefetch.clear_pinned_cache()
 
     def test_panel_async_prefetch_abi_and_default(self):
+        import gradio as gr
+
+        from forge_h3 import ui
+
         self.assertEqual(panel_args.PANEL_ASYNC_PREFETCH, 67)
         self.assertFalse(panel_args.panel_async_prefetch([None] * 67))
         self.assertFalse(panel_args.panel_async_prefetch([None] * 67 + [False]))
         self.assertTrue(panel_args.panel_async_prefetch([None] * 67 + [True]))
+        with gr.Blocks():
+            panel = ui.Panel(False)
+        self.assertTrue(panel.async_prefetch.value)
+        self.assertIn("h3-bar-check", getattr(panel.async_prefetch, "elem_classes", ()) or ())
+        self.assertTrue(getattr(panel.async_prefetch, "do_not_save_to_config", False))
+        self.assertIs(panel.inputs[panel_args.PANEL_ASYNC_PREFETCH], panel.async_prefetch)
 
     def test_fast_path_noop_when_disabled_or_all_resident(self):
         blocks = [_TinyBlock() for _ in range(3)]

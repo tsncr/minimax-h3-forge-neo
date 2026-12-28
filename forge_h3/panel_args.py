@@ -43,7 +43,7 @@ PANEL_DESMEAR = slice(59, 62)
 PANEL_STRENGTHS = slice(62, 64)
 # then Continuation extras (auto_trim_frozen_tail, match_luma, pin_end_overlap) (ui_continuation.py), default all False
 PANEL_CONT_EXTRAS = slice(64, 67)
-# then Async block prefetch (experimental) checkbox (ui.py, native/block_prefetch.py), default False
+# then Async block prefetch (exp) checkbox (ui_accel.py, native/block_prefetch.py), default True in UI (False if omitted by legacy API)
 PANEL_ASYNC_PREFETCH = 67
 
 

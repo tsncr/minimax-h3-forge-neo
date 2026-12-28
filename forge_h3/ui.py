@@ -152,14 +152,6 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                                                  "while it watches the clip, so the words stay on the lips. The picture "
                                                  "does not change; it takes a little longer.",
                                             elem_id=f"{self.tab}_h3_better_sound")
-            self.async_prefetch = gr.Checkbox(
-                value=False,
-                label="Async block prefetch (experimental)",
-                info="Streams offloaded DiT blocks from pinned RAM on a separate CUDA copy stream while the current "
-                     "block computes. Speeds up partial/full VRAM offload on long or high-res clips; no-op when the "
-                     "whole model fits in VRAM.",
-                elem_id=f"{self.tab}_h3_async_prefetch",
-            )
             self.sound_fields()
             if is_img2img:
                 gr.Markdown("With an FL2VA checkpoint the input image is the **first frame**; for a **last frame** too, use "

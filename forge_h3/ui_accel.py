@@ -59,6 +59,14 @@ class AccelFields:
                 scale=1,
                 min_width=140,
             )
+            self.async_prefetch = gr.Checkbox(
+                value=True,
+                label="Async block prefetch (exp)",
+                elem_id=f"{self.tab}_h3_async_prefetch",
+                elem_classes=["h3-bar-check"],
+            )
+            # Prevent Forge's ui-config.json from restoring an old False default across restarts.
+            self.async_prefetch.do_not_save_to_config = True
         with gr.Row(
             visible=False,
             elem_id=f"{self.tab}_h3_hires_opts_row",
