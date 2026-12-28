@@ -608,10 +608,11 @@ class QuickRouteClipNamingUITests(unittest.TestCase):
                     with patch.object(ui_qr, "allowed_video_roots", return_value=[vdir]):
                         panel.bind("test")
 
-                # Hard ABI invariant: append-only len(Panel.inputs) == 67 (0..61 unchanged)
+                # Hard ABI invariant: append-only len(Panel.inputs) == 68 (0..66 unchanged)
                 self.assertEqual(integration.PANEL_DESMEAR.stop, 62)
-                self.assertEqual(len(panel.inputs), 67)
-                self.assertEqual(len(panel.inputs), integration.PANEL_CONT_EXTRAS.stop)
+                self.assertEqual(integration.PANEL_CONT_EXTRAS.stop, 67)
+                self.assertEqual(len(panel.inputs), 68)
+                self.assertEqual(len(panel.inputs), integration.PANEL_ASYNC_PREFETCH + 1)
 
                 # New controls strictly outside Panel.inputs and inside prompt_bar
                 self.assertIn(panel.clip_name_row, panel.prompt_bar.children)

@@ -305,6 +305,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.guide_latents: dict | list[dict] | None = None
         # when True, decode_first_stage keeps the raw unpacked video/audio latents on generation for continuation
         self.capture_latents = False
+        # when True, DiT blocks offloaded to CPU stream via a CUDA copy stream (native/block_prefetch.py)
+        self.async_prefetch = False
         # the panel's Controls (control.ControlInput) for this generation, and the last Fun ControlNet loaded,
         # (path, ModelPatcher), kept between generations
         self.controls = []
@@ -364,6 +366,10 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
     def set_capture_latents(self, enabled: bool) -> None:
         """Keep the raw unpacked video/audio latents on generation after decode when continuation is active."""
         self.capture_latents = bool(enabled)
+
+    def set_async_prefetch(self, enabled: bool) -> None:
+        """Stream offloaded DiT blocks asynchronously via a CUDA copy stream when enabled."""
+        self.async_prefetch = bool(enabled)
 
     def set_blank_window(self, window) -> None:
         """Called by the script for every generation, after set_references or set_keyframes: a blank_reference.Window
@@ -535,7 +541,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             blank = thresholds(window, self.forge_objects.unet.model.predictor.percent_to_sigma)
         gen = Generation(shapes=shapes, seed=seed, audio_scale=self.video_shift / self.audio_shift,
                          keyframes=keyframes, refs=refs,
-                         vision_spans=list(self.text_processing_engine_h3.vision_spans), blank=blank)
+                         vision_spans=list(self.text_processing_engine_h3.vision_spans), blank=blank,
+                         async_prefetch=bool(getattr(self, "async_prefetch", False)))
         gen.controls = [self._control_run(control, shapes) for control in self.controls]
         self.set_generation(gen)
         return (1, 1, shapes.video_size + math.prod(shapes.audio[1:]))
@@ -682,6 +689,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
         self.generation = None
         self.guide_latents = None
         self.capture_latents = False
+        self.async_prefetch = False
         self.stage2_hook = None
         self.forge_objects.unet.model.diffusion_model.generation = None
 

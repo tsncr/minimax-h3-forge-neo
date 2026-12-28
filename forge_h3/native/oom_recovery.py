@@ -132,6 +132,12 @@ def evict_lora_caches(*, disable_future: bool = True) -> int:
     if disable_future:
         _state.disable_lora_cache = True
     try:
+        from . import block_prefetch
+
+        block_prefetch.clear_pinned_cache()
+    except Exception:
+        pass
+    try:
         from . import lora
 
         return int(lora.evict_all_caches(clear_cuda=True) or 0)
@@ -154,6 +160,12 @@ def _matches_model(lm, keep_model) -> bool:
 def unload_all_models(*, mm=None) -> None:
     """Evict LoRA caches, offload cached TAEH3 preview models, ask Forge to unload all models, and clear CUDA cache."""
     evict_lora_caches(disable_future=False)
+    try:
+        from . import block_prefetch
+
+        block_prefetch.clear_pinned_cache()
+    except Exception:
+        pass
     try:
         from . import taeh3
 

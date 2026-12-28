@@ -98,6 +98,7 @@ class Generation:
     skip_latent_capture: bool = False
     skip_video_decode: bool = False
     skip_audio_decode: bool = False
+    async_prefetch: bool = False
     # Full outer sigma schedule passed to PDD/Veda when running 1-step MultiDiffusion Euler sub-calls
     sample_sigmas_override: torch.Tensor | None = None
     # the Fun ControlNet runs of this request (fun_control.ControlRun), when the H3 panel's Control has a model and a video

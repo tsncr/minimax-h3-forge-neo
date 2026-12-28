@@ -15,10 +15,11 @@ _safe_subfolder = video_save.safe_subfolder
 
 # StableDiffusionProcessing.distilled_cfg_scale when a request does not set it
 API_DEFAULT_DISTILLED_CFG = 3.5
-# Append-only positional ABI for `ui.Panel.inputs` (indices 0..66).
+# Append-only positional ABI for `ui.Panel.inputs` (indices 0..67).
 # Never reorder or insert into earlier slices — older API callers and scripts may pass shorter lists.
 # New controls are appended at the end (e.g. `PANEL_CONT_SAVE_FULL = 57`, `PANEL_HIRES_OVERRIDE_LORAS = 58`,
-# `PANEL_DESMEAR = slice(59, 62)`, `PANEL_STRENGTHS = slice(62, 64)`, `PANEL_CONT_EXTRAS = slice(64, 67)`).
+# `PANEL_DESMEAR = slice(59, 62)`, `PANEL_STRENGTHS = slice(62, 64)`, `PANEL_CONT_EXTRAS = slice(64, 67)`,
+# `PANEL_ASYNC_PREFETCH = 67`).
 # After Output, audio, Audio shift and the 22 media inputs `panel_media` takes:
 PANEL_BLANK = slice(25, 28)
 # then its Last frame and the frame instruction box
@@ -42,6 +43,8 @@ PANEL_DESMEAR = slice(59, 62)
 PANEL_STRENGTHS = slice(62, 64)
 # then Continuation extras (auto_trim_frozen_tail, match_luma, pin_end_overlap) (ui_continuation.py), default all False
 PANEL_CONT_EXTRAS = slice(64, 67)
+# then Async block prefetch (experimental) checkbox (ui.py, native/block_prefetch.py), default False
+PANEL_ASYNC_PREFETCH = 67
 
 
 def _pad_slice(values, sl: slice) -> list:
@@ -256,6 +259,11 @@ def panel_frames(values) -> dict:
 def panel_better_sound(values) -> bool:
     """The panel's Better sound box, from all the script's arguments; off for an API call that does not send it."""
     return len(values) > PANEL_BETTER_SOUND and bool(values[PANEL_BETTER_SOUND])
+
+
+def panel_async_prefetch(values) -> bool:
+    """The panel's Async block prefetch (experimental) box; off for an API call that does not send it."""
+    return len(values) > PANEL_ASYNC_PREFETCH and bool(values[PANEL_ASYNC_PREFETCH])
 
 
 def panel_strengths(values) -> dict:

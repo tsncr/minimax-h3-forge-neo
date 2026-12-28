@@ -18,7 +18,16 @@ import torch.nn as nn
 from ..blank_reference import active as blank_active
 from ..blank_reference import blank_split
 from ..contracts import raise_pending_error
-from . import fun_control, half, kernels, lora, oom_diag, oom_recovery, progress
+from . import (
+    block_prefetch,
+    fun_control,
+    half,
+    kernels,
+    lora,
+    oom_diag,
+    oom_recovery,
+    progress,
+)
 from .dit import (
     SEGMENT_TAG,
     DiTBlock,
@@ -226,6 +235,8 @@ class MiniMaxH3Model(nn.Module):
             options["minimax_h3_sparse"] = generation.sparse
         if getattr(generation, "veda", None) is not None:
             options["minimax_h3_veda"] = generation.veda
+        if getattr(generation, "async_prefetch", False):
+            options["minimax_h3_async_prefetch"] = True
         pinned_audio = getattr(generation, "pinned_audio", None)
         gen_audio_mask = getattr(generation, "audio_denoise_mask", None)
         pinned_video = getattr(generation, "pinned_video", None)
@@ -553,7 +564,8 @@ class MiniMaxH3Model(nn.Module):
                 h = fun_control.apply_controls(controls, self.blocks, h, t_emb, mod_segments, rope_freqs,
                                                transformer_options, layout, fallback_latent=fallback_latent)
             else:
-                for i, block in enumerate(self.blocks):
+                def _run_block(i, block):
+                    nonlocal h
                     if tracker is not None:
                         tracker.pace()
                     progress.raise_if_interrupted(fallback_latent)
@@ -561,6 +573,14 @@ class MiniMaxH3Model(nn.Module):
                     h = block(h, t_emb, mod_segments, rope_freqs, transformer_options)
                     if tracker is not None:
                         tracker.block()
+
+                block_prefetch.run_blocks(
+                    self.blocks,
+                    _run_block,
+                    device=device,
+                    lora_dtype=(torch.float16 if guard is not None else dtype),
+                    enabled=bool(transformer_options.get("minimax_h3_async_prefetch", False)),
+                )
 
         # target streams are single contiguous segments (audio then video, last two; the image model has no audio)
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")

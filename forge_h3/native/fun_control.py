@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import progress, sparse
+from . import block_prefetch, half, progress, sparse
 from .dit import DiTBlock
 from .layout import pad_to_patch_size, patchify_video
 from .video_vae import IMAGENET_MEAN
@@ -185,7 +185,9 @@ def apply_controls(runs, blocks, h, t_emb, mod_segments, rope_freqs, transformer
     starts = {run.model.injection_layers[0] for run in runs}
     audio_pos = layout.audio_pos.to(h.device)
     tracker = progress.current()
-    for i, block in enumerate(blocks):
+
+    def _run_block(i, block):
+        nonlocal h
         if tracker is not None:
             tracker.pace()
         progress.raise_if_interrupted(fallback_latent)
@@ -207,6 +209,14 @@ def apply_controls(runs, blocks, h, t_emb, mod_segments, rope_freqs, transformer
         del pristine
         if tracker is not None:
             tracker.block()
+
+    block_prefetch.run_blocks(
+        blocks,
+        _run_block,
+        device=h.device,
+        lora_dtype=(torch.float16 if transformer_options.get(half.OPTION) is not None else h.dtype),
+        enabled=bool(transformer_options.get("minimax_h3_async_prefetch", False)),
+    )
     return h
 
 

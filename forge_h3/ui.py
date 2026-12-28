@@ -152,6 +152,14 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                                                  "while it watches the clip, so the words stay on the lips. The picture "
                                                  "does not change; it takes a little longer.",
                                             elem_id=f"{self.tab}_h3_better_sound")
+            self.async_prefetch = gr.Checkbox(
+                value=False,
+                label="Async block prefetch (experimental)",
+                info="Streams offloaded DiT blocks from pinned RAM on a separate CUDA copy stream while the current "
+                     "block computes. Speeds up partial/full VRAM offload on long or high-res clips; no-op when the "
+                     "whole model fits in VRAM.",
+                elem_id=f"{self.tab}_h3_async_prefetch",
+            )
             self.sound_fields()
             if is_img2img:
                 gr.Markdown("With an FL2VA checkpoint the input image is the **first frame**; for a **last frame** too, use "
@@ -244,12 +252,14 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
         # (integration.PANEL_CONTINUATION), Start/End anchor selectors (integration.PANEL_ANCHORS), Speed/2-Stage
         # (integration.PANEL_ACCEL), Save full stitched latent (integration.PANEL_CONT_SAVE_FULL),
         # Ignore latent LoRAs (integration.PANEL_HIRES_OVERRIDE_LORAS), Temporal De-Smear (integration.PANEL_DESMEAR),
-        # strength dials (integration.PANEL_STRENGTHS), and continuation extras (integration.PANEL_CONT_EXTRAS)
+        # strength dials (integration.PANEL_STRENGTHS), continuation extras (integration.PANEL_CONT_EXTRAS),
+        # and Async block prefetch (integration.PANEL_ASYNC_PREFETCH)
         return [self.output, self.audio, self.audio_shift, self.ref_media, self.keep_soundtrack, *self.media_inputs,
                 self.soundtrack, self.upscaler, self.upscale_by,
                 self.blank, self.blank_from, self.blank_to, self.last_frame, self.instruction, self.better_sound,
                 *self.continuation_inputs, *self.accel_inputs, self.cont_save_full, self.hires_override_loras,
-                *self.desmear_inputs, self.last_frame_strength, self.ref_strength, *self.continuation_extra_inputs]
+                *self.desmear_inputs, self.last_frame_strength, self.ref_strength, *self.continuation_extra_inputs,
+                self.async_prefetch]
 
     @property
     def frame_infotext_fields(self):

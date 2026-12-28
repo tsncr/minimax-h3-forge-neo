@@ -106,6 +106,7 @@ class H3RunState:
     fast: bool = False
     experimental: str = ""
     better_sound_requested: bool = False
+    async_prefetch: bool = False
     attention_mode: Any = None
     veda_options: Any = None
     captured_sample_call: dict | None = None

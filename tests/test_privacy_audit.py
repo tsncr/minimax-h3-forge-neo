@@ -655,6 +655,7 @@ class SettingsAndABITests(unittest.TestCase):
     def test_scripts_forge_h3_registers_privacy_options_and_abi_untouched(self):
         self.assertEqual(integration.PANEL_DESMEAR.stop, 62)
         self.assertEqual(integration.PANEL_CONT_EXTRAS.stop, 67)
+        self.assertEqual(integration.PANEL_ASYNC_PREFETCH, 67)
 
         added: dict[str, object] = {}
 

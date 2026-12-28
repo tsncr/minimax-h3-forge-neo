@@ -68,6 +68,9 @@ from .panel_args import (
     PANEL_ANCHORS as PANEL_ANCHORS,
 )
 from .panel_args import (
+    PANEL_ASYNC_PREFETCH as PANEL_ASYNC_PREFETCH,
+)
+from .panel_args import (
     PANEL_BETTER_SOUND as PANEL_BETTER_SOUND,
 )
 from .panel_args import (
@@ -153,6 +156,9 @@ from .panel_args import (
 )
 from .panel_args import (
     panel_accel as panel_accel,
+)
+from .panel_args import (
+    panel_async_prefetch as panel_async_prefetch,
 )
 from .panel_args import (
     panel_better_sound as panel_better_sound,
@@ -323,9 +329,9 @@ def before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, ref_audios
                    last_frame=None, frame_instruction=False, better_sound=False, continuation=None, first_frame=None,
                    first_frame_scale=None, last_frame_scale=None, video_hires_settings=None,
                    attention_mode=veda_bridge.ATTN_DEFAULT, veda_options=None, desmear=None,
-                   last_frame_strength=1.0, ref_strength=1.0):
+                   last_frame_strength=1.0, ref_strength=1.0, async_prefetch=False):
     """Before Forge loads the model: check the request and turn Frames into a single H3 generation."""
-    state = H3RunState(better_sound_requested=bool(better_sound))
+    state = H3RunState(better_sound_requested=bool(better_sound), async_prefetch=bool(async_prefetch))
     p.h3_state = state
     set_pending_error(None)
     try:
@@ -352,7 +358,8 @@ def script_before_process(p, output, include_audio, audio_shift=AUDIO_SHIFT, *me
                        **panel_strengths(values),
                        better_sound=panel_better_sound(values), continuation=panel_continuation(values),
                        video_hires_settings=accel["video_hires"], attention_mode=accel["attention_mode"],
-                       veda_options=accel["veda_options"], desmear=accel["desmear"])
+                       veda_options=accel["veda_options"], desmear=accel["desmear"],
+                       async_prefetch=panel_async_prefetch(values))
     except H3Error as error:
         print(f"[MiniMax H3] {error}")
 
@@ -378,8 +385,10 @@ def validate_img2img(p, mode="fl2va"):
 def _reset_h3_processing_state(p, attention_mode, veda_options) -> None:
     prev = get_run_state(p)
     better_sound = prev.better_sound_requested if prev is not None else False
+    async_prefetch = prev.async_prefetch if prev is not None else False
     p.h3_state = H3RunState(
         better_sound_requested=better_sound,
+        async_prefetch=async_prefetch,
         attention_mode=str(attention_mode or veda_bridge.ATTN_DEFAULT),
         veda_options=veda_options,
     )
@@ -901,6 +910,15 @@ def before_sampling(p, noise):
     sr_repair_active = bool(sr_job is not None and spot_repair.is_in_place_repair_mode(sr_job.spec.mode))
     base_unet = getattr(getattr(engine, "forge_objects", None), "unet", None)
     ensure_run_state(p).reserve_low_rank_fn = _reserve_low_rank
+    prefetch_enabled = bool(ensure_run_state(p).async_prefetch)
+    if callable(getattr(engine, "set_async_prefetch", None)):
+        engine.set_async_prefetch(prefetch_enabled)
+    else:
+        engine.async_prefetch = prefetch_enabled
+    if not prefetch_enabled:
+        from .native import block_prefetch
+
+        block_prefetch.clear_pinned_cache()
     if sr_repair_active:
         from modules import shared
 

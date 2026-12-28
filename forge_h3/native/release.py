@@ -80,4 +80,11 @@ def release_replaced(loaded_models, active_model, types: tuple[type, ...]) -> in
             unpin()
         empty_tensors(module)
         released += 1
+    if released > 0:
+        try:
+            from . import block_prefetch
+
+            block_prefetch.clear_pinned_cache()
+        except Exception:
+            pass
     return released

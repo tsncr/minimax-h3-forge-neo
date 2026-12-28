@@ -507,9 +507,12 @@ def _reserve_still(p):
     P-H3-Image ran out of VRAM and crashed the video driver (#8). The DiT's whole sequence, the image, the references
     and the prompt, is reserved per token instead (ported from aoleg's fork), so the text encoder leaves VRAM when the
     two do not fit together."""
+    from .native import block_prefetch
     from .native.engine import still_sampling_memory, still_sampling_tokens
     engine = p.sd_model
     reserved = still_sampling_memory(engine.generation)
+    if getattr(engine.generation, "async_prefetch", False):
+        reserved += block_prefetch.reserve_bytes(engine.forge_objects.unet)
     unet = engine.forge_objects.unet.clone()
     unet.add_extra_preserved_memory_during_sampling(reserved)
     engine.forge_objects.unet = unet
@@ -528,7 +531,7 @@ def _reserve_video(p):
     forge_objects = getattr(engine, "forge_objects", None)
     if generation is None or forge_objects is None or getattr(forge_objects, "unet", None) is None:
         return
-    from .native import oom_recovery
+    from .native import block_prefetch, oom_recovery
     from .native.engine import video_sampling_memory
     if getattr(generation, "veda", None) is not None:
         attn_mode = "veda"
@@ -538,6 +541,8 @@ def _reserve_video(p):
         attn_mode = "dense"
     target = video_sampling_memory(generation, attention_mode=attn_mode) + oom_recovery.extra_video_reserve_bytes()
     orig_unet = forge_objects.unet
+    if getattr(generation, "async_prefetch", False):
+        target += block_prefetch.reserve_bytes(orig_unet)
     prev_extra = int(getattr(orig_unet, "_h3_video_reserve", 0) or 0)
     base = 0
     try:
