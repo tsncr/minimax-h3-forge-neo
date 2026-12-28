@@ -661,5 +661,116 @@ class Layer4MultiWindowTests(unittest.TestCase):
         self.assertEqual(reserve_seen_by_seed[-1][1], 1536 * 2**20)
 
 
+class OOMTracebackReleaseTests(unittest.TestCase):
+    def setUp(self):
+        from forge_h3.native import oom_recovery
+
+        self.rec = oom_recovery
+        self.rec.reset()
+
+    def tearDown(self):
+        self.rec.reset()
+
+    def test_run_dit_step_releases_dead_frame_locals_before_retry_and_preserves_final_tb(self):
+        import gc
+        import weakref
+
+        class _LiveLocal:
+            pass
+
+        stubs, _mm = _fake_backend_mm(unload_all_cb=lambda: None, load_models_cb=lambda *_a, **_k: None)
+        refs: list[weakref.ReferenceType[_LiveLocal]] = []
+        attempts = 0
+        alive_on_retry: list[bool] = []
+
+        def flaky():
+            nonlocal attempts
+            attempts += 1
+            if attempts > 1:
+                gc.collect()
+                alive_on_retry.append(refs[-1]() is not None)
+            if attempts == 1:
+                local_buf = _LiveLocal()
+                refs.append(weakref.ref(local_buf))
+                raise _cuda_oom("attempt 1 OOM")
+            return "recovered"
+
+        with patch.dict(sys.modules, stubs):
+            res = self.rec.run_dit_step(object(), flaky, max_retries=2)
+        self.assertEqual(res, "recovered")
+        self.assertEqual(alive_on_retry, [False])
+
+        # When retries exhaust, the final exception's traceback is preserved for diagnostics.
+        def always_oom():
+            raise _cuda_oom("exhausted OOM")
+
+        final_frames: list[str] = []
+        with patch.dict(sys.modules, stubs):
+            try:
+                self.rec.run_dit_step(object(), always_oom, max_retries=1)
+                self.fail("Expected exhausted OOM to raise")
+            except RuntimeError as exc:
+                tb = exc.__traceback__
+                while tb is not None:
+                    final_frames.append(tb.tb_frame.f_code.co_name)
+                    tb = tb.tb_next
+        self.assertIn("always_oom", final_frames)
+
+    def test_run_vae_decode_and_window_stage_release_dead_frame_locals_before_retry(self):
+        import gc
+        import weakref
+
+        class _LiveLocal:
+            pass
+
+        fake_mm = types.SimpleNamespace(
+            unload_all_models=lambda: None,
+            load_models_gpu=lambda *_a, **_k: None,
+            load_model_gpu=lambda *_a, **_k: None,
+        )
+        stubs, _mm = _fake_backend_mm(unload_all_cb=lambda: None, load_models_cb=lambda *_a, **_k: None)
+
+        # run_vae_decode
+        vae_refs: list[weakref.ReferenceType[_LiveLocal]] = []
+        vae_attempts = 0
+        vae_alive: list[bool] = []
+
+        def flaky_vae():
+            nonlocal vae_attempts
+            vae_attempts += 1
+            if vae_attempts > 1:
+                gc.collect()
+                vae_alive.append(vae_refs[-1]() is not None)
+            if vae_attempts == 1:
+                local_buf = _LiveLocal()
+                vae_refs.append(weakref.ref(local_buf))
+                raise _cuda_oom("vae OOM")
+            return "vae_ok"
+
+        self.assertEqual(self.rec.run_vae_decode("vae_tb", None, 0, flaky_vae, mm=fake_mm), "vae_ok")
+        self.assertEqual(vae_alive, [False])
+
+        # run_window_stage
+        win_refs: list[weakref.ReferenceType[_LiveLocal]] = []
+        win_attempts = 0
+        win_alive: list[bool] = []
+
+        def flaky_win():
+            nonlocal win_attempts
+            win_attempts += 1
+            if win_attempts > 1:
+                gc.collect()
+                win_alive.append(win_refs[-1]() is not None)
+            if win_attempts == 1:
+                local_buf = _LiveLocal()
+                win_refs.append(weakref.ref(local_buf))
+                raise _cuda_oom("win OOM")
+            return "win_ok"
+
+        with patch.dict(sys.modules, stubs):
+            self.assertEqual(self.rec.run_window_stage("win_tb", flaky_win), "win_ok")
+        self.assertEqual(win_alive, [False])
+
+
 if __name__ == "__main__":
     unittest.main()

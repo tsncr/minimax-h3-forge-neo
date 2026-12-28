@@ -265,6 +265,7 @@ class BlockPrefetchTests(unittest.TestCase):
         up = torch.ones(4, 2, dtype=torch.float32)
         hook.set_terms(("k",), [(down, up, 0.5, None)])
         hook.active = True
+        hook.cache_on_device = False
         block.lin.forward = hook
 
         log: list[str] = []
@@ -293,12 +294,52 @@ class BlockPrefetchTests(unittest.TestCase):
         self.assertIsNone(hook._staged_terms)
         self.assertIsNone(hook._staged_key)
 
+    def test_resident_cached_lora_block_not_counted_offloaded(self):
+        import io
+        from contextlib import redirect_stdout
+
+        resident_block = _TinyBlock(4)
+        resident_block.lin._parameters["weight"] = nn.Parameter(torch.zeros(4, 4, device="meta"), requires_grad=False)
+        resident_block.lin._parameters["bias"] = nn.Parameter(torch.zeros(4, device="meta"), requires_grad=False)
+        resident_block._buffers["scale_buf"] = torch.ones(4, device="meta")
+        res_hook = lora.LowRankForward(resident_block.lin)
+        res_hook.set_terms(("k0",), [(torch.ones(2, 4), torch.ones(4, 2), 1.0, None)])
+        res_hook.active = True
+        res_hook.cache_on_device = True  # Step 1: not yet in _cache, but resident in VRAM
+        resident_block.lin.forward = res_hook
+
+        offloaded_block = _TinyBlock(4)
+        off_hook = lora.LowRankForward(offloaded_block.lin)
+        off_hook.set_terms(("k1",), [(torch.ones(2, 4), torch.ones(4, 2), 1.0, None)])
+        off_hook.active = True
+        off_hook.cache_on_device = False
+        offloaded_block.lin.forward = off_hook
+
+        log: list[str] = []
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            block_prefetch.run_blocks(
+                [resident_block, offloaded_block],
+                lambda _i, _b: None,
+                device=torch.device("meta"),
+                lora_dtype=torch.float32,
+                enabled=True,
+                stream_factory=lambda _d: (_FakeStream("compute", log), _FakeStream("copy", log)),
+                event_factory=lambda: _FakeEvent(log),
+                pin_fn=lambda t: (t.clone(), True),
+                move_fn=lambda s, _d, dtype=None: s.clone(),
+            )
+        out = buf.getvalue()
+        self.assertIn("streaming 1/2 offloaded DiT blocks", out)
+        self.assertNotIn("pinned RAM", out)
+
     def test_exception_mid_block_restores_params_and_lora(self):
         block = _TinyBlock(4)
         orig_w = block.lin.weight
         hook = lora.LowRankForward(block.lin)
         hook.set_terms(("k",), [(torch.ones(2, 4), torch.ones(4, 2), 1.0, None)])
         hook.active = True
+        hook.cache_on_device = False
         block.lin.forward = hook
 
         log: list[str] = []

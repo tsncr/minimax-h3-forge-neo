@@ -319,6 +319,7 @@ def _collect_offloaded_entries(
             isinstance(hook, lora.LowRankForward)
             and hook.active
             and hook.terms
+            and not hook.cache_on_device
             and lora_key not in hook._cache
             and hook._staged_terms is None
         ):
@@ -506,7 +507,7 @@ def run_blocks(
                 _LOGGED_KEYS.add(log_key)
                 print(
                     f"[MiniMax H3] Async block prefetch: streaming {len(offloaded_map)}/{len(blocks)} "
-                    f"offloaded DiT blocks ({_PINNED_BYTES / 2**30:.2f} GiB pinned RAM)"
+                    f"offloaded DiT blocks"
                 )
 
     try:

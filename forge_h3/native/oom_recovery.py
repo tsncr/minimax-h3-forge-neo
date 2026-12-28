@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import traceback
 from dataclasses import dataclass
 
 DEFAULT_PROJ_CHUNK = 4096
@@ -110,6 +111,23 @@ def clear_gpu_cache() -> None:
             torch.cuda.empty_cache()
     except Exception:
         pass
+
+
+def _drop_exc_traceback(exc: BaseException | None) -> None:
+    """Clear traceback frames on a caught OOM exception so dead GPU activations free before retry."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        tb = getattr(cur, "__traceback__", None)
+        if tb is not None:
+            try:
+                traceback.clear_frames(tb)
+            except Exception:
+                pass
+            cur.__traceback__ = None
+        nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        cur = nxt if isinstance(nxt, BaseException) else None
 
 
 def _total_vram_bytes(device=None) -> int:
@@ -238,6 +256,8 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
     prev_req = 0
     attempt = 0
     while attempt < max_retries:
+        _drop_exc_traceback(last_exc)
+        last_exc = None
         attempt += 1
         is_final = attempt >= max_retries
         unet_patcher, prev_loaded = _find_loaded_patcher(dit_model)
@@ -284,7 +304,7 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
 
                 memory_management.load_models_gpu([unet_patcher, *extras], memory_required=int(target_req))
             except BaseException as load_exc:
-                if not is_oom_error(load_exc):
+                if not is_oom_error(load_exc) or attempt >= max_retries:
                     raise
                 last_exc = load_exc
                 clear_gpu_cache()
@@ -316,13 +336,12 @@ def run_dit_step(dit_model, fn, *, device=None, max_retries: int = 4):
             _state.recoveries += 1
             return result
         except BaseException as retry_exc:
-            if not is_oom_error(retry_exc):
+            if not is_oom_error(retry_exc) or attempt >= max_retries or (unet_patcher is None and attempt >= 1):
                 raise
             last_exc = retry_exc
-            if unet_patcher is None and attempt >= 1:
-                break
 
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
 
 
 def _unwrap_module(target):
@@ -428,6 +447,8 @@ def run_vae_decode(
         last_exc = exc
 
     for attempt in range(1, max_retries + 1):
+        _drop_exc_traceback(last_exc)
+        last_exc = None
         unload_all_models(mm=mm)
         if allow_tile_cap:
             _state.vae_max_tile_batch = 1
@@ -450,11 +471,12 @@ def run_vae_decode(
             _state.recoveries += 1
             return result
         except BaseException as retry_exc:
-            if not is_oom_error(retry_exc):
+            if not is_oom_error(retry_exc) or attempt >= max_retries:
                 raise
             last_exc = retry_exc
 
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
 
 
 def run_window_stage(stage_name: str, fn, *, on_retry=None, max_retries: int = 2):
@@ -467,6 +489,8 @@ def run_window_stage(stage_name: str, fn, *, on_retry=None, max_retries: int = 2
         last_exc = exc
 
     for attempt in range(1, max_retries + 1):
+        _drop_exc_traceback(last_exc)
+        last_exc = None
         unload_all_models()
         _state.disable_lora_cache = True
         bump = DIT_STEP_BUMPS_BYTES[min(attempt - 1, len(DIT_STEP_BUMPS_BYTES) - 1)]
@@ -483,8 +507,9 @@ def run_window_stage(stage_name: str, fn, *, on_retry=None, max_retries: int = 2
             _state.recoveries += 1
             return result
         except BaseException as retry_exc:
-            if not is_oom_error(retry_exc):
+            if not is_oom_error(retry_exc) or attempt >= max_retries:
                 raise
             last_exc = retry_exc
 
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
