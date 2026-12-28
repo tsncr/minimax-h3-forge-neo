@@ -98,7 +98,7 @@ def detect(state_dict, key_prefix="", metadata=None):
     config["latents_dim"] = shape("video_patch_proj.weight")[1] // 4  # patch 1x2x2
     # a PDD checkpoint stacks its output heads in the rows of the output projection (MiniMax-H3-Image: 6)
     config["pdd_steps"] = max(1, shape("final_layer.video_out.weight")[0] // (config["latents_dim"] * 4))
-    config["audio_latents_dim"] = shape("final_layer.audio_out.weight")[0] if audio else None
+    config["audio_latents_dim"] = shape("audio_patch_proj.weight")[1] if audio else None
     config["attention_head_dim"] = shape("blocks.0.attn.q_norm.weight")[0]
     config["num_attention_heads"] = shape("blocks.0.attn.qkv_proj.weight")[0] // (3 * config["attention_head_dim"])
     config["ffn_hidden_size"] = shape("blocks.0.mlp.fc1.weight")[0] // 2

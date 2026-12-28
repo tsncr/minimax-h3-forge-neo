@@ -489,14 +489,20 @@ def overlap_plan(grid, high, low):
 
 
 def bank_size(patches, out_dim):
-    """The heads a LoRA's reshape_weight gives an output projection of out_dim rows (a PDD head bank, Kijai's
-    ComfyUI conversion of alibaba-pai's Acc LoRAs); 1 without one. patches: Forge's (strength, adapter, ...) tuples."""
+    """The heads a LoRA's reshape_weight or set/diff tensor gives an output projection of out_dim rows (a PDD head
+    bank, Kijai's ComfyUI conversion of alibaba-pai's Acc LoRAs); 1 without one. patches: Forge's
+    (strength, adapter, ...) tuples."""
     n = 1
     for patch in patches:
-        weights = getattr(patch[1], "weights", None)
+        adapter = patch[1]
+        weights = getattr(adapter, "weights", None)
         reshape = weights[5] if weights is not None and len(weights) > 5 else None
         if reshape:
             n = max(n, int(reshape[0]) // out_dim)
+        elif isinstance(adapter, tuple) and len(adapter) == 2 and adapter[0] in ("set", "diff") and adapter[1]:
+            tensor = adapter[1][0]
+            if hasattr(tensor, "shape") and len(tensor.shape) >= 1:
+                n = max(n, int(tensor.shape[0]) // out_dim)
     return n
 
 

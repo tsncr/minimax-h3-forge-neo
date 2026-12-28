@@ -480,14 +480,23 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
             model.predictor.set_grid(grid)
 
     def pdd_heads(self) -> int:
-        """The PDD heads this generation's LoRAs give the DiT's output projection (alibaba-pai's Acc LoRAs in Kijai's
-        ComfyUI conversion), 1 without one; read from the UNet patcher, before Forge applies the patches."""
+        """The PDD heads this generation's LoRAs or baked PDD checkpoint give the DiT's output projection
+        (alibaba-pai's Acc LoRAs in Kijai's ComfyUI conversion, or a checkpoint baked with them), 1 without one;
+        excludes MiniMax-H3-Image's own fixed sigma-grid heads (which declare pdd_sigmas)."""
         unet = self.forge_objects.unet
+        diffusion_model = unet.model.diffusion_model
+        final_layer = diffusion_model.final_layer
+        video_dim = final_layer.video_dim
         key = "diffusion_model.final_layer.video_out.weight"
         patches = list(getattr(unet, "patches", {}).get(key, ()))
         for function in getattr(unet, "weight_wrapper_patches", {}).get(key, ()):
             patches += getattr(function, "patch", [])
-        return dit.bank_size(patches, unet.model.diffusion_model.final_layer.video_dim)
+        n = dit.bank_size(patches, video_dim)
+        if getattr(diffusion_model, "pdd_sigmas", None) is None:
+            video_out = getattr(final_layer, "video_out", None)
+            if video_out is not None and getattr(video_out, "weight", None) is not None:
+                n = max(n, dit.head_count(video_out, video_dim))
+        return n
 
     def pdmd_strength(self) -> float:
         """The strength this generation's LoRAs apply Wan2GP's pDMD LoRA at (pdmd.py), 0 without it; read from the UNet
