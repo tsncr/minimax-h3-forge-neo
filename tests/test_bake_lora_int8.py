@@ -408,12 +408,12 @@ class BakeLoraInt8Tests(unittest.TestCase):
         v_down = torch.randn(4, hidden, dtype=torch.float32) * 0.05
         v_up = torch.randn(32 * 96, 4, dtype=torch.float32) * 0.05
         v_alpha = torch.tensor(8.0, dtype=torch.float32)
-        v_reshape = torch.zeros(32 * 96, hidden, dtype=torch.uint8)
+        v_reshape = torch.tensor([32 * 96, hidden], dtype=torch.int64)
         v_diff_b = torch.randn(32 * 96, dtype=torch.float32) * 0.02
 
         a_down = torch.randn(4, hidden, dtype=torch.float32) * 0.05
         a_up = torch.randn(32 * 32, 4, dtype=torch.float32) * 0.05
-        a_reshape = torch.zeros(32 * 32, hidden, dtype=torch.uint8)
+        a_reshape = torch.tensor([32 * 32, hidden], dtype=torch.int64)
         # Intentionally omit audio bias patch to test auto-padding safeguard.
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -434,6 +434,14 @@ class BakeLoraInt8Tests(unittest.TestCase):
                     "diffusion_model.final_layer.audio_out.reshape_weight": a_reshape,
                 },
                 str(lora_path),
+            )
+            dry_summary = baker.bake_checkpoint(
+                base_path, [lora_path], out_path, [1.0], device="cpu", dry_run=True
+            )
+            self.assertFalse(out_path.exists())
+            self.assertEqual(
+                dry_summary.pdd_heads,
+                {"final_layer.video_out": 32, "final_layer.audio_out": 32},
             )
             baker.bake_checkpoint(base_path, [lora_path], out_path, [1.0], device="cpu")
             with safe_open(str(out_path), framework="pt", device="cpu") as f:

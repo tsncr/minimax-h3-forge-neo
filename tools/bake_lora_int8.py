@@ -86,6 +86,7 @@ class PatchOp:
     reshape: tuple[int, ...] | None = None
     row_slice: tuple[int, int] | None = None
     swap_halves: bool = False
+    output_shape: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -463,7 +464,20 @@ def parse_lora_patches(
                 rank = float(down_shape[0])
                 alpha_val = float(f.get_tensor(roles["alpha"]).float().item()) if "alpha" in roles else None
                 scale = strength * (alpha_val / rank if alpha_val is not None else 1.0)
-                reshape = lora_shapes[roles["reshape_weight"]] if "reshape_weight" in roles else None
+                if "reshape_weight" in roles:
+                    rt = f.get_tensor(roles["reshape_weight"])
+                    if rt.ndim != 1 or rt.numel() == 0:
+                        raise ValueError(
+                            f"LoRA '{stem}' reshape_weight must be a non-empty 1D shape tensor, "
+                            f"got shape {tuple(rt.shape)}"
+                        )
+                    reshape = tuple(int(v) for v in rt.tolist())
+                    if any(v <= 0 for v in reshape):
+                        raise ValueError(
+                            f"LoRA '{stem}' reshape_weight must contain positive dimensions, got {reshape}"
+                        )
+                else:
+                    reshape = None
 
                 patch_op = PatchOp(
                     kind="lora",
@@ -476,6 +490,7 @@ def parse_lora_patches(
                     reshape=reshape,
                     row_slice=row_slice,
                     swap_halves=swap_halves,
+                    output_shape=reshape,
                 )
                 target_stem = target_key.rpartition(".")[0]
                 is_quant = f"{target_stem}.comfy_quant" in base_keys
@@ -489,6 +504,7 @@ def parse_lora_patches(
                     unmatched.append(raw_key)
                     continue
                 target_key, row_slice, swap_halves = resolved
+                t_shape = lora_shapes[raw_key]
                 patch_op = PatchOp(
                     kind=op,
                     lora_index=lora_idx,
@@ -499,6 +515,7 @@ def parse_lora_patches(
                     scale=strength,
                     row_slice=row_slice,
                     swap_halves=swap_halves,
+                    output_shape=t_shape if row_slice is None else None,
                 )
                 target_stem = target_key.rpartition(".")[0]
                 is_quant = f"{target_stem}.comfy_quant" in base_keys
@@ -735,6 +752,16 @@ def bake_checkpoint(
                         summary.plain_int8_layers += 1
                 else:
                     summary.float_layers += 1
+            for bare_stem in _PDD_FINAL_STEMS:
+                w_key = f"{base_prefix}{bare_stem}.weight"
+                if w_key in grouped_ops and w_key in base_shapes:
+                    orig_rows = base_shapes[w_key][0]
+                    new_rows = max(
+                        (op.output_shape[0] for op in grouped_ops[w_key] if op.output_shape),
+                        default=orig_rows,
+                    )
+                    if new_rows > orig_rows and new_rows % orig_rows == 0:
+                        summary.pdd_heads[bare_stem] = new_rows // orig_rows
             summary.unchanged_tensors = len(base_keys) - sum(
                 2 if f"{k.rpartition('.')[0]}.comfy_quant" in base_keys else 1 for k in grouped_ops
             )
@@ -742,7 +769,11 @@ def bake_checkpoint(
             return summary
 
         out_tensors: dict[str, torch.Tensor] = {}
-        handled_scales: set[str] = set()
+        quantized_scale_keys = {
+            f"{k.rpartition('.')[0]}.weight_scale"
+            for k in grouped_ops
+            if k.endswith(".weight") and f"{k.rpartition('.')[0]}.comfy_quant" in base_keys
+        }
 
         with contextlib.ExitStack() as stack:
             lora_files = [
@@ -751,7 +782,7 @@ def bake_checkpoint(
             ]
 
             for key in base_keys_list:
-                if key in handled_scales:
+                if key in quantized_scale_keys:
                     continue
 
                 if key not in grouped_ops:
@@ -779,7 +810,6 @@ def bake_checkpoint(
                     )
                     out_tensors[key] = q_new
                     out_tensors[scale_key] = scale_new
-                    handled_scales.add(scale_key)
                     summary.rel_rmses.append(rel_rmse)
                     if used_convrot:
                         summary.convrot_layers += 1
