@@ -364,6 +364,8 @@ def _validate_patch_shape(
                 )
         else:
             delta_shape = (up_shape[0], down_shape[1])
+            if len(expected) == 1 and delta_shape == (expected[0], 1):
+                return
             if delta_shape != expected:
                 hint = _adaln_mismatch_hint(op.target_key, delta_shape[1], expected[1])
                 raise ValueError(
@@ -455,7 +457,12 @@ def parse_lora_patches(
                     unmatched.extend(roles.values())
                     continue
 
-                resolved = _resolve_target(stem, False, bare_to_base, base_shapes)
+                if stem.endswith(".bias"):
+                    resolved = _resolve_target(stem[: -len(".bias")], True, bare_to_base, base_shapes)
+                elif stem.endswith(".weight"):
+                    resolved = _resolve_target(stem[: -len(".weight")], False, bare_to_base, base_shapes)
+                else:
+                    resolved = _resolve_target(stem, False, bare_to_base, base_shapes)
                 if resolved is None:
                     unmatched.extend(roles.values())
                     continue
@@ -493,7 +500,7 @@ def parse_lora_patches(
                     output_shape=reshape,
                 )
                 target_stem = target_key.rpartition(".")[0]
-                is_quant = f"{target_stem}.comfy_quant" in base_keys
+                is_quant = target_key.endswith(".weight") and f"{target_stem}.comfy_quant" in base_keys
                 _validate_patch_shape(patch_op, base_shapes[target_key], lora_shapes, is_quant)
                 grouped_ops.setdefault(target_key, []).append(patch_op)
 
@@ -518,7 +525,7 @@ def parse_lora_patches(
                     output_shape=t_shape if row_slice is None else None,
                 )
                 target_stem = target_key.rpartition(".")[0]
-                is_quant = f"{target_stem}.comfy_quant" in base_keys
+                is_quant = target_key.endswith(".weight") and f"{target_stem}.comfy_quant" in base_keys
                 _validate_patch_shape(patch_op, base_shapes[target_key], lora_shapes, is_quant)
                 grouped_ops.setdefault(target_key, []).append(patch_op)
 
@@ -539,6 +546,8 @@ def _compute_lora_delta(op: PatchOp, lora_file, device: torch.device) -> torch.T
     delta = (up @ down) * float(op.scale)
     if op.reshape is not None:
         delta = delta.reshape(op.reshape)
+    elif delta.ndim == 2 and delta.shape[1] == 1 and op.target_key.endswith(".bias"):
+        delta = delta.squeeze(1)
     if op.swap_halves:
         delta = _swap_halves(delta)
     return delta
@@ -725,7 +734,7 @@ def bake_checkpoint(
         for target_key in sorted(grouped_ops):
             stem = target_key.rpartition(".")[0]
             quant_key = f"{stem}.comfy_quant"
-            if quant_key in base_keys:
+            if target_key.endswith(".weight") and quant_key in base_keys:
                 qcfg = _parse_quant_config(base_f.get_tensor(quant_key))
                 fmt = qcfg.get("format")
                 if fmt != "int8_tensorwise":
@@ -741,7 +750,7 @@ def bake_checkpoint(
             for target_key in sorted(grouped_ops):
                 stem = target_key.rpartition(".")[0]
                 quant_key = f"{stem}.comfy_quant"
-                if quant_key in base_keys:
+                if target_key.endswith(".weight") and quant_key in base_keys:
                     if stem in seen_quant_stems:
                         continue
                     seen_quant_stems.add(stem)
@@ -763,7 +772,8 @@ def bake_checkpoint(
                     if new_rows > orig_rows and new_rows % orig_rows == 0:
                         summary.pdd_heads[bare_stem] = new_rows // orig_rows
             summary.unchanged_tensors = len(base_keys) - sum(
-                2 if f"{k.rpartition('.')[0]}.comfy_quant" in base_keys else 1 for k in grouped_ops
+                2 if k.endswith(".weight") and f"{k.rpartition('.')[0]}.comfy_quant" in base_keys else 1
+                for k in grouped_ops
             )
             summary.elapsed_s = time.perf_counter() - t0
             return summary

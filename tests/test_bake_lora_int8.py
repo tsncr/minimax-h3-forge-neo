@@ -457,6 +457,70 @@ class BakeLoraInt8Tests(unittest.TestCase):
                 torch.testing.assert_close(got_vb, exp_vb, rtol=1e-5, atol=1e-5)
                 torch.testing.assert_close(got_ab, exp_ab)
 
+    def test_kijai_pdd_bias_lora_reshape_weight(self):
+        baker = self.baker
+        torch.manual_seed(9)
+        hidden = 256
+        sd = _make_mini_h3_ckpt(baker, hidden=hidden, heads=2, head_dim=128, group_size=16)
+        vw_down = torch.randn(4, hidden, dtype=torch.float32) * 0.05
+        vw_up = torch.randn(32 * 96, 4, dtype=torch.float32) * 0.05
+        vw_reshape = torch.tensor([32 * 96, hidden], dtype=torch.int64)
+        vb_down = torch.randn(2, 1, dtype=torch.float32) * 0.05
+        vb_up = torch.randn(32 * 96, 2, dtype=torch.float32) * 0.05
+        vb_reshape = torch.tensor([32 * 96], dtype=torch.int64)
+
+        aw_down = torch.randn(4, hidden, dtype=torch.float32) * 0.05
+        aw_up = torch.randn(32 * 32, 4, dtype=torch.float32) * 0.05
+        aw_reshape = torch.tensor([32 * 32, hidden], dtype=torch.int64)
+        ab_down = torch.randn(2, 1, dtype=torch.float32) * 0.05
+        ab_up = torch.randn(32 * 32, 2, dtype=torch.float32) * 0.05
+        ab_reshape = torch.tensor([32 * 32], dtype=torch.int64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            base_path = tmp_dir / "base.safetensors"
+            lora_path = tmp_dir / "acc_bias_lora.safetensors"
+            out_path = tmp_dir / "baked_bias_lora.safetensors"
+            save_file(sd, str(base_path))
+            save_file(
+                {
+                    "diffusion_model.final_layer.video_out.lora_down.weight": vw_down,
+                    "diffusion_model.final_layer.video_out.lora_up.weight": vw_up,
+                    "diffusion_model.final_layer.video_out.reshape_weight": vw_reshape,
+                    "diffusion_model.final_layer.video_out.bias.lora_down.weight": vb_down,
+                    "diffusion_model.final_layer.video_out.bias.lora_up.weight": vb_up,
+                    "diffusion_model.final_layer.video_out.bias.reshape_weight": vb_reshape,
+                    "diffusion_model.final_layer.audio_out.lora_down.weight": aw_down,
+                    "diffusion_model.final_layer.audio_out.lora_up.weight": aw_up,
+                    "diffusion_model.final_layer.audio_out.reshape_weight": aw_reshape,
+                    "diffusion_model.final_layer.audio_out.bias.lora_down.weight": ab_down,
+                    "diffusion_model.final_layer.audio_out.bias.lora_up.weight": ab_up,
+                    "diffusion_model.final_layer.audio_out.bias.reshape_weight": ab_reshape,
+                },
+                str(lora_path),
+            )
+            dry_summary = baker.bake_checkpoint(
+                base_path, [lora_path], out_path, [1.0], device="cpu", dry_run=True
+            )
+            self.assertFalse(out_path.exists())
+            self.assertEqual(dry_summary.unmatched_keys, [])
+            self.assertEqual(
+                dry_summary.pdd_heads,
+                {"final_layer.video_out": 32, "final_layer.audio_out": 32},
+            )
+            baker.bake_checkpoint(base_path, [lora_path], out_path, [1.0], device="cpu")
+            with safe_open(str(out_path), framework="pt", device="cpu") as f:
+                got_vb = f.get_tensor("final_layer.video_out.bias")
+                got_ab = f.get_tensor("final_layer.audio_out.bias")
+                exp_vb = baker._zero_pad_to_shape(sd["final_layer.video_out.bias"], (32 * 96,)) + (
+                    (vb_up @ vb_down).reshape(-1)
+                )
+                exp_ab = baker._zero_pad_to_shape(sd["final_layer.audio_out.bias"], (32 * 32,)) + (
+                    (ab_up @ ab_down).reshape(-1)
+                )
+                torch.testing.assert_close(got_vb, exp_vb, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(got_ab, exp_ab, rtol=1e-5, atol=1e-5)
+
     def test_baked_pdd_detection_model_and_engine_pdd_heads(self):
         from forge_h3.native import detect, dit
         from forge_h3.native.transformer import MiniMaxH3Model
