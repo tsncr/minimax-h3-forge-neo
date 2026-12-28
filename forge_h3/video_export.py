@@ -15,7 +15,7 @@ from . import (
     video_save,
 )
 from . import upscale as upscale_module
-from .contracts import FPS, H3Error
+from .contracts import FPS, SAMPLE_RATE, H3Error
 from .media import export_video, stitch_videos
 from .native.veda import bridge as veda_bridge
 from .panel_args import embed_mp4_metadata, use_relative_paths
@@ -119,7 +119,8 @@ def video_target(p, seed):
 def _export_and_stitch_continuation(output, frames, audio, continuation, prev_video_path,
                                     prev_total_frames, infotext, cancelled, processed,
                                     end_video_path: str = "", end_total_frames: int = 0,
-                                    bridge_completed: bool = True, *, fps: int = FPS):
+                                    bridge_completed: bool = True, *, fps: int = FPS,
+                                    source_frames: int = 0):
     """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
     from modules import shared
 
@@ -132,6 +133,7 @@ def _export_and_stitch_continuation(output, frames, audio, continuation, prev_vi
         export_video_fn=export_video,
         stitch_videos_fn=stitch_videos,
         fps=fps,
+        source_frames=source_frames,
     )
 
 
@@ -197,9 +199,13 @@ def _finalize_continuation_checkpoints(
         else:
             last_prompt = p.prompt
         direction = (
-            extend.DIRECTION_BACKWARD
-            if (continuation.is_backward and cont_source is not None)
-            else extend.DIRECTION_FORWARD
+            extend.DIRECTION_LOOP
+            if continuation.is_loop
+            else (
+                extend.DIRECTION_BACKWARD
+                if (continuation.is_backward and cont_source is not None)
+                else extend.DIRECTION_FORWARD
+            )
         )
         saved_latent = extend.save_single_window_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
@@ -240,9 +246,15 @@ def _finalize_continuation_checkpoints(
                 combined_v = combined_a = None
                 combined_specs = []
             if combined_v is not None:
+                loop_anchor_only = bool(
+                    continuation.is_loop
+                    and cont_source is not None
+                    and cont_source.frames <= continuation.overlap_frames
+                )
                 if (
                     cont_source is not None
                     and continuation.stitch_previous
+                    and not loop_anchor_only
                     and (cont_source.width, cont_source.height) == (request.width, request.height)
                 ):
                     src_specs = extend.source_window_specs(cont_source)
@@ -316,7 +328,9 @@ def _write_video_sidecar(
                    references=request.references, infotext=info_text)
     if continuation is not None and continuation.active:
         sidecar["last_seed"] = last_seed
-        if bridge_completed:
+        if continuation.is_loop:
+            side_dir = extend.DIRECTION_LOOP
+        elif bridge_completed:
             side_dir = extend.DIRECTION_BRIDGE
         elif continuation.is_backward and cont_source is not None:
             side_dir = extend.DIRECTION_BACKWARD
@@ -457,6 +471,7 @@ def _write_video(p, processed, request, generation):
             cont_source is None
             and not continuation.is_backward
             and not continuation.is_bridge
+            and not continuation.is_loop
             and not has_post_upscale
         )
         cont_stream_kw = (
@@ -505,8 +520,16 @@ def _write_video(p, processed, request, generation):
         and end_source is not None
         and not (was_interrupted and completed_windows < expected_windows)
     )
+    loop_completed = bool(
+        continuation is not None
+        and continuation.is_loop
+        and cont_source is not None
+        and not (was_interrupted and completed_windows < expected_windows)
+    )
     if continuation is not None and continuation.is_bridge and not bridge_completed and was_interrupted:
         processed.comments += "H3 bridge interrupted before final window; exported partial progress without End clip.\n"
+    if continuation is not None and continuation.is_loop and cont_source is not None and not loop_completed and was_interrupted:
+        processed.comments += "H3 loop interrupted before final window; exported partial progress.\n"
 
     # When stopped cleanly between windows, finish exporting the already-completed windows instead of discarding them.
     export_cancelled = (lambda: False) if was_interrupted else (lambda: bool(shared.state.interrupted or shared.state.skipped))
@@ -536,8 +559,9 @@ def _write_video(p, processed, request, generation):
                 target, frames, audio, continuation, prev_video_path,
                 prev_total_frames, mp4_infotext, export_cancelled, processed,
                 end_video_path=end_video_path, end_total_frames=end_total_frames,
-                bridge_completed=bridge_completed,
+                bridge_completed=(bridge_completed or loop_completed),
                 fps=export_fps,
+                source_frames=int(cont_source.frames),
             )
         )
     elif streamed_video:
@@ -549,6 +573,19 @@ def _write_video(p, processed, request, generation):
     else:
         export_frames = frames
         export_audio = audio
+        if (
+            continuation is not None
+            and continuation.is_loop
+            and cont_source is None
+            and export_frames is not None
+            and len(export_frames) > fps_mult
+        ):
+            export_frames = export_frames[:-fps_mult]
+            if export_audio is not None:
+                drop_samples = round(1.0 / FPS * SAMPLE_RATE)
+                if export_audio.shape[1] > drop_samples:
+                    export_audio = export_audio[:, :-drop_samples]
+            processed.comments += "H3 seamless frame loop: trimmed duplicate final frame.\n"
         output = export_video(export_frames, export_audio, target,
                               ffmpeg=ffmpeg, infotext=mp4_infotext, cancelled=export_cancelled,
                               fps=export_fps)

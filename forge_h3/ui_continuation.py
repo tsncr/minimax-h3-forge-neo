@@ -10,7 +10,8 @@ from .contracts import GENERATED_SOUNDTRACK, STILL_VARIANTS, H3Error
 TRIM_MODE_FIRST = "Keep first half"
 TRIM_MODE_SECOND = "Keep second half (front-trim)"
 TRIM_MODE_EXCISE = "Excise middle (Bridge splice)"
-TRIM_MODES = (TRIM_MODE_FIRST, TRIM_MODE_SECOND, TRIM_MODE_EXCISE)
+TRIM_MODE_MIDDLE = "Keep middle (extract slice)"
+TRIM_MODES = (TRIM_MODE_FIRST, TRIM_MODE_SECOND, TRIM_MODE_EXCISE, TRIM_MODE_MIDDLE)
 
 
 class ContinuationFields:
@@ -30,7 +31,7 @@ class ContinuationFields:
                     elem_classes=["h3-seg"],
                 )
                 self.end_mode = gr.Radio(
-                    list(extend.ANCHOR_CHOICES),
+                    list(extend.END_ANCHOR_CHOICES),
                     value=extend.ANCHOR_NONE,
                     label="End anchor",
                     elem_id=f"{self.tab}_h3_end_mode",
@@ -189,7 +190,8 @@ class ContinuationFields:
                               elem_id=f"{self.tab}_h3_trim_acc"):
                 gr.Markdown(
                     "Trim or splice a `.h3cont` or `.h3full` latent on H3's causal `17k + 5` frame grid "
-                    "(keep first half, front-trim a bad start, or excise a bad middle for 1-click Bridge). "
+                    "(keep first half, front-trim a bad start, excise a bad middle for 1-click Bridge, "
+                    "or extract a middle slice for `[Shot X]` bridging / seamless looping). "
                     "Companion MP4s are trimmed to match when present so stitching stays aligned."
                 )
                 self.trim_source = gr.File(
@@ -316,6 +318,13 @@ class ContinuationFields:
                     )
                     self.trim_load_end_btn.do_not_save_to_config = True
                     start_hidden(self.trim_load_end_btn)
+                    self.trim_loop_btn = gr.Button(
+                        "Trim & Load into Loop",
+                        variant="secondary",
+                        interactive=False,
+                        elem_id=f"{self.tab}_h3_trim_loop",
+                    )
+                    self.trim_loop_btn.do_not_save_to_config = True
                     self.trim_bridge_btn = gr.Button(
                         "Excise & Load into Bridge",
                         variant="primary",
@@ -547,6 +556,8 @@ class ContinuationFields:
                 return extend.FILMSTRIP_MODE_SECOND
             if mode == TRIM_MODE_EXCISE:
                 return extend.FILMSTRIP_MODE_EXCISE
+            if mode == TRIM_MODE_MIDDLE:
+                return extend.FILMSTRIP_MODE_MIDDLE
             return extend.FILMSTRIP_MODE_FIRST
 
         def _trim_filmstrip_label(mode: str) -> str:
@@ -554,10 +565,16 @@ class ContinuationFields:
                 return "Cut-point filmstrip (17·m grid)"
             if mode == TRIM_MODE_EXCISE:
                 return "Cut-point filmstrip (17k+5 / 17·m grid)"
+            if mode == TRIM_MODE_MIDDLE:
+                return "Slice filmstrip (start 17·m, end 17k+5)"
             return "Cut-point filmstrip (17k+5 grid)"
 
         def _trim_save_label(mode: str) -> str:
-            return "Excise & Save (L+R)" if mode == TRIM_MODE_EXCISE else "Trim & Save"
+            if mode == TRIM_MODE_EXCISE:
+                return "Excise & Save (L+R)"
+            if mode == TRIM_MODE_MIDDLE:
+                return "Extract & Save"
+            return "Trim & Save"
 
         def _trim_selection_valid(total_frames: int, mode: str, keep: int, end_start: int) -> bool:
             valid_left = extend.valid_trim_frame_counts(total_frames)
@@ -568,6 +585,16 @@ class ContinuationFields:
                 return end_start in valid_right
             if mode == TRIM_MODE_EXCISE:
                 return keep in valid_left and end_start in valid_right and end_start > keep
+            if mode == TRIM_MODE_MIDDLE:
+                valid_starts = extend.valid_middle_slice_starts(total_frames)
+                valid_ends = extend.valid_middle_slice_ends(total_frames)
+                return (
+                    keep in valid_starts
+                    and end_start in valid_ends
+                    and end_start > keep
+                    and (end_start - keep - 5) % 17 == 0
+                    and (keep, end_start) != (0, total_frames)
+                )
             return False
 
         def _trim_filmstrip(file_obj, mode: str, keep: int | None = None, end_start: int | None = None):
@@ -596,7 +623,8 @@ class ContinuationFields:
             is_first = mode == TRIM_MODE_FIRST
             is_second = mode == TRIM_MODE_SECOND
             is_excise = mode == TRIM_MODE_EXCISE
-            return is_first, is_second, is_excise
+            is_middle = mode == TRIM_MODE_MIDDLE
+            return is_first, is_second, is_excise, is_middle
 
         def _default_trim_values(valid_left: list[int], valid_right: list[int]) -> tuple[int, int]:
             default_left = valid_left[len(valid_left) // 2] if valid_left else extend.MIN_TRIM_FRAMES
@@ -614,6 +642,19 @@ class ContinuationFields:
                 after = [r for r in valid_right if r > left_f]
                 if after:
                     return left_f, after[0]
+            return None
+
+        def _default_middle_pair(total_frames: int, valid_starts: list[int], valid_ends: list[int]) -> tuple[int, int] | None:
+            if not valid_starts or not valid_ends:
+                return None
+            nonzero_starts = [s for s in valid_starts if s > 0 and s + 22 <= total_frames]
+            pick_start = nonzero_starts[len(nonzero_starts) // 3] if nonzero_starts else valid_starts[0]
+            if pick_start + 22 in valid_ends and (pick_start, pick_start + 22) != (0, total_frames):
+                return pick_start, pick_start + 22
+            for s in valid_starts:
+                after = [e for e in valid_ends if e > s and (e - s - 5) % 17 == 0 and (s, e) != (0, total_frames)]
+                if after:
+                    return s, after[0]
             return None
 
         def _clamp_choice(raw_val, valid: list[int], fallback: int) -> int:
@@ -647,6 +688,16 @@ class ContinuationFields:
                     f"{src_info} → Left **{keep}f** + Right **{right_len}f** "
                     f"(excise **[{keep}, {end_start})**, {gap}f / {gap / 24.0:.2f} s)"
                 )
+            if mode == TRIM_MODE_MIDDLE:
+                if end_start <= keep:
+                    return (
+                        f"⚠️ {src_info} — Slice end (**{end_start}f**) must be greater than "
+                        f"slice start (**{keep}f**)."
+                    )
+                if keep == 0 and end_start == summary.frames:
+                    return f"⚠️ {src_info} — Slice **[0, {summary.frames})** matches the full latent; choose a narrower range."
+                span = end_start - keep
+                return f"{src_info} → extract slice **[{keep}, {end_start})** (**{span}f** / {span / 24.0:.2f} s)"
             return f"{src_info} → keeping first **{keep}f** ({keep / 24.0:.2f} s)"
 
         _FILMSTRIP_MISSING_HINT = "\n\n*Filmstrip preview unavailable (needs companion MP4 + ffmpeg or TAEH3).*"
@@ -660,20 +711,28 @@ class ContinuationFields:
             refresh_filmstrip: bool = False,
         ):
             mode = _norm_trim_mode(mode_val)
-            is_first, is_second, is_excise = _trim_visibility(mode)
-            show_left_ctrl = is_first or is_excise
-            show_right_ctrl = is_second or is_excise
-            left_label = "Keep left up to frame N (17k+5)" if is_excise else "Keep first N frames (H3 17k+5 grid)"
-            right_label = (
-                "Resume right from frame N (17·m)"
-                if is_excise
-                else "Keep tail starting at frame N (17·m)"
+            is_first, is_second, is_excise, is_middle = _trim_visibility(mode)
+            show_left_ctrl = is_first or is_excise or is_middle
+            show_right_ctrl = is_second or is_excise or is_middle
+            left_label = (
+                "Slice start frame (17·m)"
+                if is_middle
+                else ("Keep left up to frame N (17k+5)" if is_excise else "Keep first N frames (H3 17k+5 grid)")
             )
-            left_prev_label = "Left cutoff frame (last kept left frame)" if is_excise else "Cutoff frame (last kept frame)"
+            right_label = (
+                "Slice end frame (17k+5)"
+                if is_middle
+                else ("Resume right from frame N (17·m)" if is_excise else "Keep tail starting at frame N (17·m)")
+            )
+            left_prev_label = (
+                "Slice start frame (first kept)"
+                if is_middle
+                else ("Left cutoff frame (last kept left frame)" if is_excise else "Cutoff frame (last kept frame)")
+            )
             right_prev_label = (
-                "Resume frame (first kept tail frame)"
-                if is_excise
-                else "First kept tail frame"
+                "Slice end frame (last kept)"
+                if is_middle
+                else ("Resume frame (first kept tail frame)" if is_excise else "First kept tail frame")
             )
             film_label = _trim_filmstrip_label(mode)
             save_label = _trim_save_label(mode)
@@ -691,8 +750,8 @@ class ContinuationFields:
                     gr.update(value=None, visible=False, label=left_prev_label),
                     gr.update(value=None, visible=False, label=right_prev_label),
                     gr.update(value=save_label, visible=True, interactive=False),
-                    gr.update(visible=is_first or is_second, interactive=False),
-                    gr.update(visible=is_second, interactive=False),
+                    gr.update(visible=is_first or is_second or is_middle, interactive=False),
+                    gr.update(visible=is_second or is_middle, interactive=False),
                     gr.update(visible=is_excise, interactive=False),
                     gr.update(value=msg, visible=show_status),
                 )
@@ -704,14 +763,25 @@ class ContinuationFields:
             except H3Error as exc:
                 return _empty_or_err(f"⚠️ {exc}", True)
 
-            valid_left = extend.valid_trim_frame_counts(summary.frames)
-            valid_right = extend.valid_front_trim_starts(summary.frames)
+            if is_middle:
+                valid_left = extend.valid_middle_slice_starts(summary.frames)
+                valid_right = extend.valid_middle_slice_ends(summary.frames)
+            else:
+                valid_left = extend.valid_trim_frame_counts(summary.frames)
+                valid_right = extend.valid_front_trim_starts(summary.frames)
             default_left, default_right = _default_trim_values(valid_left, valid_right)
             excise_short = False
+            middle_short = False
             if is_excise:
                 pair = _default_excise_pair(valid_left, valid_right)
                 if pair is None:
                     excise_short = True
+                else:
+                    default_left, default_right = pair
+            elif is_middle:
+                pair = _default_middle_pair(summary.frames, valid_left, valid_right)
+                if pair is None:
+                    middle_short = True
                 else:
                     default_left, default_right = pair
 
@@ -726,14 +796,26 @@ class ContinuationFields:
                         end_start = after[0]
                     else:
                         keep, end_start = default_left, default_right
+            elif is_middle and not middle_short:
+                if keep_val is None and end_val is None:
+                    keep, end_start = default_left, default_right
+                elif end_start <= keep or (keep == 0 and end_start == summary.frames):
+                    after = [
+                        r for r in valid_right
+                        if r > keep and (r - keep - 5) % 17 == 0 and (keep, r) != (0, summary.frames)
+                    ]
+                    if after:
+                        end_start = after[0]
+                    else:
+                        keep, end_start = default_left, default_right
 
             film_unavailable = False
             if refresh_filmstrip:
                 sheet = _trim_filmstrip(
                     file_obj,
                     mode,
-                    keep=keep if show_left_ctrl and valid_left and not excise_short else None,
-                    end_start=end_start if show_right_ctrl and valid_right and not excise_short else None,
+                    keep=keep if show_left_ctrl and valid_left and not excise_short and not middle_short else None,
+                    end_start=end_start if show_right_ctrl and valid_right and not excise_short and not middle_short else None,
                 )
                 film_update = gr.update(value=sheet, visible=sheet is not None, label=film_label)
                 film_unavailable = sheet is None
@@ -754,6 +836,11 @@ class ContinuationFields:
                     gr.update(visible=True, interactive=False),
                     gr.update(value=short_msg, visible=True),
                 )
+            if is_middle and middle_short:
+                short_msg = f"Already minimum length ({summary.frames}f) — nothing to extract."
+                if film_unavailable:
+                    short_msg += _FILMSTRIP_MISSING_HINT
+                return _empty_or_err(short_msg, True)
 
             if is_first and not valid_left:
                 short_msg = f"Already minimum length ({summary.frames}f) — nothing to trim."
@@ -793,8 +880,10 @@ class ContinuationFields:
                 else gr.update(interactive=False, visible=show_right_ctrl, label=right_label)
             )
 
-            left_img = _trim_preview_at(file_obj, max(0, keep - 1)) if show_left_ctrl else None
-            right_img = _trim_preview_at(file_obj, max(0, end_start)) if show_right_ctrl else None
+            left_preview_idx = max(0, keep) if is_middle else max(0, keep - 1)
+            right_preview_idx = max(0, end_start - 1) if is_middle else max(0, end_start)
+            left_img = _trim_preview_at(file_obj, left_preview_idx) if show_left_ctrl else None
+            right_img = _trim_preview_at(file_obj, right_preview_idx) if show_right_ctrl else None
             can_act = _trim_selection_valid(summary.frames, mode, keep, end_start)
             msg = _trim_status_msg(summary, mode, keep, end_start)
             if film_unavailable:
@@ -806,8 +895,8 @@ class ContinuationFields:
                 gr.update(value=left_img, visible=left_img is not None, label=left_prev_label),
                 gr.update(value=right_img, visible=right_img is not None, label=right_prev_label),
                 gr.update(value=save_label, visible=True, interactive=can_act),
-                gr.update(visible=is_first or is_second, interactive=can_act),
-                gr.update(visible=is_second, interactive=can_act),
+                gr.update(visible=is_first or is_second or is_middle, interactive=can_act),
+                gr.update(visible=is_second or is_middle, interactive=can_act),
                 gr.update(visible=is_excise, interactive=can_act),
                 gr.update(value=msg, visible=True),
             )
@@ -853,21 +942,23 @@ class ContinuationFields:
                     gr.update(interactive=False),
                     gr.update(),
                 )
-            is_first, is_second, is_excise = _trim_visibility(mode)
+            is_first, is_second, is_excise, is_middle = _trim_visibility(mode)
             can_act = _trim_selection_valid(summary.frames, mode, keep, end_start)
             cached_sheet = _trim_filmstrip_cached(
                 file_obj,
                 mode,
-                keep=keep if (is_first or is_excise) else None,
-                end_start=end_start if (is_second or is_excise) else None,
+                keep=keep if (is_first or is_excise or is_middle) else None,
+                end_start=end_start if (is_second or is_excise or is_middle) else None,
             )
             film_update = (
                 gr.update(value=cached_sheet, visible=True, label=_trim_filmstrip_label(mode))
                 if cached_sheet is not None
                 else gr.update()
             )
-            left_img = _trim_preview_at(file_obj, max(0, keep - 1)) if (is_first or is_excise) else None
-            right_img = _trim_preview_at(file_obj, max(0, end_start)) if (is_second or is_excise) else None
+            left_preview_idx = max(0, keep) if is_middle else max(0, keep - 1)
+            right_preview_idx = max(0, end_start - 1) if is_middle else max(0, end_start)
+            left_img = _trim_preview_at(file_obj, left_preview_idx) if (is_first or is_excise or is_middle) else None
+            right_img = _trim_preview_at(file_obj, right_preview_idx) if (is_second or is_excise or is_middle) else None
             msg = _trim_status_msg(summary, mode, keep, end_start)
             return (
                 film_update,
@@ -887,6 +978,11 @@ class ContinuationFields:
             if mode == TRIM_MODE_SECOND:
                 saved_ckpt, saved_mp4 = extend.trim_checkpoint_tail(
                     file_obj, int(end_frame), allowed_roots=roots, ffmpeg=ffmpeg, clip_name=active_clip_name
+                )
+            elif mode == TRIM_MODE_MIDDLE:
+                saved_ckpt, saved_mp4 = extend.extract_checkpoint_middle(
+                    file_obj, int(keep_frames), int(end_frame),
+                    allowed_roots=roots, ffmpeg=ffmpeg, clip_name=active_clip_name,
                 )
             else:
                 saved_ckpt, saved_mp4 = extend.trim_checkpoint(
@@ -1056,12 +1152,43 @@ class ContinuationFields:
             queue=False,
         )
 
+        def on_trim_loop(file_obj, mode_val, keep_frames, end_frame):
+            try:
+                saved_ckpt, msg = _do_trim_single(file_obj, mode_val, keep_frames, end_frame)
+                return (
+                    gr.update(value=f"✅ {msg} — loaded into Loop (Start latent → Loop).", visible=True),
+                    gr.update(value=extend.ANCHOR_LATENT),
+                    saved_ckpt,
+                    gr.update(value=extend.ANCHOR_LOOP),
+                )
+            except (H3Error, TypeError, ValueError) as exc:
+                return (
+                    gr.update(value=f"⚠️ {exc}", visible=True),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        def on_trim_loop_btn_sync(file_obj, mode_val, keep_frames, end_frame):
+            mode = _norm_trim_mode(mode_val)
+            show = mode != TRIM_MODE_EXCISE
+            if not show or not extend.extract_file_path(file_obj):
+                return gr.update(visible=show, interactive=False)
+            try:
+                summary = extend.inspect_checkpoint(file_obj)
+                can_act = _trim_selection_valid(summary.frames, mode, int(keep_frames), int(end_frame))
+            except (H3Error, TypeError, ValueError):
+                can_act = False
+            return gr.update(visible=show, interactive=can_act)
+
         def on_trim_video_reset():
             return gr.update(value=None, visible=False)
 
         def on_trim_mode_play_labels(mode_val):
             mode = _norm_trim_mode(mode_val)
-            around_label = "▶ Selection ±3s" if mode == TRIM_MODE_EXCISE else "▶ Across cut (±3s)"
+            around_label = (
+                "▶ Selection ±3s" if mode in (TRIM_MODE_EXCISE, TRIM_MODE_MIDDLE) else "▶ Across cut (±3s)"
+            )
             return gr.update(value=around_label), gr.update(value=None, visible=False)
 
         def _make_trim_play_handler(clip_kind: str):
@@ -1099,6 +1226,11 @@ class ContinuationFields:
                             markers.append(f"left cut @ {keep}f ({keep / 24.0:.2f}s)")
                         if s <= end_start <= e:
                             markers.append(f"right resume @ {end_start}f ({end_start / 24.0:.2f}s)")
+                    elif mode == TRIM_MODE_MIDDLE:
+                        if s <= keep <= e:
+                            markers.append(f"start @ {keep}f ({keep / 24.0:.2f}s)")
+                        if s <= end_start <= e:
+                            markers.append(f"end @ {end_start}f ({end_start / 24.0:.2f}s)")
                     msg = f"▶ **{desc}**: frames **{s}–{e}** ({s / 24.0:.2f}–{e / 24.0:.2f} s)"
                     if markers:
                         msg += f" · {', '.join(markers)}"
@@ -1148,6 +1280,20 @@ class ContinuationFields:
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return gr.update(value=f"⚠️ {exc}", visible=True)
 
+        self.trim_loop_btn.click(
+            on_trim_loop,
+            inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+            outputs=[self.trim_status, self.start_mode, self.cont_from, self.end_mode],
+            queue=False,
+        )
+        for _comp in (self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame):
+            _comp.change(
+                on_trim_loop_btn_sync,
+                inputs=[self.trim_source, self.trim_mode, self.trim_frames, self.trim_end_frame],
+                outputs=[self.trim_loop_btn],
+                queue=False,
+                show_progress=False,
+            )
         self.trim_source.change(
             on_trim_video_reset,
             inputs=[],

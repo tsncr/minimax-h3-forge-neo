@@ -135,6 +135,30 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
         else:
             state.continuation.tail = [start_tail]
             state.continuation.end_head = end_head
+    elif continuation.is_loop and continuation.continue_from:
+        source = extend.load_checkpoint(continuation.continue_from)
+        _check_checkpoint_size(source, request, "Loop source latent", verb="loop")
+        if continuation.stitch_previous and source.frames > continuation.overlap_frames:
+            src_audio = source.audio_latent is not None
+            if src_audio != bool(request.include_audio):
+                expected = "on" if src_audio else "off"
+                raise H3Error(
+                    f"Cannot stitch Loop clip: source latent is {'with audio' if src_audio else 'silent'}, "
+                    f"so turn 'Include generated audio' {expected} (or uncheck 'Stitch with previous MP4')."
+                )
+        sv, sa = source.video_latent, source.audio_latent
+        if continuation.auto_trim_frozen_tail and source.frames > continuation.overlap_frames:
+            sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "loop source")
+        start_tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
+        end_head = extend.slice_head(sv, sa, continuation.overlap_frames, end_frames)
+        state.continuation.source = source
+        state.continuation.end_source = None
+        if effective_windows == 1:
+            state.continuation.tail = [start_tail, end_head]
+            state.continuation.end_head = None
+        else:
+            state.continuation.tail = [start_tail]
+            state.continuation.end_head = end_head
     elif continuation.continue_from:
         source = extend.load_checkpoint(continuation.continue_from)
         _check_checkpoint_size(source, request, "Continuation latent")
@@ -647,18 +671,18 @@ def run_continuation_windows(
                 tail_guide = extend.slice_tail(src_v, src_a, continuation.overlap_frames)
                 guide_latents = (
                     [tail_guide, deferred_end_head]
-                    if (continuation.is_bridge and is_last and deferred_end_head is not None)
+                    if ((continuation.is_bridge or continuation.is_loop) and is_last and deferred_end_head is not None)
                     else tail_guide
                 )
                 engine.first_frame = None
                 engine.last_frame = deferred_last if is_last else None
             vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
             vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
-            if continuation.pin_end_overlap and vh_draft is None:
+            if (continuation.pin_end_overlap or continuation.is_loop) and vh_draft is None:
                 if is_backward:
                     win_pin_end_guide = guide_latents
                     guide_latents = None
-                elif continuation.is_bridge and is_last and deferred_end_head is not None:
+                elif (continuation.is_bridge or continuation.is_loop) and is_last and deferred_end_head is not None:
                     win_pin_end_guide = deferred_end_head
                     guide_latents = [tail_guide]
             # Clear any Window 1 Guide so it does not re-pin over subsequent continuation overlaps.
@@ -726,7 +750,11 @@ def run_continuation_windows(
                 is_img2img, orig_args, orig_kwargs, p_win, win_noise, cur_c, cur_uc
             )
 
-            direction_tag = " bridge" if continuation.is_bridge else (" backward" if is_backward else "")
+            direction_tag = (
+                " loop"
+                if continuation.is_loop
+                else (" bridge" if continuation.is_bridge else (" backward" if is_backward else ""))
+            )
             print(f"[MiniMax H3] Continuation{direction_tag} window {idx + 1}/{continuation.windows}: "
                   f"seed {win_seed}, overlap {continuation.overlap_frames}f")
             from .native import oom_recovery
@@ -907,7 +935,7 @@ def run_continuation_windows(
                 )
                 trailing_ov = (
                     continuation.overlap_frames
-                    if (continuation.is_bridge and is_last and deferred_end_head is not None)
+                    if ((continuation.is_bridge or continuation.is_loop) and is_last and deferred_end_head is not None)
                     else 0
                 )
                 last_running_total = prev_total_frames + max(
@@ -1172,7 +1200,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                                    end_video_path: str = "", end_total_frames: int = 0,
                                    bridge_completed: bool = True, *,
                                    ffmpeg: str, export_video_fn, stitch_videos_fn,
-                                   fps: int = FPS):
+                                   fps: int = FPS, source_frames: int = 0):
     """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
     out_fps = max(1, int(fps or FPS))
     mult = max(1, out_fps // FPS)
@@ -1183,8 +1211,71 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
     blend_v = blend * mult
     overlap_samples = extend.overlap_audio_samples(overlap)
     blend_samples = round(blend / FPS * SAMPLE_RATE)
+    is_loop = bool(continuation.is_loop and bridge_completed)
     is_bridge = bool(continuation.is_bridge and bridge_completed)
     is_backward = continuation.is_backward
+
+    if is_loop:
+        if 0 < int(source_frames) <= overlap:
+            if len(frames) <= overlap_v:
+                raise H3Error("Loop generation is too short to trim the trailing overlap.")
+            export_frames = frames[:-overlap_v]
+            export_audio = None
+            if audio is not None:
+                if audio.shape[1] <= overlap_samples:
+                    raise H3Error("Loop audio is too short to trim the trailing overlap.")
+                export_audio = audio[:, :-overlap_samples]
+            output_path = export_video_fn(
+                export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
+            )
+            total_frames = len(export_frames) // mult
+            processed.comments += f"H3 seamless latent loop saved to {output_path} ({total_frames}f)\n"
+            return output_path, output_path, export_frames, export_audio, total_frames, ""
+        export_frames, export_audio = _slice_bridge_segment(frames, audio, overlap_v, overlap_samples)
+        output_path = export_video_fn(
+            export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
+        )
+        final_video_path = output_path
+        export_base_frames = len(export_frames) // mult
+        total_frames = export_base_frames
+        stitched_prev = ""
+        if continuation.stitch_previous and prev_video_path:
+            loop_target = Path(output_path).with_name(Path(output_path).stem + "-loop.mp4")
+            b = blend if _can_xfade(prev_total_frames, export_base_frames, blend) else 0
+            if b > 0:
+                b_v = b * mult
+                b_samples = round(b / FPS * SAMPLE_RATE)
+                blend_frames = frames[overlap_v - b_v : len(frames) - overlap_v]
+                blend_audio = None
+                if audio is not None:
+                    if audio.shape[1] <= overlap_samples - b_samples + overlap_samples:
+                        raise H3Error("Loop audio is too short to crossfade across the overlap seam.")
+                    blend_audio = audio[:, overlap_samples - b_samples : audio.shape[1] - overlap_samples]
+                blend_tmp = _temp_sibling(output_path, "blend")
+                try:
+                    export_video_fn(
+                        blend_frames, blend_audio, blend_tmp,
+                        ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                    )
+                    final_video_path = stitch_videos_fn(
+                        prev_video_path, blend_tmp, loop_target,
+                        crossfade_frames=b, first_frames=prev_total_frames,
+                        ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                    )
+                finally:
+                    unlink_quiet(blend_tmp)
+            else:
+                final_video_path = stitch_videos_fn(
+                    prev_video_path, output_path, loop_target,
+                    crossfade_frames=0, first_frames=prev_total_frames,
+                    ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                )
+                if blend > 0:
+                    processed.comments += "H3 loop stitch skipped crossfade (segment too short); used clean cut.\n"
+            total_frames = prev_total_frames + export_base_frames
+            stitched_prev = prev_video_path
+            processed.comments += f"H3 stitched seamless loop saved to {final_video_path} ({total_frames}f)\n"
+        return output_path, final_video_path, export_frames, export_audio, total_frames, stitched_prev
 
     if is_bridge:
         export_frames, export_audio = _slice_bridge_segment(frames, audio, overlap_v, overlap_samples)

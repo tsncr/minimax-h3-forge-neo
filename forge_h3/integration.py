@@ -541,6 +541,24 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
             p, p.width, p.height, None if still else chosen,
             scale=None if (still or chosen is None) else last_frame_scale,
         )
+        frame_loop = bool(
+            not still
+            and not image_model
+            and mode == "fl2va"
+            and continuation is not None
+            and continuation.is_loop
+            and not continuation.continue_from
+        )
+        if frame_loop:
+            if not is_img2img and first is not None:
+                last = first
+            elif is_img2img and getattr(p, "init_images", None):
+                init_img = p.init_images[0]
+                if init_img is not None:
+                    last = keyframes.last_frame(
+                        p, p.width, p.height, init_img,
+                        scale=(first_frame_scale or last_frame_scale or keyframes.FRAME_SCALE_CROP),
+                    )
     ensure_run_state(p).media.first_frame = first
     request = GenerationRequest(width=p.width, height=p.height, frames=p.batch_size, output=output, include_audio=include_audio,
                                 first_frame=(is_img2img or first is not None) and mode == "fl2va", last_frame=last is not None,
@@ -946,15 +964,22 @@ def before_sampling(p, noise):
             and continuation is not None
             and continuation.is_bridge
         )
+        pin_start_guide = None
+        is_latent_loop = bool(continuation is not None and continuation.is_loop and continuation.continue_from)
         pin_end_active = bool(
             continuation is not None
-            and getattr(continuation, "pin_end_overlap", False)
+            and (getattr(continuation, "pin_end_overlap", False) or is_latent_loop)
             and request.output == "Video"
             and not bridge_bg_will_run
         )
         if pin_end_active:
             cont_tail = ensure_run_state(p).continuation.tail
-            if continuation.is_backward and isinstance(cont_tail, dict):
+            if is_latent_loop and isinstance(cont_tail, list) and len(cont_tail) == 2:
+                pin_start_guide = cont_tail[0]
+                pin_end_guide = cont_tail[1]
+                if hasattr(engine, "set_guide_latents"):
+                    engine.set_guide_latents(None)
+            elif continuation.is_backward and isinstance(cont_tail, dict):
                 pin_end_guide = cont_tail
                 if hasattr(engine, "set_guide_latents"):
                     engine.set_guide_latents(None)
@@ -964,7 +989,7 @@ def before_sampling(p, noise):
                     engine.set_guide_latents([cont_tail[0]])
         shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
         if pin_end_guide is not None and not ensure_run_state(p).spot_repair.bridge_bg_pinned:
-            apply_end_overlap_pin(p, engine, continuation, pin_end_guide)
+            apply_end_overlap_pin(p, engine, continuation, pin_end_guide, start_guide=pin_start_guide)
         if (continuation is not None and continuation.windows > 1) or desmear_active:
             _capture_continuation_sample(p)
         if desmear_active:

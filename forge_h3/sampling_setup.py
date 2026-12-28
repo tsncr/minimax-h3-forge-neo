@@ -123,14 +123,15 @@ def _apply_bridge_bg_lock(p, engine, job, continuation) -> None:
     p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(job)
 
 
-def apply_end_overlap_pin(p, engine, continuation, end_guide) -> bool:
-    """Pin an End latent's overlap directly into [-ov_lat:] (and optional audio [-ov_at:]).
+def apply_end_overlap_pin(p, engine, continuation, end_guide, *, start_guide=None) -> bool:
+    """Pin an End latent's overlap into [-ov_lat:] (and optional Start overlap into [:ov_lat]).
 
     Auto-defers whenever Spot-Repair Studio's `bridge_bg_lock` is already active.
     """
     import torch
 
-    if continuation is None or not getattr(continuation, "pin_end_overlap", False) or end_guide is None:
+    is_loop = bool(getattr(continuation, "is_loop", False))
+    if continuation is None or not (getattr(continuation, "pin_end_overlap", False) or is_loop) or end_guide is None:
         return False
     state = ensure_run_state(p)
     if state.spot_repair.bridge_bg_pinned:
@@ -139,29 +140,51 @@ def apply_end_overlap_pin(p, engine, continuation, end_guide) -> bool:
     end_v = end_guide.get("latent") if isinstance(end_guide, dict) else None
     if generation is None or end_v is None:
         return False
-    if end_v.shape[3:] != generation.shapes.video[3:] or int(end_v.shape[2]) >= int(generation.shapes.video[2]):
-        return False
     tgt_t = int(generation.shapes.video[2])
-    ov_lat = int(end_v.shape[2])
+    end_ov = int(end_v.shape[2])
+    if end_v.shape[3:] != generation.shapes.video[3:] or end_ov <= 0 or end_ov >= tgt_t:
+        return False
+    start_v = start_guide.get("latent") if isinstance(start_guide, dict) else None
+    start_ov = 0
+    if start_v is not None:
+        start_ov = int(start_v.shape[2])
+        if start_v.shape[3:] != generation.shapes.video[3:] or start_ov <= 0 or start_ov + end_ov >= tgt_t:
+            return False
     h, w = int(generation.shapes.video[3]), int(generation.shapes.video[4])
     pinned_v = torch.zeros(generation.shapes.video, dtype=torch.float32)
-    pinned_v[:, :, -ov_lat:] = end_v.detach().cpu().float()
+    pinned_v[:, :, -end_ov:] = end_v.detach().cpu().float()
     mask_v = torch.ones((1, 1, tgt_t, h, w), dtype=torch.float32)
-    mask_v[:, :, -ov_lat:] = 0.0
+    mask_v[:, :, -end_ov:] = 0.0
+    if start_v is not None and start_ov > 0:
+        pinned_v[:, :, :start_ov] = start_v.detach().cpu().float()
+        mask_v[:, :, :start_ov] = 0.0
     generation.pinned_video = pinned_v
     generation.video_denoise_mask = mask_v
     end_a = end_guide.get("audio_latent")
-    if end_a is not None and generation.shapes.audio[-1] > 0:
-        end_a_cpu = end_a.detach().cpu().float()
-        ov_at = min(int(end_a_cpu.shape[-1]), int(generation.shapes.audio[-1]) - 1)
-        if ov_at > 0:
-            pinned_a = torch.zeros(generation.shapes.audio, dtype=torch.float32)
-            pinned_a[..., -ov_at:] = end_a_cpu[..., :ov_at]
-            mask_a = torch.ones(
-                (1, 1, generation.shapes.audio[2], generation.shapes.audio[3]),
-                dtype=torch.float32,
-            )
-            mask_a[..., -ov_at:] = 0.0
+    start_a = start_guide.get("audio_latent") if isinstance(start_guide, dict) else None
+    total_a = int(generation.shapes.audio[-1])
+    if total_a > 0 and (end_a is not None or start_a is not None):
+        pinned_a = torch.zeros(generation.shapes.audio, dtype=torch.float32)
+        mask_a = torch.ones(
+            (1, 1, generation.shapes.audio[2], generation.shapes.audio[3]),
+            dtype=torch.float32,
+        )
+        end_at = 0
+        if end_a is not None:
+            end_a_cpu = end_a.detach().cpu().float()
+            end_at = min(int(end_a_cpu.shape[-1]), total_a - 1)
+            if end_at > 0:
+                pinned_a[..., -end_at:] = end_a_cpu[..., :end_at]
+                mask_a[..., -end_at:] = 0.0
+        start_at = 0
+        if start_a is not None:
+            start_a_cpu = start_a.detach().cpu().float()
+            max_start_at = max(0, total_a - end_at - 1)
+            start_at = min(int(start_a_cpu.shape[-1]), max_start_at)
+            if start_at > 0:
+                pinned_a[..., :start_at] = start_a_cpu[..., -start_at:]
+                mask_a[..., :start_at] = 0.0
+        if end_at > 0 or start_at > 0:
             generation.pinned_audio = pinned_a
             generation.audio_denoise_mask = mask_a
     state.continuation.end_overlap_pinned = True

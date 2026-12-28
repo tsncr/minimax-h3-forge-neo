@@ -50,11 +50,14 @@ OVERLAP_CHOICES = (5, 22, 39, 56)
 DIRECTION_FORWARD = "Forward"
 DIRECTION_BACKWARD = "Backward"
 DIRECTION_BRIDGE = "Bridge"
-DIRECTION_CHOICES = (DIRECTION_FORWARD, DIRECTION_BACKWARD, DIRECTION_BRIDGE)
+DIRECTION_LOOP = "Loop"
+DIRECTION_CHOICES = (DIRECTION_FORWARD, DIRECTION_BACKWARD, DIRECTION_BRIDGE, DIRECTION_LOOP)
 ANCHOR_NONE = "None"
 ANCHOR_FRAME = "Frame"
 ANCHOR_LATENT = "Latent"
+ANCHOR_LOOP = "Loop"
 ANCHOR_CHOICES = (ANCHOR_NONE, ANCHOR_FRAME, ANCHOR_LATENT)
+END_ANCHOR_CHOICES = (ANCHOR_NONE, ANCHOR_FRAME, ANCHOR_LATENT, ANCHOR_LOOP)
 PROMPT_SEPARATOR = re.compile(r"^\s*---+\s*$", re.MULTILINE)
 VIDEO_CHANNELS = 24
 AUDIO_CHANNELS = 32
@@ -65,7 +68,7 @@ LATENT_END_INFOTEXT = "H3 Continuation end latent"
 
 
 def parse_anchor_mode(value) -> str:
-    """Normalize an anchor selector to 'None', 'Frame', or 'Latent'."""
+    """Normalize an anchor selector to 'None', 'Frame', 'Latent', or 'Loop'."""
     if value is None or value == "":
         return ANCHOR_NONE
     raw = str(value).strip().lower()
@@ -75,11 +78,13 @@ def parse_anchor_mode(value) -> str:
         return ANCHOR_FRAME
     if raw == "latent":
         return ANCHOR_LATENT
-    raise H3Error(f"H3 anchor mode must be None, Frame, or Latent; got {value!r}.")
+    if raw == "loop":
+        return ANCHOR_LOOP
+    raise H3Error(f"H3 anchor mode must be None, Frame, Latent, or Loop; got {value!r}.")
 
 
 def parse_direction(value) -> str:
-    """Normalize a continuation direction label to 'Forward', 'Backward', or 'Bridge'."""
+    """Normalize a continuation direction label to 'Forward', 'Backward', 'Bridge', or 'Loop'."""
     if value is None or value == "":
         return DIRECTION_FORWARD
     raw = str(value).strip().lower()
@@ -89,7 +94,9 @@ def parse_direction(value) -> str:
         return DIRECTION_BACKWARD
     if raw == "bridge":
         return DIRECTION_BRIDGE
-    raise H3Error(f"H3 Continuation direction must be Forward, Backward, or Bridge; got {value!r}.")
+    if raw == "loop":
+        return DIRECTION_LOOP
+    raise H3Error(f"H3 Continuation direction must be Forward, Backward, Bridge, or Loop; got {value!r}.")
 
 
 def overlap_label(frames: int) -> str:
@@ -1395,14 +1402,20 @@ class ContinuationSettings:
         return self.direction == DIRECTION_BRIDGE
 
     @property
+    def is_loop(self) -> bool:
+        return self.direction == DIRECTION_LOOP
+
+    @property
     def active(self) -> bool:
-        return bool(self.save_latent or self.continue_from or self.continue_to or self.windows > 1)
+        return bool(self.save_latent or self.continue_from or self.continue_to or self.windows > 1 or self.is_loop)
 
     def label(self) -> str:
         parts = []
         if self.windows > 1:
             parts.append(f"{self.windows} windows")
-        if self.is_bridge and self.continue_from and self.continue_to:
+        if self.is_loop:
+            parts.append("latent loop" if self.continue_from else "frame loop")
+        elif self.is_bridge and self.continue_from and self.continue_to:
             parts.append("bridged")
         elif self.continue_from:
             parts.append("resumed backward" if self.is_backward else "resumed")
@@ -1410,7 +1423,7 @@ class ContinuationSettings:
             parts.append(f"overlap {self.overlap_frames}f")
             if self.crossfade_frames:
                 parts.append(f"fade {self.crossfade_frames}f")
-        elif self.save_latent:
+        elif self.save_latent and not self.is_loop:
             parts.append("save latent")
         return ", ".join(parts) if parts else "off"
 
@@ -1452,6 +1465,8 @@ def parse_settings(values) -> ContinuationSettings:
 
 
 def _infer_anchor_direction(s_mode: str, e_mode: str) -> str:
+    if e_mode == ANCHOR_LOOP:
+        return DIRECTION_LOOP
     if s_mode == ANCHOR_LATENT and e_mode == ANCHOR_LATENT:
         return DIRECTION_BRIDGE
     if e_mode == ANCHOR_LATENT:
@@ -1517,9 +1532,18 @@ def _collect_anchor_warnings(
         elif not summary.has_audio and include_audio:
             warnings.append(f"{slot_label} latent is silent, while Include generated audio is on.")
 
+    if e_mode == ANCHOR_LOOP:
+        if s_mode == ANCHOR_NONE:
+            warnings.append("Select a Start frame (image) or Start latent to generate a Loop.")
+        elif s_mode == ANCHOR_FRAME and mode == "ref2va":
+            warnings.append("Single-frame Loop requires an FL2VA checkpoint; use a Start latent or switch to FL2VA.")
     if direction == DIRECTION_BRIDGE and (s_path or e_path) and f_int <= 2 * settings.overlap_frames:
         warnings.append(
             f"Frames ({f_int}) must be greater than twice the overlap ({2 * settings.overlap_frames}) in Bridge mode."
+        )
+    elif direction == DIRECTION_LOOP and s_path and f_int <= 2 * settings.overlap_frames:
+        warnings.append(
+            f"Frames ({f_int}) must be greater than twice the overlap ({2 * settings.overlap_frames}) in Loop mode."
         )
     elif (has_latent or settings.windows > 1) and f_int <= settings.overlap_frames:
         warnings.append(
@@ -1552,6 +1576,7 @@ def _format_anchor_ready(
         ANCHOR_NONE: "Free end",
         ANCHOR_FRAME: "Last frame",
         ANCHOR_LATENT: f"End latent `{html.escape(end_sum.path.name)}`" if end_sum else "End latent",
+        ANCHOR_LOOP: "Loop",
     }[e_mode]
     details = []
     if plan_text:
@@ -1566,12 +1591,15 @@ def resolve_anchor_settings(start_mode, end_mode, save_latent, start_latent, end
                             windows, overlap, crossfade, stitch_previous, window_prompts="",
                             save_full_latent=True, auto_trim_frozen_tail=False,
                             match_luma=False, pin_end_overlap=False) -> ContinuationSettings:
-    """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent)."""
+    """Derive ContinuationSettings automatically from Start/End anchor selectors (None | Frame | Latent | Loop)."""
     s_mode = parse_anchor_mode(start_mode)
     e_mode = parse_anchor_mode(end_mode)
     direction = _infer_anchor_direction(s_mode, e_mode)
     if direction == DIRECTION_BRIDGE:
         continue_from, continue_to = start_latent, end_latent
+    elif direction == DIRECTION_LOOP:
+        continue_from = start_latent if s_mode == ANCHOR_LATENT else ""
+        continue_to = ""
     elif direction == DIRECTION_BACKWARD:
         continue_from, continue_to = end_latent, ""
     elif s_mode == ANCHOR_LATENT:
@@ -1651,7 +1679,10 @@ def evaluate_anchors(
 
     hints: list[str] = []
     if s_mode == ANCHOR_LATENT and not s_path:
-        hints.append("Drop a Start latent (.h3cont.safetensors) to extend forward.")
+        if e_mode == ANCHOR_LOOP:
+            hints.append("Drop a Start latent (.h3cont / .h3full.safetensors) to loop.")
+        else:
+            hints.append("Drop a Start latent (.h3cont.safetensors) to extend forward.")
     if e_mode == ANCHOR_LATENT and not e_path:
         hints.append("Drop an End latent (.h3cont.safetensors) to extend backward or bridge.")
     if s_mode == ANCHOR_FRAME and not is_img2img and not start_frame_present:
@@ -1688,6 +1719,18 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
                 f"H3 Frames ({request.frames}) must be greater than twice the Continuation overlap "
                 f"({2 * settings.overlap_frames}) in Bridge mode."
             )
+    elif settings.is_loop:
+        if settings.continue_from:
+            if request.frames <= 2 * settings.overlap_frames:
+                raise H3Error(
+                    f"H3 Frames ({request.frames}) must be greater than twice the Continuation overlap "
+                    f"({2 * settings.overlap_frames}) in Loop mode."
+                )
+        else:
+            if request.mode != "fl2va":
+                raise H3Error("H3 Single-frame Loop requires an FL2VA checkpoint (or use a Start latent).")
+            if not (is_img2img or request.first_frame):
+                raise H3Error("H3 Loop mode requires a Start frame image or a Start latent.")
     elif (settings.continue_from or settings.windows > 1) and request.frames <= settings.overlap_frames:
         raise H3Error(
             f"H3 Frames ({request.frames}) must be greater than Continuation overlap ({settings.overlap_frames})."
@@ -1697,16 +1740,28 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
             "H3 Continuation with multiple windows generates fresh audio per window; set Soundtrack to Generated."
         )
     has_start_latent = bool(settings.continue_from and not settings.is_backward)
-    has_end_latent = bool(settings.continue_to or (settings.continue_from and settings.is_backward))
+    has_end_latent = bool(settings.continue_to or (settings.continue_from and (settings.is_backward or settings.is_loop)))
     if has_start_latent and (is_img2img or request.first_frame) and request.mode == "fl2va":
-        label = "H3 Bridge continuation" if settings.is_bridge else "H3 Continuation from a latent"
+        label = (
+            "H3 Loop continuation"
+            if settings.is_loop
+            else ("H3 Bridge continuation" if settings.is_bridge else "H3 Continuation from a latent")
+        )
         raise H3Error(
             f"{label} cannot also use a Start/img2img first frame. Clear Start frame or switch to txt2img "
             "(or use Ref2VA if you want reference pictures)."
         )
     if has_end_latent and request.last_frame:
-        label = "H3 Bridge continuation" if settings.is_bridge else "H3 Backward continuation"
-        source_desc = "End latent" if settings.is_bridge else "saved latent"
+        label = (
+            "H3 Loop continuation"
+            if settings.is_loop
+            else ("H3 Bridge continuation" if settings.is_bridge else "H3 Backward continuation")
+        )
+        source_desc = (
+            "Start latent"
+            if settings.is_loop
+            else ("End latent" if settings.is_bridge else "saved latent")
+        )
         raise H3Error(f"{label} pins the end of the clip from the {source_desc}; clear Last frame.")
     if (settings.is_bridge or settings.continue_from) and has_guide:
         raise H3Error(
@@ -1782,7 +1837,7 @@ def metadata_sidecar_text(previous_video: str, segment_frames: int, total_frames
         "total_frames": int(total_frames),
         "window_index": int(window_index),
     }
-    if direction in (DIRECTION_BACKWARD, DIRECTION_BRIDGE):
+    if direction in (DIRECTION_BACKWARD, DIRECTION_BRIDGE, DIRECTION_LOOP):
         entry["direction"] = direction
     if end_video:
         entry["end_video"] = str(end_video)
@@ -1804,6 +1859,20 @@ def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
             return "load both Start and End .h3cont.safetensors files to bridge"
         return ""
     fade_note = f", fade {settings.crossfade_frames}f" if settings.crossfade_frames else ", hard cut"
+    if settings.is_loop:
+        if not settings.continue_from:
+            return "seamless frame loop (mirrors Start → Last frame, drops duplicate final frame)"
+        if base_frames <= 2 * settings.overlap_frames:
+            return (f"Frames ({base_frames}) must be greater than twice the overlap "
+                    f"({2 * settings.overlap_frames}) for Loop.")
+        if settings.windows > 1:
+            added = settings.windows * (base_frames - settings.overlap_frames) - settings.overlap_frames
+            return (f"loop +{added} frames (+{added / FPS:.2f} s) across {settings.windows} windows, "
+                    f"{settings.overlap_frames}f pinned both ends{fade_note}")
+        body = base_frames - settings.overlap_frames
+        added = base_frames - 2 * settings.overlap_frames
+        return (f"loop closing +{added}f (standalone {body}f / {body / FPS:.2f} s, "
+                f"{settings.overlap_frames}f pinned both ends{fade_note})")
     if settings.is_bridge:
         if not settings.continue_from or not settings.continue_to:
             return "load both Start and End .h3cont.safetensors files to bridge"
@@ -2013,6 +2082,7 @@ def extract_latent_preview_frame(
 
 
 MIN_TRIM_FRAMES = 22
+MIN_SLICE_FRAMES = 5
 
 
 def valid_trim_frame_counts(total_frames: int) -> list[int]:
@@ -2037,6 +2107,22 @@ def valid_front_trim_starts(total_frames: int) -> list[int]:
         out.append(drop)
         drop += 17
     return out
+
+
+def valid_middle_slice_starts(total_frames: int) -> list[int]:
+    """Return all phase-aligned slice start offsets `17*m` yielding at least `MIN_SLICE_FRAMES` frames."""
+    total = int(total_frames)
+    if total < MIN_TRIM_FRAMES or (total - 5) % 17 != 0:
+        return []
+    return list(range(0, total - MIN_SLICE_FRAMES + 1, 17))
+
+
+def valid_middle_slice_ends(total_frames: int) -> list[int]:
+    """Return all phase-aligned slice end offsets `17k + 5` (`>= MIN_SLICE_FRAMES`, `<= total_frames`)."""
+    total = int(total_frames)
+    if total < MIN_TRIM_FRAMES or (total - 5) % 17 != 0:
+        return []
+    return list(range(MIN_SLICE_FRAMES, total + 1, 17))
 
 
 def _downsample_frames_for_freeze(frames: np.ndarray, sample_size: int) -> np.ndarray:
@@ -2761,9 +2847,107 @@ def excise_checkpoint_middle(
     return left_result, right_result
 
 
+def _slice_middle_tensors(
+    state: ContinuationState,
+    start_frame: int,
+    end_frame: int,
+) -> tuple[int, torch.Tensor, torch.Tensor | None, list[dict]]:
+    start = int(start_frame)
+    end = int(end_frame)
+    length = end - start
+    if start < 0 or start % 17 != 0 or length < MIN_SLICE_FRAMES or (length - 5) % 17 != 0:
+        raise H3Error(
+            f"Middle slice [{start}, {end}) is not phase-aligned for H3 "
+            f"(start must be 17*m, length must be 17k + 5 >= {MIN_SLICE_FRAMES})."
+        )
+    drop_lat_t = (start // 17) * len(FRAME_PER_TOKEN)
+    keep_lat_t = latent_frames(length)
+    end_lat_t = drop_lat_t + keep_lat_t
+    if end_lat_t > int(state.video_latent.shape[2]):
+        raise H3Error(
+            f"Middle slice [{start}, {end}) exceeds video latent length "
+            f"({state.video_latent.shape[2]} tokens)."
+        )
+    trimmed_video = state.video_latent[:, :, drop_lat_t:end_lat_t].contiguous()
+    validate_video_latent(trimmed_video, "Extracted middle video latent")
+    trimmed_audio = None
+    if state.audio_latent is not None:
+        total_aud_t = int(state.audio_latent.shape[-1])
+        keep_aud_t = max(1, min(total_aud_t, round(length / float(FPS) * AUDIO_LATENTS_PER_SECOND)))
+        drop_aud_t = max(0, min(round(start / float(FPS) * AUDIO_LATENTS_PER_SECOND), total_aud_t - keep_aud_t))
+        trimmed_audio = state.audio_latent[:, :, :, drop_aud_t:drop_aud_t + keep_aud_t].contiguous()
+    specs = _shift_and_trim_window_specs(state.window_specs, drop_lat_t) if drop_lat_t > 0 else list(state.window_specs or ())
+    trimmed_specs = _trim_window_specs(specs, keep_lat_t)
+    return length, trimmed_video, trimmed_audio, trimmed_specs
+
+
+def extract_checkpoint_middle(
+    path_or_file,
+    start_frame: int,
+    end_frame: int,
+    *,
+    output_dir: str | Path | None = None,
+    allowed_roots=(),
+    ffmpeg: str = "",
+    relative_paths: bool | None = None,
+    clip_name: str | None = None,
+) -> tuple[str, str]:
+    """Extract `[start_frame, end_frame)` (`start=17m`, `end-start=17k+5`) from a latent (+ companion MP4)."""
+    state, prev_video, out_dir, stem, suffix = _load_trim_context(
+        path_or_file,
+        output_dir=output_dir,
+        allowed_roots=allowed_roots,
+        action_label="extract middle slice",
+        clip_name=clip_name,
+    )
+    start = int(start_frame)
+    end = int(end_frame)
+    valid_starts = valid_middle_slice_starts(state.frames)
+    valid_ends = valid_middle_slice_ends(state.frames)
+    if start not in valid_starts:
+        choices = ", ".join(str(v) for v in valid_starts) if valid_starts else "none"
+        raise H3Error(f"Invalid slice start ({start}f) for {state.frames}f latent. Valid starts: {choices}.")
+    if end not in valid_ends:
+        choices = ", ".join(str(v) for v in valid_ends) if valid_ends else "none"
+        raise H3Error(f"Invalid slice end ({end}f) for {state.frames}f latent. Valid ends: {choices}.")
+    if end <= start:
+        raise H3Error(f"Slice end ({end}f) must be greater than slice start ({start}f).")
+    if start == 0 and end == state.frames:
+        raise H3Error(f"Slice [0, {state.frames}) matches the full latent; choose a narrower range.")
+
+    length, mid_v, mid_a, mid_specs = _slice_middle_tensors(state, start, end)
+    prefix = _video_prefix_frames(state)
+    mp4_start = prefix + start
+    mp4_end = prefix + end
+
+    def _trim_mid_mp4(src: Path, dst: Path) -> None:
+        from . import media
+
+        media.trim_video_range(src, dst, mp4_start, mp4_end, ffmpeg=ffmpeg)
+
+    return _save_sliced_checkpoint(
+        state,
+        video_latent=mid_v,
+        audio_latent=mid_a,
+        frames=length,
+        window_specs=mid_specs,
+        prev_video=prev_video,
+        out_dir=out_dir,
+        stem=stem,
+        tag=f"slice{start}_{end}f",
+        suffix=suffix,
+        trim_mp4_fn=_trim_mid_mp4,
+        mp4_total_frames=length,
+        allowed_roots=allowed_roots,
+        relative_paths=relative_paths,
+        log_label="Extract middle slice",
+    )
+
+
 FILMSTRIP_MODE_FIRST = "first"
 FILMSTRIP_MODE_SECOND = "second"
 FILMSTRIP_MODE_EXCISE = "excise"
+FILMSTRIP_MODE_MIDDLE = "middle"
 _FILMSTRIP_TILE_CACHE: dict[tuple[str, int, int, str], dict[int, object]] = {}
 _MAX_FILMSTRIP_CACHE_FILES = 8
 
@@ -2774,6 +2958,8 @@ def _normalize_filmstrip_mode(mode: str | None) -> str:
         return FILMSTRIP_MODE_FIRST
     if raw == FILMSTRIP_MODE_EXCISE or raw == "both" or "excise" in raw or "bridge" in raw:
         return FILMSTRIP_MODE_EXCISE
+    if raw == FILMSTRIP_MODE_MIDDLE or "middle" in raw or "extract slice" in raw:
+        return FILMSTRIP_MODE_MIDDLE
     if raw == FILMSTRIP_MODE_SECOND or "second" in raw or "front" in raw or "tail" in raw:
         return FILMSTRIP_MODE_SECOND
     return FILMSTRIP_MODE_FIRST
@@ -2816,6 +3002,9 @@ def _sample_filmstrip_frames(total_frames: int, max_tiles: int, *, mode: str = F
         pts.update(valid_trim_frame_counts(total))
     if norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE):
         pts.update(valid_front_trim_starts(total))
+    if norm_mode == FILMSTRIP_MODE_MIDDLE:
+        pts.update(valid_middle_slice_starts(total))
+        pts.update(valid_middle_slice_ends(total))
     candidates = sorted(pts)
     cap = max(2, int(max_tiles or 12))
     if len(candidates) <= cap:
@@ -2977,9 +3166,17 @@ def _compose_filmstrip_sheet(
     norm_mode = _normalize_filmstrip_mode(mode)
     total = int(total_frames) if total_frames and total_frames > 0 else (max(sampled) + 1)
     last_frame = max(0, total - 1)
-    left_cuts = set(valid_trim_frame_counts(total)) if norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE) else set()
+    left_cuts = (
+        set(valid_middle_slice_starts(total))
+        if norm_mode == FILMSTRIP_MODE_MIDDLE
+        else (set(valid_trim_frame_counts(total)) if norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE) else set())
+    )
     right_starts = (
-        set(valid_front_trim_starts(total)) if norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE) else set()
+        set(valid_middle_slice_ends(total))
+        if norm_mode == FILMSTRIP_MODE_MIDDLE
+        else (
+            set(valid_front_trim_starts(total)) if norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE) else set()
+        )
     )
 
     tw = max(64, int(tile_width or 224))
@@ -3011,11 +3208,19 @@ def _compose_filmstrip_sheet(
     color_left = (74, 163, 255)
     color_right = (62, 207, 142)
     color_excised = (232, 92, 74)
+    color_kept_mid = (62, 207, 142)
     color_footer_bg = (12, 13, 18)
     color_footer_excised = (38, 19, 21)
+    color_footer_kept = (16, 36, 28)
 
     has_excise_span = (
         norm_mode == FILMSTRIP_MODE_EXCISE
+        and selected_left is not None
+        and selected_right is not None
+        and selected_right > selected_left
+    )
+    has_middle_span = (
+        norm_mode == FILMSTRIP_MODE_MIDDLE
         and selected_left is not None
         and selected_right is not None
         and selected_right > selected_left
@@ -3031,13 +3236,13 @@ def _compose_filmstrip_sheet(
         is_left_cut = frame_idx in left_cuts
         is_right_start = frame_idx in right_starts
         is_sel_left = (
-            norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE)
+            norm_mode in (FILMSTRIP_MODE_FIRST, FILMSTRIP_MODE_EXCISE, FILMSTRIP_MODE_MIDDLE)
             and selected_left is not None
             and frame_idx == int(selected_left)
             and is_left_cut
         )
         is_sel_right = (
-            norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE)
+            norm_mode in (FILMSTRIP_MODE_SECOND, FILMSTRIP_MODE_EXCISE, FILMSTRIP_MODE_MIDDLE)
             and selected_right is not None
             and frame_idx == int(selected_right)
             and is_right_start
@@ -3046,10 +3251,14 @@ def _compose_filmstrip_sheet(
             has_excise_span
             and int(selected_left) < frame_idx < int(selected_right)
         )
+        in_kept_mid = (
+            has_middle_span
+            and int(selected_left) < frame_idx < int(selected_right)
+        )
 
         # Dedicated dark footer band strictly BELOW the thumbnail (zero overlap with video imagery).
         fy = y + th
-        footer_bg = color_footer_excised if in_excised else color_footer_bg
+        footer_bg = color_footer_excised if in_excised else (color_footer_kept if in_kept_mid else color_footer_bg)
         draw.rectangle([x, fy, x + tw, fy + footer_h], fill=footer_bg)
 
         if is_sel_left:
@@ -3058,6 +3267,8 @@ def _compose_filmstrip_sheet(
             accent = color_right
         elif in_excised:
             accent = color_excised
+        elif in_kept_mid:
+            accent = color_kept_mid
         elif is_left_cut:
             accent = color_left
         elif is_right_start:
@@ -3074,6 +3285,19 @@ def _compose_filmstrip_sheet(
         elif frame_idx == last_frame:
             sub_full = "end"
             sub_compact = "end"
+        elif norm_mode == FILMSTRIP_MODE_MIDDLE:
+            if is_left_cut and is_right_start:
+                sub_full = "slice boundary"
+                sub_compact = "bound"
+            elif is_left_cut:
+                sub_full = f"slice start (f{frame_idx}→)"
+                sub_compact = f"start f{frame_idx}"
+            elif is_right_start:
+                sub_full = f"slice end (≤f{max(0, frame_idx - 1)})"
+                sub_compact = f"end f{frame_idx}"
+            else:
+                sub_full = "preview"
+                sub_compact = "prev"
         elif is_left_cut:
             sub_full = f"f{max(0, frame_idx - 1)} kept | f{frame_idx} cut"
             sub_compact = f"≤f{max(0, frame_idx - 1)} | f{frame_idx}→"
@@ -3086,7 +3310,9 @@ def _compose_filmstrip_sheet(
 
         max_text_w = max(40, tw - 14)
         sub_label = sub_full if _text_width(draw, sub_full, font_sub) <= max_text_w else sub_compact
-        sub_color = (255, 196, 186) if in_excised else (196, 204, 218)
+        sub_color = (
+            (255, 196, 186) if in_excised else ((192, 240, 218) if in_kept_mid else (196, 204, 218))
+        )
 
         tx = x + 7
         ty1 = fy + accent_h + footer_pad_y
@@ -3098,12 +3324,23 @@ def _compose_filmstrip_sheet(
         badge_text = ""
         badge_bg = accent
         if is_sel_left:
-            badge_text = "L CUT" if norm_mode == FILMSTRIP_MODE_EXCISE else "CUT"
+            badge_text = (
+                "START"
+                if norm_mode == FILMSTRIP_MODE_MIDDLE
+                else ("L CUT" if norm_mode == FILMSTRIP_MODE_EXCISE else "CUT")
+            )
         elif is_sel_right:
-            badge_text = "R KEEP" if norm_mode == FILMSTRIP_MODE_EXCISE else "KEEP"
+            badge_text = (
+                "END"
+                if norm_mode == FILMSTRIP_MODE_MIDDLE
+                else ("R KEEP" if norm_mode == FILMSTRIP_MODE_EXCISE else "KEEP")
+            )
         elif in_excised:
             badge_text = "DROP"
             badge_bg = (165, 58, 48)
+        elif in_kept_mid:
+            badge_text = "KEEP"
+            badge_bg = (42, 148, 102)
         if badge_text:
             try:
                 b_left, b_top, b_right, b_bottom = font_badge.getbbox(badge_text)
@@ -3122,7 +3359,7 @@ def _compose_filmstrip_sheet(
                 draw.text(
                     (bx + 6 - b_left, by + 4 - b_top),
                     badge_text,
-                    fill=(10, 12, 16) if not in_excised else (255, 244, 242),
+                    fill=(10, 12, 16) if (not in_excised and not in_kept_mid) else (245, 252, 248),
                     font=font_badge,
                 )
 
@@ -3131,6 +3368,8 @@ def _compose_filmstrip_sheet(
             draw.rectangle([x, y, x + tw - 1, fy + footer_h - 1], outline=outline, width=border_w)
         elif in_excised:
             draw.rectangle([x, y, x + tw - 1, fy + footer_h - 1], outline=(145, 56, 48), width=2)
+        elif in_kept_mid:
+            draw.rectangle([x, y, x + tw - 1, fy + footer_h - 1], outline=(42, 148, 102), width=2)
     return sheet
 
 
@@ -3276,10 +3515,12 @@ atexit.register(_cleanup_trim_video_previews)
 def _normalize_trim_preview_mode(mode: str | None) -> str:
     raw = str(mode or "").strip()
     low = raw.lower()
-    if low == FILMSTRIP_MODE_SECOND or "second half" in low or "front-trim" in low:
-        return FILMSTRIP_MODE_SECOND
     if low == FILMSTRIP_MODE_EXCISE or "excise" in low or "bridge splice" in low:
         return FILMSTRIP_MODE_EXCISE
+    if low == FILMSTRIP_MODE_MIDDLE or "middle" in low or "extract slice" in low:
+        return FILMSTRIP_MODE_MIDDLE
+    if low == FILMSTRIP_MODE_SECOND or "second half" in low or "front-trim" in low:
+        return FILMSTRIP_MODE_SECOND
     return FILMSTRIP_MODE_FIRST
 
 
@@ -3321,6 +3562,19 @@ def compute_trim_preview_range(
             start, end, label = e, min(total, e + pad), f"Next {pad_label} after resume"
         elif kind == TRIM_PREVIEW_CLIP_AROUND:
             start, end, label = max(0, e - pad), min(total, e + pad), f"Across resume (±{pad_label})"
+        else:
+            raise H3Error(f"Unknown trim preview clip kind: {clip_kind!r}.")
+    elif norm_mode == FILMSTRIP_MODE_MIDDLE:
+        if kind in (TRIM_PREVIEW_CLIP_SELECTION, TRIM_PREVIEW_CLIP_AROUND) and e <= k:
+            raise H3Error("Slice end must be greater than slice start.")
+        if kind == TRIM_PREVIEW_CLIP_SELECTION:
+            start, end, label = k, e, f"Middle slice [{k}–{e}f]"
+        elif kind == TRIM_PREVIEW_CLIP_PREV:
+            start, end, label = max(0, k - pad), k, f"Prev {pad_label} before slice start"
+        elif kind == TRIM_PREVIEW_CLIP_NEXT:
+            start, end, label = e, min(total, e + pad), f"Next {pad_label} after slice end"
+        elif kind == TRIM_PREVIEW_CLIP_AROUND:
+            start, end, label = max(0, k - pad), min(total, e + pad), f"Slice ±{pad_label} context"
         else:
             raise H3Error(f"Unknown trim preview clip kind: {clip_kind!r}.")
     else:
