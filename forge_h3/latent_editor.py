@@ -11,7 +11,7 @@ from .contracts import H3Error
 _PERIOD = len(extend.FRAME_PER_TOKEN)
 _STRIDE = sum(extend.FRAME_PER_TOKEN)
 _PROMPT_CHOICE_CHARS = 48
-_PROMPT_TABLE_CHARS = 90
+_PROMPT_TABLE_CHARS = 120
 
 
 def _coerce_seed(value, fallback: int = 0) -> int:
@@ -328,19 +328,34 @@ def _snippet(text: str, max_chars: int, *, escape_pipes: bool = False) -> str:
     if len(single) > max_chars:
         single = single[: max_chars - 1].rstrip() + "…"
     if escape_pipes:
-        single = single.replace("|", "\\|")
+        single = single.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
     return single
 
 
-def format_window_choices(specs: list[dict]) -> list[tuple[str, str]]:
+def dirty_window_indices(current_specs: list[dict], disk_specs: list[dict]) -> set[int]:
+    """Return 0-based indices of windows that differ from disk (all indices when chain length changed)."""
+    cur = list(current_specs or ())
+    orig = list(disk_specs or ())
+    if len(cur) != len(orig):
+        return set(range(len(cur)))
+    return {idx for idx, (c, o) in enumerate(zip(cur, orig)) if c != o}
+
+
+def format_window_choices(
+    specs: list[dict],
+    *,
+    dirty_indices: set[int] | None = None,
+) -> list[tuple[str, str]]:
     """Build Gradio Dropdown `(label, str_index)` choices for `specs`."""
+    dirty_set = dirty_indices or set()
     choices: list[tuple[str, str]] = []
     for idx, spec in enumerate(specs or ()):
         sf, ef = window_frame_bounds(spec)
         ov = int(spec.get("overlap_frames", 0) or 0)
         ov_tag = f", {ov}f ov" if idx > 0 and ov > 0 else ""
         preview = _snippet(str(spec.get("prompt") or ""), _PROMPT_CHOICE_CHARS)
-        label = f"W{idx + 1} · {sf}–{ef}f ({sf / extend.FPS:.2f}–{ef / extend.FPS:.2f}s{ov_tag}) — {preview}"
+        mark = " ✏️" if idx in dirty_set else ""
+        label = f"W{idx + 1}{mark} · {sf}–{ef}f ({sf / extend.FPS:.2f}–{ef / extend.FPS:.2f}s{ov_tag}) — {preview}"
         choices.append((label, str(idx)))
     return choices
 
@@ -355,12 +370,15 @@ def format_window_table_md(
     specs: list[dict],
     *,
     dirty: bool = False,
+    selected_idx: int | None = None,
+    dirty_indices: set[int] | None = None,
 ) -> str:
     """Format a privacy-safe markdown summary table of a checkpoint's windows (basename only)."""
     name = os.path.basename(str(summary.path))
     dur_s = summary.frames / extend.FPS
     count = len(specs or ())
     noun = "window" if count == 1 else "windows"
+    dirty_set = dirty_indices or set()
     dirty_tag = " · *(unsaved edits)*" if dirty else ""
     lines = [
         f"**`{name}`** — {summary.width}×{summary.height}, **{summary.frames}f** ({dur_s:.2f}s), "
@@ -375,7 +393,14 @@ def format_window_table_md(
         ov_txt = f"{ov}f" if idx > 0 and ov > 0 else "—"
         seed = int(spec.get("seed", 0) or 0)
         prompt_txt = _snippet(str(spec.get("prompt") or ""), _PROMPT_TABLE_CHARS, escape_pipes=True)
+        mark = " ✏️" if idx in dirty_set else ""
+        if selected_idx is not None and idx == selected_idx:
+            win_cell = f"**▶ W{idx + 1}{mark}**"
+            frames_cell = f"**{sf}–{ef}f**"
+        else:
+            win_cell = f"W{idx + 1}{mark}"
+            frames_cell = f"{sf}–{ef}f"
         lines.append(
-            f"| W{idx + 1} | {sf}–{ef}f | {sf / extend.FPS:.2f}–{ef / extend.FPS:.2f}s | {ov_txt} | `{seed}` | {prompt_txt} |"
+            f"| {win_cell} | {frames_cell} | {sf / extend.FPS:.2f}–{ef / extend.FPS:.2f}s | {ov_txt} | `{seed}` | {prompt_txt} |"
         )
     return "\n".join(lines)

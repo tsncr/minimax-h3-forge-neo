@@ -9,11 +9,11 @@ import gradio as gr
 from . import clip_naming, extend, latent_editor, video_hires
 from .contracts import H3Error
 
-_EMPTY_SUMMARY_MD = "Load a `.h3cont` or `.h3full` latent above to inspect and edit its per-window prompts."
+_EMPTY_SUMMARY_MD = "Load a `.h3cont` or `.h3full` latent above (or click **`→ Edit`** in the top bar) to inspect and edit its per-window prompts."
 
 
 class LatentEditorFields:
-    """Builds and binds the collapsible window_specs editor inside the Trim / Salvage / Splice accordion."""
+    """Builds and binds the collapsible window_specs editor inside the Trim / Salvage / Splice / Edit accordion."""
 
     def latent_editor_accordion_fields(self, start_hidden):
         """Build the latent window/prompt editor sub-accordion (strictly outside `Panel.inputs`)."""
@@ -31,88 +31,159 @@ class LatentEditorFields:
             self.edit_summary_md = gr.Markdown(
                 _EMPTY_SUMMARY_MD,
                 elem_id=f"{self.tab}_h3_edit_summary",
+                elem_classes=["h3-ed-summary"],
             )
-            with gr.Row():
+            with gr.Row(equal_height=False, elem_classes=["h3-ed-nav-row"]):
+                self.edit_prev_btn = gr.Button(
+                    "◀ Prev",
+                    variant="secondary",
+                    size="sm",
+                    scale=0,
+                    min_width=76,
+                    interactive=False,
+                    elem_id=f"{self.tab}_h3_edit_prev",
+                )
                 self.edit_window_select = gr.Dropdown(
                     choices=[],
                     value=None,
                     allow_custom_value=False,
                     label="Window to edit",
                     interactive=False,
-                    scale=3,
+                    scale=4,
                     elem_id=f"{self.tab}_h3_edit_window_select",
+                )
+                self.edit_next_btn = gr.Button(
+                    "Next ▶",
+                    variant="secondary",
+                    size="sm",
+                    scale=0,
+                    min_width=76,
+                    interactive=False,
+                    elem_id=f"{self.tab}_h3_edit_next",
                 )
                 self.edit_play_window_btn = gr.Button(
                     "▶ Play window",
                     variant="secondary",
                     size="sm",
                     scale=0,
+                    min_width=116,
                     interactive=False,
                     elem_id=f"{self.tab}_h3_edit_play_window",
                 )
-            self.edit_prompt = gr.Textbox(
-                lines=4,
-                label="Window prompt",
-                interactive=False,
-                placeholder="Load a latent above to edit its per-window prompt...",
-                elem_id=f"{self.tab}_h3_edit_prompt",
-            )
-            with gr.Row():
-                self.edit_seed = gr.Number(
-                    value=0,
-                    precision=0,
-                    label="Window seed",
-                    interactive=False,
-                    scale=1,
-                    elem_id=f"{self.tab}_h3_edit_seed",
-                )
-                self.edit_apply_all_btn = gr.Button(
-                    "Apply prompt to all windows",
-                    variant="secondary",
-                    size="sm",
-                    interactive=False,
-                    elem_id=f"{self.tab}_h3_edit_apply_all",
-                )
-                self.edit_merge_next_btn = gr.Button(
-                    "Merge with next window",
-                    variant="secondary",
-                    size="sm",
-                    interactive=False,
-                    elem_id=f"{self.tab}_h3_edit_merge_next",
-                )
-                self.edit_reset_btn = gr.Button(
-                    "Reset edits",
-                    variant="secondary",
-                    size="sm",
-                    interactive=False,
-                    elem_id=f"{self.tab}_h3_edit_reset",
-                )
-            with gr.Row():
-                self.edit_split_overlap = gr.Dropdown(
-                    choices=list(extend.OVERLAP_LABELS),
-                    value=extend.DEFAULT_OVERLAP_LABEL,
-                    label="Split overlap",
-                    interactive=False,
-                    scale=1,
-                    elem_id=f"{self.tab}_h3_edit_split_overlap",
-                )
-                self.edit_split_frame = gr.Dropdown(
-                    choices=[],
-                    value=None,
-                    allow_custom_value=False,
-                    label="Split cut frame",
-                    interactive=False,
-                    scale=2,
-                    elem_id=f"{self.tab}_h3_edit_split_frame",
-                )
-                self.edit_split_btn = gr.Button(
-                    "Split window",
-                    variant="secondary",
-                    size="sm",
-                    interactive=False,
-                    elem_id=f"{self.tab}_h3_edit_split_btn",
-                )
-            with gr.Row():
+            with gr.Row(equal_height=False, elem_classes=["h3-ed-workspace"]):
+                with gr.Column(scale=3, min_width=320):
+                    self.edit_prompt = gr.Textbox(
+                        lines=4,
+                        label="Window prompt",
+                        interactive=False,
+                        placeholder="Load a latent above to edit its per-window prompt...",
+                        elem_id=f"{self.tab}_h3_edit_prompt",
+                    )
+                    with gr.Row(equal_height=False, elem_classes=["h3-ed-meta-row"]):
+                        self.edit_seed = gr.Number(
+                            value=0,
+                            precision=0,
+                            label="Window seed",
+                            interactive=False,
+                            scale=1,
+                            min_width=110,
+                            elem_id=f"{self.tab}_h3_edit_seed",
+                        )
+                        self.edit_apply_all_btn = gr.Button(
+                            "Apply prompt to all",
+                            variant="secondary",
+                            size="sm",
+                            scale=0,
+                            min_width=140,
+                            interactive=False,
+                            elem_id=f"{self.tab}_h3_edit_apply_all",
+                        )
+                        self.edit_reset_btn = gr.Button(
+                            "Reset edits",
+                            variant="secondary",
+                            size="sm",
+                            scale=0,
+                            min_width=100,
+                            interactive=False,
+                            elem_id=f"{self.tab}_h3_edit_reset",
+                        )
+                with gr.Column(scale=2, min_width=260, elem_classes=["h3-ed-preview-col"]):
+                    with gr.Row(equal_height=True, elem_classes=["h3-ed-thumbs"]):
+                        self.edit_start_frame = gr.Image(
+                            type="pil",
+                            interactive=False,
+                            show_download_button=False,
+                            show_share_button=False,
+                            label="Window start frame",
+                            height=104,
+                            visible=False,
+                            elem_id=f"{self.tab}_h3_edit_start_frame",
+                        )
+                        start_hidden(self.edit_start_frame)
+                        self.edit_end_frame = gr.Image(
+                            type="pil",
+                            interactive=False,
+                            show_download_button=False,
+                            show_share_button=False,
+                            label="Window end frame",
+                            height=104,
+                            visible=False,
+                            elem_id=f"{self.tab}_h3_edit_end_frame",
+                        )
+                        start_hidden(self.edit_end_frame)
+                    self.edit_video_preview = gr.Video(
+                        interactive=False,
+                        autoplay=True,
+                        show_download_button=False,
+                        show_share_button=False,
+                        label="Window video preview",
+                        height=172,
+                        visible=False,
+                        elem_id=f"{self.tab}_h3_edit_video_preview",
+                    )
+                    start_hidden(self.edit_video_preview)
+            with gr.Accordion(
+                "Split / Merge windows (advanced)",
+                open=False,
+                elem_id=f"{self.tab}_h3_edit_split_acc",
+            ):
+                with gr.Row(equal_height=False, elem_classes=["h3-ed-split-row"]):
+                    self.edit_split_overlap = gr.Dropdown(
+                        choices=list(extend.OVERLAP_LABELS),
+                        value=extend.DEFAULT_OVERLAP_LABEL,
+                        label="Split overlap",
+                        interactive=False,
+                        scale=2,
+                        elem_id=f"{self.tab}_h3_edit_split_overlap",
+                    )
+                    self.edit_split_frame = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        allow_custom_value=False,
+                        label="Split cut frame",
+                        interactive=False,
+                        scale=2,
+                        elem_id=f"{self.tab}_h3_edit_split_frame",
+                    )
+                    self.edit_split_btn = gr.Button(
+                        "Split window",
+                        variant="secondary",
+                        size="sm",
+                        scale=0,
+                        min_width=110,
+                        interactive=False,
+                        elem_id=f"{self.tab}_h3_edit_split_btn",
+                    )
+                    self.edit_merge_next_btn = gr.Button(
+                        "Merge with next window",
+                        variant="secondary",
+                        size="sm",
+                        scale=0,
+                        min_width=160,
+                        interactive=False,
+                        elem_id=f"{self.tab}_h3_edit_merge_next",
+                    )
+            with gr.Row(equal_height=False, elem_classes=["h3-ed-save-row"]):
                 self.edit_save_inplace_btn = gr.Button(
                     "Save changes (overwrite)",
                     variant="primary",
@@ -139,13 +210,18 @@ class LatentEditorFields:
             start_hidden(self.edit_status)
 
             for _ctrl in (
+                self.edit_prev_btn,
                 self.edit_window_select,
+                self.edit_next_btn,
                 self.edit_play_window_btn,
                 self.edit_prompt,
                 self.edit_seed,
                 self.edit_apply_all_btn,
                 self.edit_merge_next_btn,
                 self.edit_reset_btn,
+                self.edit_start_frame,
+                self.edit_end_frame,
+                self.edit_video_preview,
                 self.edit_split_overlap,
                 self.edit_split_frame,
                 self.edit_split_btn,
@@ -161,13 +237,18 @@ class LatentEditorFields:
             self.edit_specs_state,
             self.edit_selected_idx_state,
             self.edit_summary_md,
+            self.edit_prev_btn,
             self.edit_window_select,
+            self.edit_next_btn,
             self.edit_play_window_btn,
             self.edit_prompt,
             self.edit_seed,
             self.edit_apply_all_btn,
             self.edit_merge_next_btn,
             self.edit_reset_btn,
+            self.edit_start_frame,
+            self.edit_end_frame,
+            self.edit_video_preview,
             self.edit_split_overlap,
             self.edit_split_frame,
             self.edit_split_btn,
@@ -197,18 +278,51 @@ class LatentEditorFields:
                 return [dict(item) for item in specs]
             return latent_editor.update_window_spec(specs, idx, prompt=str(prompt_val or ""), seed=seed_val)
 
+        def _dirty_indices(file_obj, specs: list[dict]) -> set[int]:
+            try:
+                _disk_summary, disk_specs = latent_editor.load_editable_window_specs(file_obj)
+            except (H3Error, TypeError, ValueError, OSError):
+                return set(range(len(specs)))
+            return latent_editor.dirty_window_indices(specs, disk_specs)
+
+        def _extract_thumbs(file_obj, sf: int, ef: int):
+            try:
+                roots, ffmpeg, taesd_folder = latent_preview_env_fn()
+                start_img = extend.extract_latent_preview_frame(
+                    file_obj,
+                    frame_index=max(0, int(sf)),
+                    allowed_roots=roots,
+                    ffmpeg=ffmpeg,
+                    taesd_folder=taesd_folder,
+                )
+                end_img = extend.extract_latent_preview_frame(
+                    file_obj,
+                    frame_index=max(0, max(int(sf), int(ef) - 1)),
+                    allowed_roots=roots,
+                    ffmpeg=ffmpeg,
+                    taesd_folder=taesd_folder,
+                )
+                return start_img, end_img
+            except Exception:
+                return None, None
+
         def _empty_state(status_msg: str = ""):
             return (
                 [],
                 0,
                 _EMPTY_SUMMARY_MD,
+                gr.update(interactive=False),
                 gr.update(choices=[], value=None, interactive=False),
+                gr.update(interactive=False),
                 gr.update(interactive=False),
                 gr.update(value="", interactive=False),
                 gr.update(value=0, interactive=False),
                 gr.update(interactive=False),
                 gr.update(interactive=False),
                 gr.update(interactive=False),
+                gr.update(value=None, visible=False),
+                gr.update(value=None, visible=False),
+                gr.update(value=None, visible=False),
                 gr.update(interactive=False),
                 gr.update(choices=[], value=None, interactive=False),
                 gr.update(interactive=False),
@@ -224,9 +338,11 @@ class LatentEditorFields:
             selected_idx: int,
             split_overlap_val,
             *,
-            dirty: bool = False,
+            dirty_indices: set[int] | None = None,
             status_msg: str = "",
             summary: extend.CheckpointSummary | None = None,
+            reset_video: bool = False,
+            refresh_thumbs: bool = True,
         ):
             if not specs or not extend.extract_file_path(file_obj):
                 return _empty_state(status_msg)
@@ -234,25 +350,57 @@ class LatentEditorFields:
                 summary = extend.inspect_checkpoint(file_obj)
             idx = max(0, min(int(selected_idx), len(specs) - 1))
             cur = specs[idx]
-            choices = latent_editor.format_window_choices(specs)
+            sf, ef = latent_editor.window_frame_bounds(cur)
+            dirty_set = dirty_indices if dirty_indices is not None else set()
+            is_dirty = bool(dirty_set)
+            choices = latent_editor.format_window_choices(specs, dirty_indices=dirty_set)
             ov_frames = _parse_overlap(split_overlap_val)
             cut_frames = latent_editor.valid_split_frames(specs, idx, ov_frames)
             cut_choices = latent_editor.format_split_frame_choices(cut_frames)
             cut_value = cut_choices[len(cut_choices) // 2][1] if cut_choices else None
             can_split = bool(cut_choices)
             can_merge = idx < len(specs) - 1
-            summary_md = latent_editor.format_window_table_md(summary, specs, dirty=dirty)
+            can_prev = idx > 0
+            can_next = idx < len(specs) - 1
+            summary_md = latent_editor.format_window_table_md(
+                summary,
+                specs,
+                dirty=is_dirty,
+                selected_idx=idx,
+                dirty_indices=dirty_set,
+            )
+            if refresh_thumbs:
+                start_img, end_img = _extract_thumbs(file_obj, sf, ef)
+                start_upd = gr.update(
+                    value=start_img,
+                    visible=start_img is not None,
+                    label=f"Window start frame ({sf}f)",
+                )
+                end_upd = gr.update(
+                    value=end_img,
+                    visible=end_img is not None,
+                    label=f"Window end frame ({max(sf, ef - 1)}f)",
+                )
+            else:
+                start_upd = gr.update()
+                end_upd = gr.update()
+            video_upd = gr.update(value=None, visible=False) if reset_video else gr.update()
             return (
                 specs,
                 idx,
                 summary_md,
+                gr.update(interactive=can_prev),
                 gr.update(choices=choices, value=str(idx), interactive=True),
+                gr.update(interactive=can_next),
                 gr.update(interactive=True),
                 gr.update(value=str(cur.get("prompt") or ""), interactive=True),
                 gr.update(value=int(cur.get("seed", 0) or 0), interactive=True),
                 gr.update(interactive=True),
                 gr.update(interactive=can_merge),
                 gr.update(interactive=True),
+                start_upd,
+                end_upd,
+                video_upd,
                 gr.update(interactive=True),
                 gr.update(choices=cut_choices, value=cut_value, interactive=can_split),
                 gr.update(interactive=can_split),
@@ -262,32 +410,53 @@ class LatentEditorFields:
                 gr.update(value=status_msg, visible=bool(status_msg)),
             )
 
-        def _is_dirty(file_obj, specs: list[dict]) -> bool:
-            try:
-                _disk_summary, disk_specs = latent_editor.load_editable_window_specs(file_obj)
-            except (H3Error, TypeError, ValueError, OSError):
-                return True
-            return specs != disk_specs
-
         def on_edit_source_change(file_obj, split_overlap_val):
             if not extend.extract_file_path(file_obj):
                 return _empty_state()
             try:
                 summary, specs = latent_editor.load_editable_window_specs(file_obj)
-                return _render_editor_state(file_obj, specs, 0, split_overlap_val, dirty=False, summary=summary)
+                return _render_editor_state(
+                    file_obj,
+                    specs,
+                    0,
+                    split_overlap_val,
+                    dirty_indices=set(),
+                    summary=summary,
+                    reset_video=True,
+                )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return _empty_state(f"⚠️ {exc}")
 
-        def on_edit_window_change(file_obj, specs, prev_idx, new_idx_val, prompt_val, seed_val, split_overlap_val):
+        def _switch_window(file_obj, specs, prev_idx, new_idx, prompt_val, seed_val, split_overlap_val):
             if not specs or not extend.extract_file_path(file_obj):
                 return _empty_state()
             try:
                 flushed = _flush_current(specs, prev_idx, prompt_val, seed_val)
-                new_idx = _parse_int_idx(new_idx_val, 0)
-                dirty = _is_dirty(file_obj, flushed)
-                return _render_editor_state(file_obj, flushed, new_idx, split_overlap_val, dirty=dirty)
+                target = max(0, min(int(new_idx), len(flushed) - 1))
+                dirty_set = _dirty_indices(file_obj, flushed)
+                return _render_editor_state(
+                    file_obj,
+                    flushed,
+                    target,
+                    split_overlap_val,
+                    dirty_indices=dirty_set,
+                    reset_video=True,
+                )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
+
+        def on_edit_window_change(file_obj, specs, prev_idx, new_idx_val, prompt_val, seed_val, split_overlap_val):
+            return _switch_window(
+                file_obj, specs, prev_idx, _parse_int_idx(new_idx_val, 0), prompt_val, seed_val, split_overlap_val
+            )
+
+        def on_edit_prev_window(file_obj, specs, cur_idx, prompt_val, seed_val, split_overlap_val):
+            idx = _parse_int_idx(cur_idx, 0)
+            return _switch_window(file_obj, specs, idx, max(0, idx - 1), prompt_val, seed_val, split_overlap_val)
+
+        def on_edit_next_window(file_obj, specs, cur_idx, prompt_val, seed_val, split_overlap_val):
+            idx = _parse_int_idx(cur_idx, 0)
+            return _switch_window(file_obj, specs, idx, idx + 1, prompt_val, seed_val, split_overlap_val)
 
         def on_edit_split_overlap_change(specs, cur_idx, split_overlap_val):
             if not specs:
@@ -340,7 +509,13 @@ class LatentEditorFields:
                 idx = max(0, min(_parse_int_idx(cur_idx, 0), len(updated) - 1))
                 msg = f"✅ Applied W{idx + 1}'s prompt to all {len(updated)} window(s) (unsaved)."
                 return _render_editor_state(
-                    file_obj, updated, idx, split_overlap_val, dirty=_is_dirty(file_obj, updated), status_msg=msg
+                    file_obj,
+                    updated,
+                    idx,
+                    split_overlap_val,
+                    dirty_indices=_dirty_indices(file_obj, updated),
+                    status_msg=msg,
+                    refresh_thumbs=False,
                 )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
@@ -361,7 +536,13 @@ class LatentEditorFields:
                     f"→ now {len(updated)} windows (unsaved)."
                 )
                 return _render_editor_state(
-                    file_obj, updated, idx, split_overlap_val, dirty=_is_dirty(file_obj, updated), status_msg=msg
+                    file_obj,
+                    updated,
+                    idx,
+                    split_overlap_val,
+                    dirty_indices=_dirty_indices(file_obj, updated),
+                    status_msg=msg,
+                    reset_video=True,
                 )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
@@ -378,7 +559,13 @@ class LatentEditorFields:
                     f"→ now {len(updated)} window(s) (unsaved)."
                 )
                 return _render_editor_state(
-                    file_obj, updated, idx, split_overlap_val, dirty=_is_dirty(file_obj, updated), status_msg=msg
+                    file_obj,
+                    updated,
+                    idx,
+                    split_overlap_val,
+                    dirty_indices=_dirty_indices(file_obj, updated),
+                    status_msg=msg,
+                    reset_video=True,
                 )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
@@ -393,9 +580,10 @@ class LatentEditorFields:
                     specs,
                     0,
                     split_overlap_val,
-                    dirty=False,
+                    dirty_indices=set(),
                     status_msg="ℹ️ Reloaded window prompts from disk.",
                     summary=summary,
+                    reset_video=True,
                 )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return _empty_state(f"⚠️ {exc}")
@@ -429,7 +617,15 @@ class LatentEditorFields:
                         f"✅ Source is an uploaded temp file or outside output roots — saved edited copy "
                         f"`{saved_name}` instead (original untouched)."
                     )
-                return _render_editor_state(file_obj, flushed, idx, split_overlap_val, dirty=False, status_msg=msg)
+                return _render_editor_state(
+                    file_obj,
+                    flushed,
+                    idx,
+                    split_overlap_val,
+                    dirty_indices=set(),
+                    status_msg=msg,
+                    refresh_thumbs=False,
+                )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
 
@@ -443,7 +639,15 @@ class LatentEditorFields:
                 saved_name = Path(saved_path).name
                 idx = max(0, min(_parse_int_idx(cur_idx, 0), len(flushed) - 1))
                 msg = f"✅ Saved edited copy `{saved_name}` ({len(flushed)} window(s))."
-                return _render_editor_state(file_obj, flushed, idx, split_overlap_val, dirty=False, status_msg=msg)
+                return _render_editor_state(
+                    file_obj,
+                    flushed,
+                    idx,
+                    split_overlap_val,
+                    dirty_indices=set(),
+                    status_msg=msg,
+                    refresh_thumbs=False,
+                )
             except (H3Error, TypeError, ValueError, OSError) as exc:
                 return (*([gr.update()] * (len(editor_outputs) - 1)), gr.update(value=f"⚠️ {exc}", visible=True))
 
@@ -462,7 +666,15 @@ class LatentEditorFields:
                 idx = max(0, min(_parse_int_idx(cur_idx, 0), len(flushed) - 1))
                 msg = f"✅ Saved `{saved_name}` ({len(flushed)} window(s)) — loaded into From-latent."
                 return (
-                    *_render_editor_state(file_obj, flushed, idx, split_overlap_val, dirty=False, status_msg=msg),
+                    *_render_editor_state(
+                        file_obj,
+                        flushed,
+                        idx,
+                        split_overlap_val,
+                        dirty_indices=set(),
+                        status_msg=msg,
+                        refresh_thumbs=False,
+                    ),
                     gr.update(value=video_hires.SCALE_FROM_LATENT),
                     saved_path,
                 )
@@ -473,6 +685,15 @@ class LatentEditorFields:
                     gr.update(),
                     gr.update(),
                 )
+
+        edit_action_inputs = [
+            self.trim_source,
+            self.edit_specs_state,
+            self.edit_selected_idx_state,
+            self.edit_prompt,
+            self.edit_seed,
+            self.edit_split_overlap,
+        ]
 
         self.trim_source.change(
             on_edit_source_change,
@@ -496,6 +717,18 @@ class LatentEditorFields:
             queue=False,
             show_progress=False,
         )
+        self.edit_prev_btn.click(
+            on_edit_prev_window,
+            inputs=edit_action_inputs,
+            outputs=editor_outputs,
+            queue=False,
+        )
+        self.edit_next_btn.click(
+            on_edit_next_window,
+            inputs=edit_action_inputs,
+            outputs=editor_outputs,
+            queue=False,
+        )
         self.edit_split_overlap.change(
             on_edit_split_overlap_change,
             inputs=[self.edit_specs_state, self.edit_selected_idx_state, self.edit_split_overlap],
@@ -506,17 +739,9 @@ class LatentEditorFields:
         self.edit_play_window_btn.click(
             on_edit_play_window,
             inputs=[self.trim_source, self.edit_specs_state, self.edit_selected_idx_state],
-            outputs=[self.trim_video_preview, self.edit_status],
+            outputs=[self.edit_video_preview, self.edit_status],
             queue=False,
         )
-        edit_action_inputs = [
-            self.trim_source,
-            self.edit_specs_state,
-            self.edit_selected_idx_state,
-            self.edit_prompt,
-            self.edit_seed,
-            self.edit_split_overlap,
-        ]
         self.edit_apply_all_btn.click(
             on_edit_apply_all,
             inputs=edit_action_inputs,
@@ -563,6 +788,8 @@ class LatentEditorFields:
         self._latent_editor_handlers = {
             "source_change": on_edit_source_change,
             "window_change": on_edit_window_change,
+            "prev_window": on_edit_prev_window,
+            "next_window": on_edit_next_window,
             "split_overlap_change": on_edit_split_overlap_change,
             "play_window": on_edit_play_window,
             "apply_all": on_edit_apply_all,

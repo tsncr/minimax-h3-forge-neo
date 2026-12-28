@@ -326,15 +326,27 @@ class LatentEditorTests(unittest.TestCase):
             _make_dummy_checkpoint(ckpt, frames=124, seed=5, window_specs=specs)
             summary, loaded = latent_editor.load_editable_window_specs(ckpt)
 
-            choices = latent_editor.format_window_choices(loaded)
+            choices = latent_editor.format_window_choices(loaded, dirty_indices={1})
             self.assertEqual([val for _lbl, val in choices], ["0", "1"])
             self.assertIn("22f ov", choices[1][0])
+            self.assertIn("✏️", choices[1][0])
             self.assertIn("(empty)", choices[1][0])
 
-            table = latent_editor.format_window_table_md(summary, loaded, dirty=True)
+            dirty = latent_editor.dirty_window_indices(
+                loaded,
+                [loaded[0], {**loaded[1], "prompt": "changed"}],
+            )
+            self.assertEqual(dirty, {1})
+            self.assertEqual(latent_editor.dirty_window_indices(loaded, [loaded[0]]), {0, 1})
+
+            table = latent_editor.format_window_table_md(
+                summary, loaded, dirty=True, selected_idx=0, dirty_indices={1}
+            )
             self.assertIn("secret_dir_check.h3full.safetensors", table)
             self.assertNotIn(str(root), table)
             self.assertIn("unsaved edits", table)
+            self.assertIn("**▶ W1**", table)
+            self.assertIn("W2 ✏️", table)
             self.assertIn("\\|", table)
 
 
@@ -343,7 +355,7 @@ class LatentEditorGradioTests(unittest.TestCase):
     def test_gradio_panel_wires_latent_editor_and_end_to_end_flow(self):
         import gradio as gr
 
-        from forge_h3 import ui
+        from forge_h3 import ui, ui_quick_route
 
         ui.reset()
         self.addCleanup(ui.reset)
@@ -364,13 +376,18 @@ class LatentEditorGradioTests(unittest.TestCase):
 
         self.assertEqual(len(panel.inputs), 68)
         for ctrl in (
+            panel.edit_prev_btn,
             panel.edit_window_select,
+            panel.edit_next_btn,
             panel.edit_play_window_btn,
             panel.edit_prompt,
             panel.edit_seed,
             panel.edit_apply_all_btn,
             panel.edit_merge_next_btn,
             panel.edit_reset_btn,
+            panel.edit_start_frame,
+            panel.edit_end_frame,
+            panel.edit_video_preview,
             panel.edit_split_overlap,
             panel.edit_split_frame,
             panel.edit_split_btn,
@@ -390,6 +407,11 @@ class LatentEditorGradioTests(unittest.TestCase):
             ]
             _make_dummy_checkpoint(ckpt, frames=124, seed=10, window_specs=specs)
 
+            # Verify → Edit quick-route helper routes cleanly to trim_source target
+            routed_path, routed_status = ui_quick_route.route_selected(str(ckpt), "edit", [root])
+            self.assertEqual(Path(routed_path).resolve(), ckpt.resolve())
+            self.assertIn("Window Editor", routed_status["value"])
+
             with patch.object(
                 panel, "_latent_editor_handlers", handlers
             ), patch("forge_h3.video_save.allowed_video_roots", return_value=[root]):
@@ -398,18 +420,41 @@ class LatentEditorGradioTests(unittest.TestCase):
                 cur_specs, cur_idx = res[0], res[1]
                 self.assertEqual(len(cur_specs), 2)
                 self.assertEqual(cur_idx, 0)
-                self.assertEqual(res[5]["value"], "orig W1")
+                self.assertIn("**▶ W1**", res[2])
+                self.assertEqual(res[3]["interactive"], False)  # prev disabled on W1
+                self.assertEqual(res[5]["interactive"], True)  # next enabled on W1
+                self.assertEqual(res[7]["value"], "orig W1")
 
-                # Edit W1 & switch to W2 (flushes W1 edit)
-                res = handlers["window_change"](
-                    str(ckpt), cur_specs, cur_idx, "1", "edited W1", 111, extend.DEFAULT_OVERLAP_LABEL
+                # Edit W1 & click Next ▶ to switch to W2 (flushes W1 edit & marks W1 dirty)
+                res = handlers["next_window"](
+                    str(ckpt), cur_specs, cur_idx, "edited W1", 111, extend.DEFAULT_OVERLAP_LABEL
                 )
                 cur_specs, cur_idx = res[0], res[1]
                 self.assertEqual(cur_idx, 1)
                 self.assertEqual(cur_specs[0]["prompt"], "edited W1")
                 self.assertEqual(cur_specs[0]["seed"], 111)
-                self.assertEqual(res[5]["value"], "orig W2")
+                self.assertEqual(res[3]["interactive"], True)  # prev enabled on W2
+                self.assertEqual(res[5]["interactive"], False)  # next disabled on W2
+                self.assertEqual(res[7]["value"], "orig W2")
                 self.assertIn("unsaved edits", res[2])
+                self.assertIn("W1 ✏️", res[2])
+                self.assertIn("**▶ W2**", res[2])
+                self.assertEqual(res[14]["visible"], False)  # stale video preview cleared
+
+                # Prev ◀ returns to W1 preserving W2 edit
+                res = handlers["prev_window"](
+                    str(ckpt), cur_specs, cur_idx, "edited W2", 222, extend.DEFAULT_OVERLAP_LABEL
+                )
+                cur_specs, cur_idx = res[0], res[1]
+                self.assertEqual(cur_idx, 0)
+                self.assertEqual(cur_specs[1]["prompt"], "edited W2")
+
+                # Switch back to W2 via dropdown
+                res = handlers["window_change"](
+                    str(ckpt), cur_specs, cur_idx, "1", "edited W1", 111, extend.DEFAULT_OVERLAP_LABEL
+                )
+                cur_specs, cur_idx = res[0], res[1]
+                self.assertEqual(cur_idx, 1)
 
                 # Split W2 (10..37 lat => 34..124f; cut at 68f => 20 lat)
                 res = handlers["split"](
@@ -427,10 +472,19 @@ class LatentEditorGradioTests(unittest.TestCase):
                 self.assertEqual(len(cur_specs), 2)
                 self.assertEqual(cur_specs[1]["prompt"], "edited W2 merged")
 
+                # Play window outputs inline preview update cleanly
+                with patch.object(
+                    extend, "render_trim_preview_video", return_value=(str(root / "clip.mp4"), "mp4")
+                ):
+                    vid_upd, play_status = handlers["play_window"](str(ckpt), cur_specs, cur_idx)
+                    self.assertTrue(vid_upd["visible"])
+                    self.assertIn("Window W2", play_status["value"])
+
                 # Save copy & load into From-latent
                 res_save = handlers["save_from_latent"](
                     str(ckpt), cur_specs, cur_idx, "edited W2 merged", 222, extend.DEFAULT_OVERLAP_LABEL
                 )
+                self.assertNotIn("✏️", res_save[2])
                 hires_scale_upd, saved_copy_path = res_save[-2], res_save[-1]
                 self.assertEqual(hires_scale_upd["value"], video_hires.SCALE_FROM_LATENT)
                 self.assertTrue(Path(saved_copy_path).is_file())

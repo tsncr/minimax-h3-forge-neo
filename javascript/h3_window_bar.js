@@ -19,7 +19,7 @@
         if (!acc) return null;
         const btn = acc.querySelector(":scope > button.label-wrap");
         if (!btn) return acc;
-        const body = acc.querySelector(":scope > div:not(.label-wrap)");
+        const body = btn.nextElementSibling;
         const bodyOpen = body ? window.getComputedStyle(body).display !== "none" : false;
         const expanded = btn.getAttribute("aria-expanded") === "true"
             || btn.classList.contains("open")
@@ -61,6 +61,7 @@
         end: "Route selected recent latent (or latest saved if blank) to End anchor",
         from_latent: "Route selected recent latent (or latest saved if blank) to 2-Stage From latent",
         trim: "Route selected recent latent (or latest saved if blank) to Trim / Salvage / Splice and open the panel",
+        edit: "Route selected recent latent (or latest saved if blank) to the Window Prompt Editor and open it",
     };
 
     function getRefreshEntry(tab) {
@@ -94,7 +95,7 @@
     function isAccordionExpanded(acc) {
         if (!acc) return false;
         const btn = acc.querySelector(":scope > button.label-wrap");
-        const body = acc.querySelector(":scope > div:not(.label-wrap)");
+        const body = btn ? btn.nextElementSibling : null;
         const bodyOpen = body ? window.getComputedStyle(body).display !== "none" : false;
         return Boolean(
             (btn && (btn.getAttribute("aria-expanded") === "true" || btn.classList.contains("open")))
@@ -105,18 +106,18 @@
 
     function observeAutoRefreshForTab(tab) {
         if (typeof window.MutationObserver !== "function") return;
-        const trimStatus = document.getElementById(`${tab}_h3_trim_status`);
-        if (trimStatus && !observedTrimNodes.has(trimStatus)) {
-            observedTrimNodes.add(trimStatus);
-            const state = getRefreshEntry(tab);
-            state.lastStatusText = (trimStatus.textContent || "").trim();
+        for (const statusId of [`${tab}_h3_trim_status`, `${tab}_h3_edit_status`]) {
+            const statusNode = document.getElementById(statusId);
+            if (!statusNode || observedTrimNodes.has(statusNode)) continue;
+            observedTrimNodes.add(statusNode);
+            const nodeState = { lastText: (statusNode.textContent || "").trim() };
             const statusObs = new window.MutationObserver(() => {
-                const nextText = (trimStatus.textContent || "").trim();
-                if (!nextText || nextText === state.lastStatusText) return;
-                state.lastStatusText = nextText;
+                const nextText = (statusNode.textContent || "").trim();
+                if (!nextText || nextText === nodeState.lastText) return;
+                nodeState.lastText = nextText;
                 scheduleRecentRefresh(tab);
             });
-            statusObs.observe(trimStatus, { childList: true, subtree: true, characterData: true });
+            statusObs.observe(statusNode, { childList: true, subtree: true, characterData: true });
         }
         for (const accId of [`${tab}_h3_panel`, `${tab}_h3_trim_acc`]) {
             const acc = document.getElementById(accId);
@@ -146,6 +147,7 @@
             [`${tab}_h3_route_end`, QUICK_ROUTE_TOOLTIPS.end],
             [`${tab}_h3_route_from_latent`, QUICK_ROUTE_TOOLTIPS.from_latent],
             [`${tab}_h3_route_trim`, QUICK_ROUTE_TOOLTIPS.trim],
+            [`${tab}_h3_route_edit`, QUICK_ROUTE_TOOLTIPS.edit],
         ];
         for (const [id, tip] of map) {
             const btn = document.getElementById(id);
@@ -163,6 +165,18 @@
             setTimeout(() => {
                 trimAcc.scrollIntoView({ behavior: "smooth", block: "center" });
             }, 60);
+        }
+    }
+
+    function openEditorAccordions(tab) {
+        ensureAccordionOpen(`${tab}_h3_panel`);
+        ensureAccordionOpen(`${tab}_h3_continuation`);
+        ensureAccordionOpen(`${tab}_h3_trim_acc`);
+        const editorAcc = ensureAccordionOpen(`${tab}_h3_latent_editor_acc`);
+        if (editorAcc) {
+            setTimeout(() => {
+                editorAcc.scrollIntoView({ behavior: "smooth", block: "start" });
+            }, 80);
         }
     }
 
@@ -363,10 +377,16 @@
         document.addEventListener("click", (e) => {
             const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
             if (!target || typeof target.closest !== "function") return;
-            const btn = target.closest("#txt2img_h3_route_trim, #img2img_h3_route_trim");
+            const btn = target.closest(
+                "#txt2img_h3_route_trim, #img2img_h3_route_trim, #txt2img_h3_route_edit, #img2img_h3_route_edit"
+            );
             if (!btn || btn.disabled) return;
             const tab = btn.id.startsWith("img2img_") ? "img2img" : "txt2img";
-            openTrimAccordions(tab);
+            if (btn.id.endsWith("_h3_route_edit")) {
+                openEditorAccordions(tab);
+            } else {
+                openTrimAccordions(tab);
+            }
         });
     }
 

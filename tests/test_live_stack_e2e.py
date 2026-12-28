@@ -589,12 +589,27 @@ def test_live_gradio4_fastapi_ffmpeg_end_to_end(tmp_path):
                             const acc = document.getElementById(id);
                             if (!acc) return {id, found: false, open: false};
                             const btn = acc.querySelector(':scope > button.label-wrap');
-                            const body = acc.querySelector(':scope > div:not(.label-wrap)');
+                            const body = btn ? btn.nextElementSibling : null;
                             const bodyOpen = body ? window.getComputedStyle(body).display !== 'none' : false;
-                            return {id, found: true, open: bodyOpen || (btn?.getAttribute('aria-expanded') === 'true')};
+                            return {id, found: true, open: bodyOpen || (btn?.classList.contains('open') === true) || (btn?.getAttribute('aria-expanded') === 'true')};
                         })"""
                     )
                     assert all(a["found"] and a["open"] for a in acc_states), f"Nested Gradio accordions failed to open: {acc_states}"
+
+                    # 5b. Real Gradio 4.40.0 `→ Edit` opens the 4th nested Window Editor accordion too!
+                    page.click("#txt2img_h3_route_edit")
+                    page.wait_for_timeout(500)
+                    edit_state = page.evaluate(
+                        """() => {
+                            const acc = document.getElementById('txt2img_h3_latent_editor_acc');
+                            if (!acc) return {found: false, open: false};
+                            const btn = acc.querySelector(':scope > button.label-wrap');
+                            const body = btn ? btn.nextElementSibling : null;
+                            const bodyOpen = body ? window.getComputedStyle(body).display !== 'none' : false;
+                            return {found: true, open: bodyOpen || (btn?.classList.contains('open') === true) || (btn?.getAttribute('aria-expanded') === 'true')};
+                        }"""
+                    )
+                    assert edit_state["found"] and edit_state["open"], f"Window Editor accordion failed to open: {edit_state}"
 
                     # 6. Real `Clip name` + `Rename` on real Gradio 4.40.0 DOM renames entire bundle on disk!
                     page.fill("#txt2img_h3_clip_name textarea, #txt2img_h3_clip_name input", "rooftop_decel_e2e")

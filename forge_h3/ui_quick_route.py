@@ -17,6 +17,7 @@ _TARGET_LABELS = {
     "end": "End anchor",
     "from_latent": "From-latent",
     "trim": "Trim",
+    "edit": "Window Editor",
 }
 
 
@@ -116,6 +117,8 @@ def route_selected(selected: str | None, target: str, allowed_roots) -> tuple:
         return gr.update(value=video_hires.SCALE_FROM_LATENT), resolved, status
     if target == "trim":
         return resolved, status
+    if target == "edit":
+        return resolved, status
     raise ValueError(f"Unknown quick-route target: {target!r}")
 
 
@@ -202,6 +205,14 @@ class QuickRouteFields:
                     elem_id=f"{self.tab}_h3_route_trim",
                     elem_classes=["h3-quick-route-btn"],
                 )
+                self.route_edit_btn = gr.Button(
+                    "→ Edit",
+                    size="sm",
+                    scale=0,
+                    min_width=56,
+                    elem_id=f"{self.tab}_h3_route_edit",
+                    elem_classes=["h3-quick-route-btn"],
+                )
                 self.route_spot_repair_btn = gr.Button(
                     "→ Spot-Repair",
                     size="sm",
@@ -273,6 +284,9 @@ class QuickRouteFields:
         def route_to_trim(selected=None):
             return route_selected(selected, "trim", allowed_video_roots())
 
+        def route_to_edit(selected=None):
+            return route_selected(selected, "edit", allowed_video_roots())
+
         def on_clip_name_change(val=None):
             clip_naming.set_clip_name(self.tab, val)
 
@@ -309,6 +323,12 @@ class QuickRouteFields:
         )
         self.route_trim_btn.click(
             route_to_trim,
+            inputs=[self.recent_latent_picker],
+            outputs=[self.trim_source, self.quick_route_status],
+            **quiet,
+        )
+        self.route_edit_btn.click(
+            route_to_edit,
             inputs=[self.recent_latent_picker],
             outputs=[self.trim_source, self.quick_route_status],
             **quiet,
