@@ -114,6 +114,12 @@ def end_sampling(*, evict_lora: bool = True) -> None:
                 lora.evict_all_caches(clear_cuda=True)
             except Exception:
                 pass
+        try:
+            from . import block_prefetch
+
+            block_prefetch.clear_pinned_cache()
+        except Exception:
+            pass
 
 
 def reset_sampling(*, evict_lora: bool = True) -> None:
@@ -128,6 +134,12 @@ def reset_sampling(*, evict_lora: bool = True) -> None:
             lora.evict_all_caches(clear_cuda=True)
         except Exception:
             pass
+    try:
+        from . import block_prefetch
+
+        block_prefetch.clear_pinned_cache()
+    except Exception:
+        pass
 
 
 def _is_h3_text_encoder(asd: dict) -> bool:
@@ -474,6 +486,12 @@ def _hook_unload() -> None:
     types = release.h3_module_types()
 
     def unload_all_models(*args, **kwargs):
+        try:
+            from . import block_prefetch
+
+            block_prefetch.clear_pinned_cache()
+        except Exception:
+            pass
         try:
             from modules import sd_models
             if release.release_replaced(memory_management.current_loaded_models, sd_models.model_data.sd_model, types):

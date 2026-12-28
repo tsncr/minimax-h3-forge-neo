@@ -29,6 +29,10 @@ class _FakeEvent:
         if self.log is not None:
             self.log.append(f"event_record:{self.eid}:{stream.name}")
 
+    def synchronize(self):
+        if self.log is not None:
+            self.log.append(f"event_sync:{self.eid}:{self.recorded_on}")
+
 
 class _FakeStream:
     def __init__(self, name: str, log: list[str]):
@@ -228,7 +232,7 @@ class BlockPrefetchTests(unittest.TestCase):
         self.assertTrue(all(name == "compute" for _shape, name in moved_records))
 
     def test_quantized_tensor_rebuild_and_gguf_skipped(self):
-        # QuantizedTensor fallback rebuild pins _qdata + _params without mutating original mmap-like tensor
+        # QuantizedTensor staging copies _qdata + _params into slot buffers without mutating original mmap-like tensor
         qraw = torch.randint(0, 127, (4, 4), dtype=torch.int8)
         orig_ptr = qraw.untyped_storage().data_ptr()
         params = _FakeQParams(scale=torch.ones(4, dtype=torch.float32), zero=3)
@@ -237,22 +241,25 @@ class BlockPrefetchTests(unittest.TestCase):
         self.assertTrue(block_prefetch._is_offloaded_tensor(qt, torch.device("meta")))
         self.assertEqual(block_prefetch._tensor_nbytes(qt), 16)
 
-        with patch.object(torch.Tensor, "is_pinned", return_value=True), \
-             patch.object(torch.Tensor, "pin_memory", side_effect=lambda self=None, *a, **kw: qraw.clone()):
-            # Call via direct helper using a tensor whose clone simulates pinning
-            q_copy = qraw.clone()
-            scale_copy = params.scale.clone()
-            with patch.object(
-                block_prefetch,
-                "_pin_params_dataclass",
-                return_value=_FakeQParams(scale=scale_copy, zero=3),
-            ):
-                rebuilt, ok = block_prefetch._pin_cpu_tensor(qt)
-                self.assertTrue(ok)
-                self.assertIsInstance(rebuilt, _FakeQuantizedTensor)
-                self.assertEqual(rebuilt.shape, qt.shape)
-                self.assertEqual(qraw.untyped_storage().data_ptr(), orig_ptr)
-            del q_copy
+        slot = block_prefetch._STAGING_SLOTS[0]
+        with patch.object(
+            block_prefetch,
+            "_available_ram_bytes",
+            return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
+        ):
+            rebuilt, ok = block_prefetch._stage_cpu_tensor_in_slot(
+                slot,
+                qt,
+                allow_pin=True,
+                alloc_fn=lambda shape, dtype: torch.empty(shape, dtype=dtype),
+            )
+        self.assertTrue(ok)
+        self.assertIsInstance(rebuilt, _FakeQuantizedTensor)
+        self.assertEqual(rebuilt.shape, qt.shape)
+        self.assertTrue(torch.equal(rebuilt._qdata, qraw))
+        self.assertTrue(torch.equal(rebuilt._params.scale, params.scale))
+        self.assertEqual(qraw.untyped_storage().data_ptr(), orig_ptr)
+        self.assertNotEqual(rebuilt._qdata.untyped_storage().data_ptr(), orig_ptr)
 
         # ParameterGGUF is skipped cleanly
         gguf_t = _FakeGGUFParam(torch.zeros(4, 4))
@@ -396,6 +403,8 @@ class BlockPrefetchTests(unittest.TestCase):
             self.assertIs(blocks[i].lin.weight, orig_weights[i])
 
     def test_ram_safety_floor_and_cleanup_hooks(self):
+        self.assertEqual(block_prefetch.PREFETCH_STAGING_SLOTS, 2)
+        self.assertEqual(block_prefetch.PREFETCH_MAX_PINNED_BYTES, 2 * 1024**3)
         t = torch.zeros(16, 16, dtype=torch.float32)
         pin_calls = 0
 
@@ -404,8 +413,9 @@ class BlockPrefetchTests(unittest.TestCase):
             pin_calls += 1
             return src.clone(), True
 
+        slot = block_prefetch._STAGING_SLOTS[0]
         with patch.object(block_prefetch, "_available_ram_bytes", return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES):
-            _res, ok = block_prefetch._get_pinned_source(t, allow_pin=True, pin_fn=_pinner)
+            _res, ok = block_prefetch._stage_cpu_tensor_in_slot(slot, t, allow_pin=True, pin_fn=_pinner)
             self.assertFalse(ok)
             self.assertEqual(pin_calls, 0)
 
@@ -414,23 +424,24 @@ class BlockPrefetchTests(unittest.TestCase):
             "_available_ram_bytes",
             return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
         ):
-            _res, ok = block_prefetch._get_pinned_source(t, allow_pin=True, pin_fn=_pinner)
+            _res, ok = block_prefetch._stage_cpu_tensor_in_slot(slot, t, allow_pin=True, pin_fn=_pinner)
             self.assertTrue(ok)
             self.assertEqual(pin_calls, 1)
             self.assertGreater(block_prefetch._PINNED_BYTES, 0)
 
-        # oom_recovery.unload_all_models clears pinned cache
+        # oom_recovery.unload_all_models clears staging pool
         oom_recovery.unload_all_models(mm=types.SimpleNamespace(unload_all_models=lambda: None))
         self.assertEqual(block_prefetch._PINNED_BYTES, 0)
-        self.assertEqual(len(block_prefetch._PINNED_CACHE), 0)
+        self.assertTrue(all(len(s.buffers) == 0 for s in block_prefetch._STAGING_SLOTS))
 
-        # Re-populate and verify release.release_replaced clears pinned cache
+        # Re-populate and verify release.release_replaced clears staging pool
+        slot.used.clear()
         with patch.object(
             block_prefetch,
             "_available_ram_bytes",
             return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
         ):
-            _res, ok = block_prefetch._get_pinned_source(t, allow_pin=True, pin_fn=_pinner)
+            _res, ok = block_prefetch._stage_cpu_tensor_in_slot(slot, t, allow_pin=True, pin_fn=_pinner)
             self.assertTrue(ok)
         self.assertGreater(block_prefetch._PINNED_BYTES, 0)
 
@@ -439,6 +450,125 @@ class BlockPrefetchTests(unittest.TestCase):
         released = release.release_replaced([fake_loaded], object(), (_TinyBlock,))
         self.assertEqual(released, 1)
         self.assertEqual(block_prefetch._PINNED_BYTES, 0)
+
+    def test_two_slot_reuse_bounded_ram_and_distinct_same_shape_tensors(self):
+        class _TwoNormBlock(nn.Module):
+            def __init__(self, fill_a: float, fill_b: float):
+                super().__init__()
+                self.lin_a = nn.Linear(4, 4, bias=False)
+                self.lin_b = nn.Linear(4, 4, bias=False)
+                with torch.no_grad():
+                    self.lin_a.weight.fill_(fill_a)
+                    self.lin_b.weight.fill_(fill_b)
+
+        blocks = [_TwoNormBlock(float(i + 1), float(100 + i)) for i in range(6)]
+        per_block_bytes = 2 * 4 * 4 * 4  # two 4x4 float32 weights
+        alloc_calls = 0
+        log: list[str] = []
+        seen_vals: list[tuple[float, float]] = []
+
+        def _alloc(shape, dtype):
+            nonlocal alloc_calls
+            alloc_calls += 1
+            return torch.empty(shape, dtype=dtype)
+
+        def _run_block(i: int, b: _TwoNormBlock):
+            seen_vals.append((float(b.lin_a.weight[0, 0].item()), float(b.lin_b.weight[0, 0].item())))
+
+        with patch.object(
+            block_prefetch,
+            "_available_ram_bytes",
+            return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 16 * 1024 * 1024,
+        ):
+            block_prefetch.run_blocks(
+                blocks,
+                _run_block,
+                device=torch.device("meta"),
+                lora_dtype=torch.float32,
+                enabled=True,
+                stream_factory=lambda _d: (_FakeStream("compute", log), _FakeStream("copy", log)),
+                event_factory=lambda: _FakeEvent(log),
+                alloc_fn=_alloc,
+                move_fn=lambda src, _d, dtype=None: src.clone(),
+            )
+
+        # Only 2 slots worth of buffers allocated across 6 identical offloaded blocks.
+        self.assertEqual(alloc_calls, 4)  # 2 slots x 2 same-shape tensors
+        self.assertEqual(block_prefetch._PINNED_BYTES, 2 * per_block_bytes)
+        # Slot copy_done_event synchronized before reusing slots 0 and 1 for blocks 2..5.
+        copy_syncs = [e for e in log if e.startswith("event_sync:") and e.endswith(":copy")]
+        self.assertEqual(len(copy_syncs), 4)
+        # Every block got its own exact distinct values (no cross-block or same-shape overwrite).
+        self.assertEqual(seen_vals, [(float(i + 1), float(100 + i)) for i in range(6)])
+
+    def test_clear_pinned_cache_syncs_pending_slot_events(self):
+        log: list[str] = []
+        ev = _FakeEvent(log)
+        ev.record(_FakeStream("copy", log))
+        slot = block_prefetch._STAGING_SLOTS[0]
+        slot.copy_done_event = ev
+        slot.buffers[((4,), torch.float32)] = [torch.empty(4)]
+        block_prefetch._PINNED_BYTES = 16
+
+        freed = block_prefetch.clear_pinned_cache()
+        self.assertEqual(freed, 16)
+        self.assertEqual(block_prefetch._PINNED_BYTES, 0)
+        self.assertIsNone(slot.copy_done_event)
+        self.assertEqual(len(slot.buffers), 0)
+        self.assertTrue(any(e.startswith("event_sync:") and e.endswith(":copy") for e in log))
+
+    def test_end_and_reset_sampling_clear_staging_pool(self):
+        import importlib
+        import sys
+
+        from test_forge_contracts import _patches_modules
+
+        import forge_h3.native as native_pkg
+
+        had_attr = hasattr(native_pkg, "patches")
+        prev_attr = getattr(native_pkg, "patches", None)
+        try:
+            with patch.dict(sys.modules, _patches_modules()):
+                sys.modules.pop("forge_h3.native.patches", None)
+                patches_mod = importlib.import_module("forge_h3.native.patches")
+
+                slot = block_prefetch._STAGING_SLOTS[0]
+                t = torch.ones(8, 8, dtype=torch.float32)
+                with patch.object(
+                    block_prefetch,
+                    "_available_ram_bytes",
+                    return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
+                ):
+                    _, ok = block_prefetch._stage_cpu_tensor_in_slot(
+                        slot, t, allow_pin=True, alloc_fn=lambda shape, dtype: torch.empty(shape, dtype=dtype)
+                    )
+                    self.assertTrue(ok)
+                self.assertGreater(block_prefetch._PINNED_BYTES, 0)
+                with patch.object(patches_mod.progress, "start"), \
+                     patch.object(patches_mod.progress, "stop"), \
+                     patch.object(patches_mod.progress, "reset_live_preview_step"):
+                    patches_mod.begin_sampling()
+                    patches_mod.end_sampling(evict_lora=False)
+                    self.assertEqual(block_prefetch._PINNED_BYTES, 0)
+                    self.assertTrue(all(len(s.buffers) == 0 for s in block_prefetch._STAGING_SLOTS))
+
+                    with patch.object(
+                        block_prefetch,
+                        "_available_ram_bytes",
+                        return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
+                    ):
+                        _, ok = block_prefetch._stage_cpu_tensor_in_slot(
+                            slot, t, allow_pin=True, alloc_fn=lambda shape, dtype: torch.empty(shape, dtype=dtype)
+                        )
+                        self.assertTrue(ok)
+                    self.assertGreater(block_prefetch._PINNED_BYTES, 0)
+                    patches_mod.reset_sampling(evict_lora=False)
+                    self.assertEqual(block_prefetch._PINNED_BYTES, 0)
+        finally:
+            if had_attr:
+                native_pkg.patches = prev_attr
+            elif hasattr(native_pkg, "patches"):
+                delattr(native_pkg, "patches")
 
     def test_reserve_bytes_and_reserve_video_headroom(self):
         blocks = nn.ModuleList([_TinyBlock(16), _TinyBlock(16)])
@@ -485,14 +615,17 @@ class BlockPrefetchTests(unittest.TestCase):
         self.assertEqual(p_on.sd_model.forge_objects.unet.extra - p_off.sd_model.forge_objects.unet.extra, 2 * expected_one)
 
     def test_integration_before_sampling_toggles_engine_and_clears_cache(self):
-        # Populate cache first
+        # Populate staging pool first
         t = torch.zeros(16, 16, dtype=torch.float32)
+        slot = block_prefetch._STAGING_SLOTS[0]
         with patch.object(
             block_prefetch,
             "_available_ram_bytes",
             return_value=block_prefetch.PREFETCH_MIN_FREE_RAM_BYTES + 1024 * 1024,
         ):
-            _res, ok = block_prefetch._get_pinned_source(t, allow_pin=True, pin_fn=lambda s: (s.clone(), True))
+            _res, ok = block_prefetch._stage_cpu_tensor_in_slot(
+                slot, t, allow_pin=True, pin_fn=lambda s: (s.clone(), True)
+            )
             self.assertTrue(ok)
         self.assertGreater(block_prefetch._PINNED_BYTES, 0)
 

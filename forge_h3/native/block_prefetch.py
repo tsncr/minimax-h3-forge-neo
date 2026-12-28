@@ -3,8 +3,9 @@
 When Forge Neo partially or fully offloads the H3 DiT to system RAM, Forge's default
 ``LowVramPatch`` copies each Linear weight synchronously on the compute stream right
 before its matmul, stalling the GPU on every layer. This module overlaps those H2D
-copies at DiT-block granularity using a dedicated CUDA copy stream and lazily cached
-pinned host memory copies (leaving ``filebacked.py``'s original mmap views untouched).
+copies at DiT-block granularity using a dedicated CUDA copy stream and a 2-slot
+reusable pinned host staging pool (~0.8 GiB for INT8 ConvRot, hard-capped at 2 GiB;
+leaving ``filebacked.py``'s original mmap views untouched).
 
 The fast path when disabled or when every block is already resident on the target
 device performs zero stream creation, zero pinning, and zero allocations.
@@ -23,11 +24,20 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+PREFETCH_STAGING_SLOTS = 2
 PREFETCH_MIN_FREE_RAM_BYTES = 6 * 1024**3
-PREFETCH_MAX_PINNED_BYTES = 24 * 1024**3
+PREFETCH_MAX_PINNED_BYTES = 2 * 1024**3
 PREFETCH_MAX_RESERVE_BYTES = 1536 * 1024**2
 
-_PINNED_CACHE: dict[tuple[int, int, tuple[int, ...], torch.dtype], tuple[torch.Tensor, int]] = {}
+
+@dataclass
+class _StagingSlot:
+    buffers: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = dataclasses.field(default_factory=dict)
+    used: dict[tuple[tuple[int, ...], torch.dtype], int] = dataclasses.field(default_factory=dict)
+    copy_done_event: Any = None
+
+
+_STAGING_SLOTS: list[_StagingSlot] = [_StagingSlot() for _ in range(PREFETCH_STAGING_SLOTS)]
 _PINNED_BYTES: int = 0
 _COPY_STREAMS: dict[int, Any] = {}
 _LOGGED_KEYS: set[tuple[int, int, int]] = set()
@@ -43,11 +53,27 @@ class _StagedBlock:
     pinned_count: int = 0
 
 
+def _sync_slot_event(slot: _StagingSlot) -> None:
+    ev = slot.copy_done_event
+    if ev is None:
+        return
+    sync = getattr(ev, "synchronize", None)
+    if callable(sync):
+        try:
+            sync()
+        except Exception:
+            pass
+    slot.copy_done_event = None
+
+
 def clear_pinned_cache() -> int:
-    """Release all cached pinned host tensor copies and reset diagnostic log dedup."""
+    """Synchronize any in-flight copies and release all reusable pinned staging buffers."""
     global _PINNED_BYTES
     freed = _PINNED_BYTES
-    _PINNED_CACHE.clear()
+    for slot in _STAGING_SLOTS:
+        _sync_slot_event(slot)
+        slot.buffers.clear()
+        slot.used.clear()
     _PINNED_BYTES = 0
     _LOGGED_KEYS.clear()
     return freed
@@ -163,93 +189,145 @@ def _is_pinned(tensor: torch.Tensor) -> bool:
         return False
 
 
-def _pin_params_dataclass(params: Any) -> Any:
+def _alloc_pinned_buffer(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor | None:
+    try:
+        buf = torch.empty(shape, dtype=dtype, pin_memory=True)
+        return buf if buf.is_pinned() else None
+    except Exception:
+        return None
+
+
+def _can_allocate_pinned(nbytes: int) -> bool:
+    if nbytes <= 0 or _PINNED_BYTES + nbytes > PREFETCH_MAX_PINNED_BYTES:
+        return False
+    avail = _available_ram_bytes()
+    if avail is not None and avail - nbytes < PREFETCH_MIN_FREE_RAM_BYTES:
+        return False
+    return True
+
+
+def _acquire_slot_buffer(
+    slot: _StagingSlot,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    nbytes: int,
+    *,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None = None,
+) -> torch.Tensor | None:
+    global _PINNED_BYTES
+    spec = (tuple(shape), dtype)
+    idx = slot.used.get(spec, 0)
+    bucket = slot.buffers.setdefault(spec, [])
+    if idx < len(bucket):
+        slot.used[spec] = idx + 1
+        return bucket[idx]
+    if not _can_allocate_pinned(nbytes):
+        return None
+    allocator = alloc_fn or _alloc_pinned_buffer
+    try:
+        buf = allocator(spec[0], dtype)
+    except Exception:
+        return None
+    if buf is None:
+        return None
+    bucket.append(buf)
+    slot.used[spec] = idx + 1
+    _PINNED_BYTES += nbytes
+    return buf
+
+
+def _stage_raw_in_slot(
+    slot: _StagingSlot,
+    tensor: torch.Tensor,
+    *,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None = None,
+    pin_fn: Callable[[torch.Tensor], tuple[torch.Tensor, bool]] | None = None,
+) -> tuple[torch.Tensor, bool]:
+    global _PINNED_BYTES
+    raw = tensor.data if type(tensor) is nn.Parameter else tensor
+    if _is_pinned(raw):
+        return raw, True
+    shape = tuple(raw.shape)
+    dtype = raw.dtype
+    nbytes = int(raw.numel()) * int(raw.element_size())
+    spec = (shape, dtype)
+    idx = slot.used.get(spec, 0)
+    bucket = slot.buffers.setdefault(spec, [])
+    if idx < len(bucket):
+        buf = bucket[idx]
+        slot.used[spec] = idx + 1
+        buf.copy_(raw)
+        return buf, True
+    if alloc_fn is not None or pin_fn is None:
+        buf = _acquire_slot_buffer(slot, shape, dtype, nbytes, alloc_fn=alloc_fn)
+        if buf is None:
+            return raw, False
+        buf.copy_(raw)
+        return buf, True
+    if not _can_allocate_pinned(nbytes):
+        return raw, False
+    try:
+        pinned, ok = pin_fn(raw)
+    except Exception:
+        return raw, False
+    if not ok:
+        return raw, False
+    bucket.append(pinned)
+    slot.used[spec] = idx + 1
+    _PINNED_BYTES += nbytes
+    return pinned, True
+
+
+def _stage_params_dataclass_in_slot(
+    slot: _StagingSlot,
+    params: Any,
+    *,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None = None,
+    pin_fn: Callable[[torch.Tensor], tuple[torch.Tensor, bool]] | None = None,
+) -> Any:
     if not dataclasses.is_dataclass(params):
         return params
     updates: dict[str, Any] = {}
     for field in dataclasses.fields(params):
         val = getattr(params, field.name, None)
         if isinstance(val, torch.Tensor) and val.device.type == "cpu" and val.numel() > 0:
-            try:
-                updates[field.name] = val if val.is_pinned() else val.pin_memory()
-            except Exception:
-                return params
+            staged, ok = _stage_raw_in_slot(slot, val, alloc_fn=alloc_fn, pin_fn=pin_fn)
+            if ok:
+                updates[field.name] = staged
     return dataclasses.replace(params, **updates) if updates else params
 
 
-def _pin_cpu_tensor(tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
-    """Return a pinned host copy of ``tensor`` without mutating it or its mmap storage."""
-    if not hasattr(tensor, "_qdata"):
-        if type(tensor) in (torch.Tensor, nn.Parameter):
-            raw = tensor.data if isinstance(tensor, nn.Parameter) else tensor
-            try:
-                if raw.is_pinned():
-                    return raw, True
-                pinned = raw.pin_memory()
-                if pinned.is_pinned():
-                    return pinned, True
-                return raw, False
-            except Exception:
-                return raw, False
-        return tensor, False
-
-    try:
-        pinned = tensor.pin_memory()
-        if _is_pinned(pinned):
-            return pinned, True
-    except Exception:
-        pass
-
-    if hasattr(tensor, "_layout_cls") and hasattr(tensor, "_params"):
-        try:
-            qdata = tensor._qdata
-            q_pinned = qdata if qdata.is_pinned() else qdata.pin_memory()
-            pinned_params = _pin_params_dataclass(tensor._params)
-            rebuilt = type(tensor)(q_pinned, tensor._layout_cls, pinned_params)
-            if _is_pinned(rebuilt) and rebuilt.shape == tensor.shape:
-                return rebuilt, True
-        except Exception:
-            pass
-    return tensor, False
-
-
-def _get_pinned_source(
+def _stage_cpu_tensor_in_slot(
+    slot: _StagingSlot,
     tensor: torch.Tensor,
     *,
     allow_pin: bool,
     pin_fn: Callable[[torch.Tensor], tuple[torch.Tensor, bool]] | None = None,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, bool]:
-    global _PINNED_BYTES
+    """Copy a CPU tensor (or ``QuantizedTensor`` payload/params) into a reusable pinned slot buffer."""
     if not allow_pin:
         if type(tensor) is nn.Parameter and not hasattr(tensor, "_qdata"):
             return tensor.data, False
         return tensor, False
 
-    ptr = _storage_ptr(tensor)
-    if ptr is None:
-        return tensor, False
-    key = (id(tensor), ptr, tuple(tensor.shape), tensor.dtype)
-    cached = _PINNED_CACHE.get(key)
-    if cached is not None:
-        return cached[0], True
-
-    nbytes = _tensor_nbytes(tensor)
-    if nbytes <= 0 or _PINNED_BYTES + nbytes > PREFETCH_MAX_PINNED_BYTES:
-        return tensor, False
-    avail = _available_ram_bytes()
-    if avail is not None and avail - nbytes < PREFETCH_MIN_FREE_RAM_BYTES:
+    if not hasattr(tensor, "_qdata"):
+        if type(tensor) in (torch.Tensor, nn.Parameter):
+            return _stage_raw_in_slot(slot, tensor, alloc_fn=alloc_fn, pin_fn=pin_fn)
         return tensor, False
 
-    pinner = pin_fn or _pin_cpu_tensor
-    try:
-        pinned, ok = pinner(tensor)
-    except Exception:
-        return tensor, False
-    if ok:
-        _PINNED_CACHE[key] = (pinned, nbytes)
-        _PINNED_BYTES += nbytes
-        return pinned, True
-    return pinned, False
+    if hasattr(tensor, "_layout_cls") and hasattr(tensor, "_params"):
+        try:
+            q_buf, ok = _stage_raw_in_slot(slot, tensor._qdata, alloc_fn=alloc_fn, pin_fn=pin_fn)
+            if not ok:
+                return tensor, False
+            staged_params = _stage_params_dataclass_in_slot(slot, tensor._params, alloc_fn=alloc_fn, pin_fn=pin_fn)
+            rebuilt = type(tensor)(q_buf, tensor._layout_cls, staged_params)
+            if rebuilt.shape == tensor.shape:
+                return rebuilt, True
+        except Exception:
+            pass
+    return tensor, False
 
 
 def _record_stream_one(obj: Any, stream: Any) -> None:
@@ -349,6 +427,7 @@ def _prefetch_block(
         list[tuple[nn.Module, str, torch.Tensor]],
         list[Any],
     ],
+    slot: _StagingSlot,
     target_device: torch.device,
     lora_dtype: torch.dtype,
     copy_stream: Any,
@@ -356,6 +435,7 @@ def _prefetch_block(
     *,
     allow_pin: bool,
     pin_fn: Callable[[torch.Tensor], tuple[torch.Tensor, bool]] | None,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None,
     move_fn: Callable[..., torch.Tensor] | None,
     prev_done_event: Any,
 ) -> _StagedBlock | None:
@@ -377,18 +457,25 @@ def _prefetch_block(
                 return moved.to(dtype=dtype) if dtype is not None and moved.dtype != dtype else moved
         return _default_move(src, dev, dtype=dtype)
 
+    _sync_slot_event(slot)
+    slot.used.clear()
+
     try:
         with _stream_ctx(copy_stream):
             if prev_done_event is not None:
                 copy_stream.wait_event(prev_done_event)
             for mod, name, orig_param in param_entries:
-                src, was_pinned = _get_pinned_source(orig_param, allow_pin=allow_pin, pin_fn=pin_fn)
+                src, was_pinned = _stage_cpu_tensor_in_slot(
+                    slot, orig_param, allow_pin=allow_pin, pin_fn=pin_fn, alloc_fn=alloc_fn
+                )
                 if was_pinned:
                     pinned_count += 1
                 gpu_tensor = _move(src, target_device)
                 param_swaps.append((mod, name, orig_param, _as_param(gpu_tensor, orig_param)))
             for mod, name, orig_buf in buffer_entries:
-                src, was_pinned = _get_pinned_source(orig_buf, allow_pin=allow_pin, pin_fn=pin_fn)
+                src, was_pinned = _stage_cpu_tensor_in_slot(
+                    slot, orig_buf, allow_pin=allow_pin, pin_fn=pin_fn, alloc_fn=alloc_fn
+                )
                 if was_pinned:
                     pinned_count += 1
                 gpu_tensor = _move(src, target_device)
@@ -400,11 +487,15 @@ def _prefetch_block(
                     down_id = id(down)
                     moved_down = moved_downs.get(down_id)
                     if moved_down is None:
-                        down_src, d_pinned = _get_pinned_source(down, allow_pin=allow_pin, pin_fn=pin_fn)
+                        down_src, d_pinned = _stage_cpu_tensor_in_slot(
+                            slot, down, allow_pin=allow_pin, pin_fn=pin_fn, alloc_fn=alloc_fn
+                        )
                         if d_pinned:
                             pinned_count += 1
                         moved_down = moved_downs[down_id] = _move(down_src, target_device, dtype=lora_dtype)
-                    up_src, u_pinned = _get_pinned_source(up, allow_pin=allow_pin, pin_fn=pin_fn)
+                    up_src, u_pinned = _stage_cpu_tensor_in_slot(
+                        slot, up, allow_pin=allow_pin, pin_fn=pin_fn, alloc_fn=alloc_fn
+                    )
                     if u_pinned:
                         pinned_count += 1
                     moved_up = _move(up_src, target_device, dtype=lora_dtype)
@@ -412,9 +503,17 @@ def _prefetch_block(
                 lora_swaps.append((hook, lora_key, moved_terms))
             ready_event = event_factory()
             ready_event.record(copy_stream)
+            slot.copy_done_event = ready_event
     except RuntimeError as exc:
         if not oom_recovery.is_oom_error(exc):
             raise
+        try:
+            with _stream_ctx(copy_stream):
+                abort_ev = event_factory()
+                abort_ev.record(copy_stream)
+                slot.copy_done_event = abort_ev
+        except Exception:
+            pass
         param_swaps.clear()
         buffer_swaps.clear()
         lora_swaps.clear()
@@ -448,6 +547,7 @@ def run_blocks(
     stream_factory: Callable[[torch.device], tuple[Any, Any]] | None = None,
     event_factory: Callable[[], Any] | None = None,
     pin_fn: Callable[[torch.Tensor], tuple[torch.Tensor, bool]] | None = None,
+    alloc_fn: Callable[[tuple[int, ...], torch.dtype], torch.Tensor | None] | None = None,
     move_fn: Callable[..., torch.Tensor] | None = None,
 ) -> None:
     """Run ``blocks`` with optional 1-block-ahead async H2D prefetch for offloaded blocks."""
@@ -473,26 +573,31 @@ def run_blocks(
         compute_stream = torch.cuda.current_stream(device)
         copy_stream = _get_copy_stream(device)
     ev_factory = event_factory or torch.cuda.Event
-    allow_pin = (device.type == "cuda") or (pin_fn is not None)
+    allow_pin = (device.type == "cuda") or (pin_fn is not None) or (alloc_fn is not None)
 
     in_flight: dict[int, _StagedBlock] = {}
     prev_done_event: Any = None
+    next_slot = 0
     prefetch_aborted = False
     logged = False
 
     def _maybe_prefetch(idx: int) -> None:
-        nonlocal prefetch_aborted, logged
+        nonlocal prefetch_aborted, logged, next_slot
         if prefetch_aborted or idx not in offloaded_map or idx in in_flight:
             return
+        slot = _STAGING_SLOTS[next_slot % len(_STAGING_SLOTS)]
+        next_slot += 1
         staged = _prefetch_block(
             idx,
             offloaded_map[idx],
+            slot,
             device,
             lora_dtype,
             copy_stream,
             ev_factory,
             allow_pin=allow_pin,
             pin_fn=pin_fn,
+            alloc_fn=alloc_fn,
             move_fn=move_fn,
             prev_done_event=prev_done_event,
         )
@@ -507,7 +612,7 @@ def run_blocks(
                 _LOGGED_KEYS.add(log_key)
                 print(
                     f"[MiniMax H3] Async block prefetch: streaming {len(offloaded_map)}/{len(blocks)} "
-                    f"offloaded DiT blocks"
+                    f"offloaded DiT blocks (2-slot staging pool)"
                 )
 
     try:
