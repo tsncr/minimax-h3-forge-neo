@@ -505,9 +505,11 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
             Radio=_FakeComp, Checkbox=_FakeComp, Image=_FakeComp,
             File=_FakeComp, Markdown=_FakeComp, Slider=_FakeComp,
             Dropdown=_FakeComp, Textbox=_FakeComp, Button=_FakeComp,
-            Video=_FakeComp, State=_FakeComp,
+            Video=_FakeComp, State=_FakeComp, Number=_FakeComp,
             update=lambda **kw: dict(kw),
         )
+
+        from forge_h3 import ui_latent_editor
 
         class _FakePanel(ui_continuation.ContinuationFields):
             def __init__(self):
@@ -521,11 +523,13 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
                 self.guide_video = _FakeComp(value=None)
                 self.guide_audio = _FakeComp(value=None)
                 self.soundtrack = _FakeComp(value="Generated")
+                self.hires_scale = _FakeComp(value="Off")
+                self.hires_source_latent = _FakeComp(value=None)
 
             def accel_prompt_bar_row(self, _start_hidden):
                 pass
 
-        with patch.object(ui_continuation, "gr", fake_gr):
+        with patch.object(ui_continuation, "gr", fake_gr), patch.object(ui_latent_editor, "gr", fake_gr):
             panel = _FakePanel()
             hidden = []
             panel.continuation_prompt_bar(False, hidden.append)

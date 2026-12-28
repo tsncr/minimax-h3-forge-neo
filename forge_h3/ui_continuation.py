@@ -6,6 +6,7 @@ import gradio as gr
 
 from . import clip_naming, extend, keyframes
 from .contracts import GENERATED_SOUNDTRACK, STILL_VARIANTS, H3Error
+from .ui_latent_editor import LatentEditorFields
 
 TRIM_MODE_FIRST = "Keep first half"
 TRIM_MODE_SECOND = "Keep second half (front-trim)"
@@ -14,7 +15,7 @@ TRIM_MODE_MIDDLE = "Keep middle (extract slice)"
 TRIM_MODES = (TRIM_MODE_FIRST, TRIM_MODE_SECOND, TRIM_MODE_EXCISE, TRIM_MODE_MIDDLE)
 
 
-class ContinuationFields:
+class ContinuationFields(LatentEditorFields):
     """Builds and binds the H3 prompt stitching bar and continuation accordion for a Panel with `self.tab`."""
 
     def continuation_prompt_bar(self, is_img2img: bool, start_hidden):
@@ -186,7 +187,7 @@ class ContinuationFields:
                 elem_id=f"{self.tab}_h3_cont_prompts",
             )
             start_hidden(self.cont_prompts)
-            with gr.Accordion("Trim / Salvage / Splice latent", open=False,
+            with gr.Accordion("Trim / Salvage / Splice / Edit latent", open=False,
                               elem_id=f"{self.tab}_h3_trim_acc"):
                 gr.Markdown(
                     "Trim or splice a `.h3cont` or `.h3full` latent on H3's causal `17k + 5` frame grid "
@@ -335,6 +336,7 @@ class ContinuationFields:
                     start_hidden(self.trim_bridge_btn)
                 self.trim_status = gr.Markdown("", visible=False, elem_id=f"{self.tab}_h3_trim_status")
                 start_hidden(self.trim_status)
+                self.latent_editor_accordion_fields(start_hidden)
 
     @property
     def continuation_inputs(self):
@@ -1294,6 +1296,7 @@ class ContinuationFields:
                 queue=False,
                 show_progress=False,
             )
+        self.bind_latent_editor(_latent_preview_env)
         self.trim_source.change(
             on_trim_video_reset,
             inputs=[],

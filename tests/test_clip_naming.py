@@ -583,8 +583,8 @@ class QuickRouteClipNamingUITests(unittest.TestCase):
             from forge_h3 import temporal_desmear
 
             with _isolated_fake_gradio(
-                fake_gr, ("ui_media", "ui_continuation", "ui_accel", "ui_quick_route", "ui")
-            ) as (_ui_media, _ui_cont, _ui_accel, ui_qr, ui), patch.object(
+                fake_gr, ("ui_media", "ui_latent_editor", "ui_continuation", "ui_accel", "ui_quick_route", "ui")
+            ) as (_ui_media, _ui_latent_editor, _ui_cont, _ui_accel, ui_qr, ui), patch.object(
                 temporal_desmear, "model_status", return_value=(False, "")
             ):
                 ui.reset()

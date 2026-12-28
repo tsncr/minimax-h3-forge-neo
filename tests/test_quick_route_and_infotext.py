@@ -788,8 +788,8 @@ class QuickRouteAndPanelAbiTests(unittest.TestCase):
     def test_panel_inputs_abi_quick_route_placement_and_infotext_wiring(self):
         fake_gr = _fake_gradio_module()
         with _isolated_fake_gradio(
-            fake_gr, ("ui_media", "ui_continuation", "ui_accel", "ui_quick_route", "ui")
-        ) as (_ui_media, _ui_continuation, _ui_accel, ui_quick_route, ui), patch.object(
+            fake_gr, ("ui_media", "ui_latent_editor", "ui_continuation", "ui_accel", "ui_quick_route", "ui")
+        ) as (_ui_media, _ui_latent_editor, _ui_continuation, _ui_accel, ui_quick_route, ui), patch.object(
             temporal_desmear, "model_status", return_value=(False, "")
         ):
 

@@ -661,6 +661,7 @@ class TrimLatentTests(unittest.TestCase):
             Textbox=_FakeComp,
             Button=_FakeComp,
             State=_FakeComp,
+            Number=_FakeComp,
             update=lambda **kw: kw,
         )
 
@@ -672,9 +673,13 @@ class TrimLatentTests(unittest.TestCase):
         sentinel = object()
         saved_mod = sys.modules.get("forge_h3.ui_continuation", sentinel)
         saved_attr = getattr(forge_h3, "ui_continuation", sentinel)
+        saved_ed_mod = sys.modules.get("forge_h3.ui_latent_editor", sentinel)
+        saved_ed_attr = getattr(forge_h3, "ui_latent_editor", sentinel)
         try:
             with patch.dict(sys.modules, {"gradio": fake_gr}):
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
                 sys.modules.pop("forge_h3.ui_continuation", None)
+                importlib.import_module("forge_h3.ui_latent_editor")
                 ui_continuation = importlib.import_module("forge_h3.ui_continuation")
 
             class _FakePanel(ui_continuation.ContinuationFields):
@@ -689,6 +694,8 @@ class TrimLatentTests(unittest.TestCase):
                     self.guide_audio = _FakeComp(value=None)
                     self.soundtrack = _FakeComp(value="")
                     self.cont_direction = _FakeComp(value=self.extend.DIRECTION_FORWARD)
+                    self.hires_scale = _FakeComp(value="Off")
+                    self.hires_source_latent = _FakeComp(value=None)
                     self.extend = _load_extend()
 
                 def accel_prompt_bar_row(self, _start_hidden):
@@ -811,6 +818,15 @@ class TrimLatentTests(unittest.TestCase):
                     delattr(forge_h3, "ui_continuation")
             else:
                 forge_h3.ui_continuation = saved_attr
+            if saved_ed_mod is sentinel:
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
+            else:
+                sys.modules["forge_h3.ui_latent_editor"] = saved_ed_mod
+            if saved_ed_attr is sentinel:
+                if hasattr(forge_h3, "ui_latent_editor"):
+                    delattr(forge_h3, "ui_latent_editor")
+            else:
+                forge_h3.ui_latent_editor = saved_ed_attr
 
     def test_filmstrip_mode_aware_footer_cache_and_font_fallback(self):
         ext = self.extend
@@ -999,15 +1015,20 @@ class TrimLatentTests(unittest.TestCase):
             Textbox=_FakeComp,
             Button=_FakeComp,
             State=_FakeComp,
+            Number=_FakeComp,
             update=lambda **kw: kw,
         )
 
         sentinel = object()
         saved_mod = sys.modules.get("forge_h3.ui_continuation", sentinel)
         saved_attr = getattr(forge_h3, "ui_continuation", sentinel)
+        saved_ed_mod = sys.modules.get("forge_h3.ui_latent_editor", sentinel)
+        saved_ed_attr = getattr(forge_h3, "ui_latent_editor", sentinel)
         try:
             with patch.dict(sys.modules, {"gradio": fake_gr}):
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
                 sys.modules.pop("forge_h3.ui_continuation", None)
+                importlib.import_module("forge_h3.ui_latent_editor")
                 ui_continuation = importlib.import_module("forge_h3.ui_continuation")
 
             class _FakePanel(ui_continuation.ContinuationFields):
@@ -1022,6 +1043,8 @@ class TrimLatentTests(unittest.TestCase):
                     self.guide_audio = _FakeComp(value=None)
                     self.soundtrack = _FakeComp(value="")
                     self.cont_direction = _FakeComp(value=self.extend.DIRECTION_FORWARD)
+                    self.hires_scale = _FakeComp(value="Off")
+                    self.hires_source_latent = _FakeComp(value=None)
                     self.extend = _load_extend()
 
                 def accel_prompt_bar_row(self, _start_hidden):
@@ -1126,6 +1149,15 @@ class TrimLatentTests(unittest.TestCase):
                     delattr(forge_h3, "ui_continuation")
             else:
                 forge_h3.ui_continuation = saved_attr
+            if saved_ed_mod is sentinel:
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
+            else:
+                sys.modules["forge_h3.ui_latent_editor"] = saved_ed_mod
+            if saved_ed_attr is sentinel:
+                if hasattr(forge_h3, "ui_latent_editor"):
+                    delattr(forge_h3, "ui_latent_editor")
+            else:
+                forge_h3.ui_latent_editor = saved_ed_attr
 
     def test_trim_and_shift_drop_subsumed_and_zero_progress_specs(self):
         ext = self.extend
@@ -1459,14 +1491,19 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
             Textbox=_FakeComp,
             Button=_FakeComp,
             State=_FakeComp,
+            Number=_FakeComp,
             update=lambda **kw: kw,
         )
         sentinel = object()
         saved_mod = sys.modules.get("forge_h3.ui_continuation", sentinel)
         saved_attr = getattr(forge_h3, "ui_continuation", sentinel)
+        saved_ed_mod = sys.modules.get("forge_h3.ui_latent_editor", sentinel)
+        saved_ed_attr = getattr(forge_h3, "ui_latent_editor", sentinel)
         try:
             with patch.dict(sys.modules, {"gradio": fake_gr}):
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
                 sys.modules.pop("forge_h3.ui_continuation", None)
+                importlib.import_module("forge_h3.ui_latent_editor")
                 ui_continuation = importlib.import_module("forge_h3.ui_continuation")
 
             class _FakePanel(ui_continuation.ContinuationFields):
@@ -1487,6 +1524,8 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
                     self.end_mode = _FakeComp(value=self.extend.ANCHOR_NONE)
                     self.start_frame_scale = _FakeComp(value=1.0)
                     self.end_frame_scale = _FakeComp(value=1.0)
+                    self.hires_scale = _FakeComp(value="Off")
+                    self.hires_source_latent = _FakeComp(value=None)
 
                 extend = self.extend
 
@@ -1586,6 +1625,15 @@ class TrimVideoPreviewAndAudioRepairTests(unittest.TestCase):
                     delattr(forge_h3, "ui_continuation")
             else:
                 forge_h3.ui_continuation = saved_attr
+            if saved_ed_mod is sentinel:
+                sys.modules.pop("forge_h3.ui_latent_editor", None)
+            else:
+                sys.modules["forge_h3.ui_latent_editor"] = saved_ed_mod
+            if saved_ed_attr is sentinel:
+                if hasattr(forge_h3, "ui_latent_editor"):
+                    delattr(forge_h3, "ui_latent_editor")
+            else:
+                forge_h3.ui_latent_editor = saved_ed_attr
 
 
 if __name__ == "__main__":
