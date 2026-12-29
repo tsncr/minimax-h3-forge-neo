@@ -41,6 +41,13 @@ from .video_hires_refine import (
 )
 
 
+def _shared_clip_noise(upscaled_source: torch.Tensor, base_seed: int) -> torch.Tensor:
+    """Generate a single deterministic CPU noise field matching `upscaled_source.shape`."""
+    dtype = torch.float32 if int(upscaled_source.numel()) <= 30_000_000 else torch.bfloat16
+    gen = torch.Generator("cpu").manual_seed(int(base_seed))
+    return torch.randn(upscaled_source.shape, generator=gen, dtype=dtype)
+
+
 def _run_multidiffusion_phase2(
     p,
     engine,
@@ -430,13 +437,18 @@ def _plan_dilated_windows(
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
     attention_mode: str | None = None,
     model_bytes: int | None = None,
+    async_prefetch: bool = False,
 ) -> tuple[list[LatentUpscaleWindow], list[str]]:
     """Re-plan phase-aligned Stage-2 refine windows over a full-clip De-Smear dilated latent."""
     from .temporal_desmear import LEGAL_STEP
 
     dil_total = int(dilated_total_lat)
-    if attention_mode is not None or model_bytes is not None:
-        eff_budget = resident_video_token_budget(attention_mode=attention_mode, model_bytes=model_bytes)
+    if attention_mode is not None or model_bytes is not None or async_prefetch:
+        eff_budget = resident_video_token_budget(
+            attention_mode=attention_mode,
+            model_bytes=model_bytes,
+            async_prefetch=async_prefetch,
+        )
         sub_max_lat = max_refine_latent_frames(target_w, target_h, eff_budget, overlap_frames=overlap_frames)
     else:
         sub_max_lat = max_refine_latent_frames(target_w, target_h)
@@ -899,11 +911,13 @@ def prepare_decoupled_phases(
                 if continuation is not None
                 else extend.DEFAULT_OVERLAP_FRAMES
             )
+            _st_dil = get_run_state(p)
             windows, prompts = _plan_dilated_windows(
                 windows, prompts, full_holds, int(repaired_v.shape[2]),
                 final_w, final_h,
                 overlap_frames=ov_frames,
-                attention_mode=(_st.attention_mode if (_st := get_run_state(p)) is not None else None),
+                attention_mode=(_st_dil.attention_mode if _st_dil is not None else None),
+                async_prefetch=bool(_st_dil.async_prefetch if _st_dil is not None else False),
             )
             _reconfigure_from_latent_progress(
                 engine, settings, len(windows), reset_job_no=standalone
@@ -1105,12 +1119,14 @@ def install_from_latent_sampler(
             ensure_run_state(p).video_hires.cache.desmear_orig_audio = None
             ensure_run_state(p).video_hires.cache.desmear_stretched_audio = None
             ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
+            ensure_run_state(p).video_hires.cache.shared_noise = None
             try:
                 detail.clear_lora_cache()
             except Exception:
                 pass
 
         try:
+            win0_noise: torch.Tensor | None = None
             if decoupled and len(vh_windows) > 1:
                 prev_prompt_text = extend.strip_lora_tags(vh_prompts[0]) if vh_prompts else ""
                 prev_has_first = engine.first_frame is not None
@@ -1192,15 +1208,34 @@ def install_from_latent_sampler(
                 _end_head_md = _st_md.continuation.end_head if _st_md is not None else None
                 _is_bridge_md = bool(_cont_md is not None and _cont_md.is_bridge and _end_head_md is not None)
                 _attn_md = _st_md.attention_mode if _st_md is not None else None
+                _prefetch_md = bool(_st_md.async_prefetch if _st_md is not None else False)
+                _ov_floor_md = max(
+                    (extend.overlap_latent_t(w.overlap_frames) + 10 for w in vh_windows if w.overlap_frames > 0),
+                    default=12,
+                )
                 _max_lat_md = max_refine_latent_frames(
                     final_w,
                     final_h,
                     resident_video_token_budget(
                         attention_mode=_attn_md,
                         model_bytes=detect_loaded_dit_bytes(engine),
+                        async_prefetch=_prefetch_md,
                     ),
+                    min_latent_frames=_ov_floor_md,
                 )
-                if can_use_multidiffusion(vh_windows, max_lat=_max_lat_md, is_bridge=_is_bridge_md):
+                _pdd_md = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
+                _s2_steps_md = len(
+                    build_stage2_sigmas(
+                        settings.refiner,
+                        settings.steps,
+                        settings.strength,
+                        getattr(engine, "video_shift", 12.0),
+                        pdd_heads=_pdd_md,
+                    )
+                )
+                if can_use_multidiffusion(
+                    vh_windows, max_lat=_max_lat_md, is_bridge=_is_bridge_md, steps=_s2_steps_md
+                ):
                     ensure_run_state(p).video_hires.cache.regen_unet = patched_unet
                     ensure_run_state(p).video_hires.cache.multidiffusion_pending = True
                     if orig_gen is not None and getattr(engine, "generation", None) is not orig_gen:
@@ -1216,6 +1251,11 @@ def install_from_latent_sampler(
                         )
                         return torch.zeros((1, 1, packed_size), device=init_ref.device, dtype=init_ref.dtype)
                     return torch.zeros_like(init_ref)
+                shared_noise = _shared_clip_noise(upscaled_source, seed)
+                ensure_run_state(p).video_hires.cache.shared_noise = (span_offset, shared_noise)
+                win0_noise = shared_noise[
+                    :, :, cur_win0.start_lat - span_offset : cur_win0.end_lat - span_offset
+                ]
             else:
                 action = "refine (same size)" if win_video.shape[-2:] == (target_h_lat, target_w_lat) else "upscale"
                 print(
@@ -1261,6 +1301,7 @@ def install_from_latent_sampler(
                         patched_unet=patched_unet,
                         evict_lora_on_end=not decoupled,
                         unet_holder=unet_holder,
+                        init_noise_video=win0_noise,
                     )
             finally:
                 engine.guide_latents = saved_guide
@@ -1614,6 +1655,22 @@ def run_from_latent_windows(
                                     window_index=base_window_index + completed, total_frames=last_running_total,
                                 )
                         else:
+                            _cached_sn = (
+                                _st_sn.video_hires.cache.shared_noise
+                                if (_st_sn := get_run_state(p)) is not None
+                                else None
+                            )
+                            if (
+                                isinstance(_cached_sn, tuple)
+                                and len(_cached_sn) == 2
+                                and _cached_sn[1] is not None
+                                and int(_cached_sn[0]) == int(upscaled_offset)
+                                and tuple(_cached_sn[1].shape) == tuple(upscaled_source.shape)
+                            ):
+                                shared_noise = _cached_sn[1]
+                            else:
+                                shared_noise = _shared_clip_noise(upscaled_source, base_seed)
+                                ensure_run_state(p).video_hires.cache.shared_noise = (upscaled_offset, shared_noise)
                             for idx in range(start_loop_idx, len(windows)):
                                 if continuation_runner.is_interrupted():
                                     was_interrupted = True
@@ -1630,6 +1687,9 @@ def run_from_latent_windows(
                                     continuation is not None and continuation.is_bridge and deferred_end_head is not None
                                 )
                                 upscaled_video = upscaled_source[
+                                    :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
+                                ]
+                                win_noise = shared_noise[
                                     :, :, win.start_lat - upscaled_offset : win.end_lat - upscaled_offset
                                 ]
                                 ov_lat = (
@@ -1700,6 +1760,7 @@ def run_from_latent_windows(
                                         evict_lora_on_end=False,
                                         unet_holder=unet_holder,
                                         pinned_prefix_lat=pin_prefix,
+                                        init_noise_video=win_noise,
                                     )
                                 if unet_holder:
                                     regen_unet = unet_holder[0]
@@ -1796,6 +1857,8 @@ def run_from_latent_windows(
                         ensure_run_state(p).video_hires.cache.cond_cache = None
                         ensure_run_state(p).video_hires.cache.uc_cache = None
                         ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
+                        ensure_run_state(p).video_hires.cache.shared_noise = None
+                        shared_noise = None
 
             # Phase 3: Unload KModel once + single-pass Video VAE decode (+ streaming FFmpeg) + single-pass Audio VAE.
             # Always runs for the completed partial clip even when interrupted mid-loop!
@@ -1858,6 +1921,7 @@ def run_from_latent_windows(
             ensure_run_state(p).video_hires.cache.cond_cache = None
             ensure_run_state(p).video_hires.cache.uc_cache = None
             ensure_run_state(p).video_hires.cache.multidiffusion_pending = False
+            ensure_run_state(p).video_hires.cache.shared_noise = None
             _clear_desmear_attrs()
             try:
                 from .native import progress as _h3_progress

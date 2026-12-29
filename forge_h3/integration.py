@@ -405,14 +405,16 @@ def _resolve_video_hires_files(settings: video_hires.VideoHiresSettings) -> tupl
 
 def _prepare_from_latent(p, request, video_hires_settings, continuation, control):
     raw_prompt = getattr(p, "prompt", "")
+    _st = get_run_state(p)
     source_state, vh_windows = video_hires.validate_from_latent_request(
         video_hires_settings,
         request,
         has_control=bool(control),
-        has_guide=ensure_run_state(p).media.guide is not None,
+        has_guide=(_st.media.guide is not None if _st is not None else ensure_run_state(p).media.guide is not None),
         overlap_frames=(continuation.overlap_frames if continuation is not None else extend.DEFAULT_OVERLAP_FRAMES),
-        attention_mode=(_st.attention_mode if (_st := get_run_state(p)) is not None else None),
+        attention_mode=(_st.attention_mode if _st is not None else None),
         model_bytes=video_hires.detect_loaded_dit_bytes(getattr(p, "sd_model", None)),
+        async_prefetch=bool(_st.async_prefetch if _st is not None else False),
     )
     request = dc_replace(request, frames=vh_windows[0].frames)
     if continuation is not None and continuation.windows > 1:

@@ -10,6 +10,8 @@ samples, as the release's ComfyUI node and Wan2GP feed it.
 Plain torch, so the CPU tests cover it.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -64,6 +66,7 @@ TEMPORAL_CHUNK_TRIGGER_T = 26
 TEMPORAL_CHUNK_TRIGGER_VOXELS = 200_000
 TEMPORAL_CHUNK_CORE = 20
 TEMPORAL_CHUNK_HALO = 6
+TEMPORAL_CHUNK_BLEND = 2
 
 
 def _needs_temporal_chunk(frames: int, height: int, width: int) -> bool:
@@ -168,20 +171,41 @@ def upscale(
         normed = (latent - mean) / std
         frames = int(latent.shape[2])
         if force_chunked or _needs_temporal_chunk(frames, height, width):
-            out = torch.empty(
+            out = torch.zeros(
                 (latent.shape[0], latent.shape[1], frames, height, width),
                 dtype=torch.float32,
                 device=latent.device,
             )
+            w_acc = torch.zeros((1, 1, frames, 1, 1), dtype=torch.float32, device=latent.device)
             for c0 in range(0, frames, TEMPORAL_CHUNK_CORE):
                 c1 = min(frames, c0 + TEMPORAL_CHUNK_CORE)
                 w0 = max(0, c0 - TEMPORAL_CHUNK_HALO)
                 w1 = min(frames, c1 + TEMPORAL_CHUNK_HALO)
                 sub_out = model(normed[:, :, w0:w1], height, width).float()
-                keep0 = c0 - w0
-                keep1 = keep0 + (c1 - c0)
-                out[:, :, c0:c1] = sub_out[:, :, keep0:keep1]
+                b_left = min(TEMPORAL_CHUNK_BLEND, c0 - w0) if c0 > 0 else 0
+                b_right = min(TEMPORAL_CHUNK_BLEND, w1 - c1) if c1 < frames else 0
+                dst0 = c0 - b_left
+                dst1 = c1 + b_right
+                src0 = dst0 - w0
+                src1 = dst1 - w0
+                w = torch.ones(dst1 - dst0, dtype=torch.float32, device=latent.device)
+                if b_left > 0:
+                    n_l = 2 * b_left
+                    u_l = (torch.arange(n_l, dtype=torch.float32, device=latent.device) + 0.5) / float(n_l)
+                    ramp_l = 0.5 - 0.5 * torch.cos(math.pi * u_l)
+                    k_l = min(n_l, int(w.numel()))
+                    w[:k_l] = torch.minimum(w[:k_l], ramp_l[:k_l])
+                if b_right > 0:
+                    n_r = 2 * b_right
+                    u_r = (torch.arange(n_r, dtype=torch.float32, device=latent.device) + 0.5) / float(n_r)
+                    ramp_r = 0.5 + 0.5 * torch.cos(math.pi * u_r)
+                    k_r = min(n_r, int(w.numel()))
+                    w[-k_r:] = torch.minimum(w[-k_r:], ramp_r[-k_r:])
+                wv = w.view(1, 1, -1, 1, 1)
+                out[:, :, dst0:dst1].add_(sub_out[:, :, src0:src1] * wv)
+                w_acc[:, :, dst0:dst1].add_(wv)
                 del sub_out
+            out.div_(w_acc.clamp_min_(1e-6))
             return out.mul_(std).add_(mean)
         out = model(normed, height, width).float()
         return out.mul_(std).add_(mean)

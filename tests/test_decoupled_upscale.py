@@ -1125,11 +1125,19 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             # Every refined subchunk after the first MUST pin overlap in-place with no redundant cond tail_guide.
             if len(pin_states_seen) > 1:
                 ov_lat_ds = extend.overlap_latent_t(22)
+                feather_ds = min(3, max(0, ov_lat_ds - 2))
+                hard_pin_ds = ov_lat_ds - feather_ds
                 for gl, pv, vm in pin_states_seen[1:]:
                     self.assertIsNone(gl)
                     self.assertIsNotNone(pv)
                     self.assertIsNotNone(vm)
-                    self.assertTrue(torch.all(vm[:, :, :ov_lat_ds] == 0.0))
+                    self.assertTrue(torch.all(vm[:, :, :hard_pin_ds] == 0.0))
+                    if feather_ds > 0:
+                        ramp = vm[0, 0, hard_pin_ds:ov_lat_ds, 0, 0]
+                        expected_ramp = torch.linspace(
+                            1.0 / (feather_ds + 1), feather_ds / (feather_ds + 1), feather_ds
+                        )
+                        torch.testing.assert_close(ramp, expected_ramp, atol=1e-6, rtol=1e-6)
                     self.assertTrue(torch.all(vm[:, :, ov_lat_ds:] == 1.0))
             # Dilated latents are NEVER persisted as 24fps checkpoints.
             self.assertIsNone(res_ds[2])
@@ -1215,21 +1223,27 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
         # Window 2 (seen[0]) splices Window 1's refined tail (7.0) into prefix, keeps suffix (1.0), masks noise
         # bit-exact, drops redundant tail_guide cond keyframe, and leaves upscaled_source untouched.
         ov_lat = extend.overlap_latent_t(wins[1].overlap_frames)
+        feather = min(3, max(0, ov_lat - 2))
+        hard_pin = ov_lat - feather
+        expected_ramp = torch.linspace(1.0 / (feather + 1), feather / (feather + 1), feather)
         w1 = seen[0]
         self.assertIsNone(w1["guide_latents"])
         self.assertIsNotNone(w1["pinned_video"])
         self.assertIsNotNone(w1["video_denoise_mask"])
         self.assertTrue(torch.all(w1["v_in"][:, :, :ov_lat] == 7.0))
         self.assertTrue(torch.all(w1["v_in"][:, :, ov_lat:] == 1.0))
-        self.assertTrue(torch.all(w1["n_v"][:, :, :ov_lat] == 7.0))
+        self.assertTrue(torch.all(w1["n_v"][:, :, :hard_pin] == 7.0))
         self.assertFalse(torch.all(w1["n_v"][:, :, ov_lat:] == 7.0))
-        self.assertTrue(torch.all(w1["video_denoise_mask"][:, :, :ov_lat] == 0.0))
+        self.assertTrue(torch.all(w1["video_denoise_mask"][:, :, :hard_pin] == 0.0))
+        torch.testing.assert_close(w1["video_denoise_mask"][0, 0, hard_pin:ov_lat, 0, 0], expected_ramp, atol=1e-6, rtol=1e-6)
         self.assertTrue(torch.all(w1["video_denoise_mask"][:, :, ov_lat:] == 1.0))
         # Window 3 (seen[1]) splices Window 2's refined tail (3.0).
         ov_lat_2 = extend.overlap_latent_t(wins[2].overlap_frames)
+        feather_2 = min(3, max(0, ov_lat_2 - 2))
+        hard_pin_2 = ov_lat_2 - feather_2
         self.assertIsNone(seen[1]["guide_latents"])
         self.assertTrue(torch.all(seen[1]["v_in"][:, :, :ov_lat_2] == 3.0))
-        self.assertTrue(torch.all(seen[1]["n_v"][:, :, :ov_lat_2] == 3.0))
+        self.assertTrue(torch.all(seen[1]["n_v"][:, :, :hard_pin_2] == 3.0))
         # Pinning fields are cleared in finally and upscaled_source is never mutated in-place.
         self.assertIsNone(getattr(engine.generation, "pinned_video", None))
         self.assertIsNone(getattr(engine.generation, "video_denoise_mask", None))
@@ -1282,16 +1296,117 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             )
         self.assertGreaterEqual(len(chunk_seen), 2)
         ch_ov = extend.overlap_latent_t(extend.DEFAULT_OVERLAP_FRAMES)
+        ch_feather = min(3, max(0, ch_ov - 2))
+        ch_hard = ch_ov - ch_feather
         self.assertIsNone(chunk_seen[0][2])
         self.assertIsNotNone(chunk_seen[1][2])
         self.assertTrue(torch.all(chunk_seen[1][0][:, :, :ch_ov] == 9.0))
         self.assertTrue(torch.all(chunk_seen[1][0][:, :, ch_ov:] == 2.0))
-        self.assertTrue(torch.all(chunk_seen[1][1][:, :, :ch_ov] == 9.0))
-        self.assertTrue(torch.all(chunk_seen[1][2][:, :, :ch_ov] == 0.0))
+        self.assertTrue(torch.all(chunk_seen[1][1][:, :, :ch_hard] == 9.0))
+        self.assertTrue(torch.all(chunk_seen[1][2][:, :, :ch_hard] == 0.0))
+        if ch_feather > 0:
+            ch_ramp = torch.linspace(1.0 / (ch_feather + 1), ch_feather / (ch_feather + 1), ch_feather)
+            torch.testing.assert_close(chunk_seen[1][2][0, 0, ch_hard:ch_ov, 0, 0], ch_ramp, atol=1e-6, rtol=1e-6)
         self.assertTrue(torch.all(chunk_seen[1][2][:, :, ch_ov:] == 1.0))
         self.assertTrue(torch.all(big_upscaled == 2.0))
         self.assertIsNone(getattr(engine.generation, "pinned_video", None))
         self.assertIsNone(getattr(engine.generation, "video_denoise_mask", None))
+
+    def test_causal_sequential_shares_continuous_noise_and_clears_cache(self):
+        from forge_h3 import detail, media, video_hires
+        from forge_h3.video_hires_decoupled import _shared_clip_noise
+
+        wins, source = _make_windows(3, prompts=["a", "a", "a"])
+        settings = video_hires.VideoHiresSettings(
+            scale=video_hires.SCALE_FROM_LATENT,
+            refiner=video_hires.REFINER_CURRENT,
+            steps=2,
+            strength=0.55,
+            keep_audio=False,
+            source_latent=str(source.path),
+        )
+        req = types.SimpleNamespace(width=64, height=64, include_audio=False, output="Video")
+        engine, _v_model, _a_model, _, _ = _build_decoupled_engine()
+        engine.prepare(wins[0].frames, 64, 64, 123)
+        upscaled_source = torch.zeros((1, 24, int(source.video_latent.shape[2]), 4, 4))
+        expected_noise = _shared_clip_noise(upscaled_source, 123)
+        p = types.SimpleNamespace(
+            cfg_scale=1.0,
+            seed=123,
+            n_iter=1,
+            prompt="a",
+            negative_prompt="",
+            h3_state=H3RunState(
+                captured_sample_call={
+                    "kind": "sample",
+                    "args": (None, torch.zeros(1, 1, 1, 8), "c0", "uc0"),
+                    "kwargs": {},
+                },
+                video_hires=VideoHiresRunState(
+                    settings=settings,
+                    source=source,
+                    windows=wins,
+                    prompts=["a", "a", "a"],
+                    cache=DecoupledHiresCache(
+                        upscaled_source=(0, upscaled_source),
+                        cond_cache={("a", False, False): "c0"},
+                        uc_cache={("", False, False): "uc0"},
+                    ),
+                ),
+            ),
+        )
+        captured_nv = []
+
+        class _NoiseInspectSampler:
+            def sample_img2img(self, _p, packed_dev, stage2_noise, *_a, **_k):
+                gen = engine.generation
+                n_v, _ = gen.shapes.unpack(stage2_noise[:1])
+                vm = getattr(gen, "video_denoise_mask", None)
+                captured_nv.append((n_v.clone(), vm.clone() if vm is not None else None))
+                v_in, _ = gen.shapes.unpack(packed_dev[:1])
+                out_a = torch.zeros(gen.shapes.audio, dtype=v_in.dtype, device=v_in.device)
+                return gen.shapes.pack(v_in, out_a)
+
+        first_win_lat = torch.zeros((1, 24, wins[0].end_lat - wins[0].start_lat, 4, 4))
+        stubs, _shared, _events, _unloads = self._make_runtime_patches(_NoiseInspectSampler())
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(detail, "upscale_latent", side_effect=lambda lat, h, w, _p: torch.zeros((1, 24, lat.shape[2], h, w))),
+            patch("forge_h3.continuation_runner.encode_window_conditioning", return_value="c"),
+            patch.object(media, "StreamingVideoWriter", _FakeStreamingWriter),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            video_hires.run_from_latent_windows(
+                p, req, settings, engine,
+                source_state=source,
+                windows=wins,
+                prompts=["a", "a", "a"],
+                first_frames=None,
+                first_audio=None,
+                first_video_latent=first_win_lat,
+                first_audio_latent=None,
+                upscaler_path="u.safetensors",
+                regen_lora=None,
+                crossfade_frames=6,
+                checkpoint_path=Path(tmp) / "out.h3cont.safetensors",
+                full_checkpoint_path=Path(tmp) / "out.h3full.safetensors",
+                save_latent=False,
+                save_full_latent=False,
+                setup_attention_fn=lambda _p: None,
+                reserve_video_fn=lambda _p: None,
+                stream_output_path=Path(tmp) / "out.mp4",
+                stream_result={},
+            )
+
+        self.assertEqual(len(captured_nv), 2)
+        # On unmasked suffix frames (mask == 1.0), Windows 2 and 3 must receive exact slices of expected_noise.
+        for idx, win in enumerate(wins[1:]):
+            n_v, vm = captured_nv[idx]
+            unmasked = vm[0, 0, :, 0, 0] == 1.0
+            exp_slice = expected_noise[:, :, win.start_lat : win.end_lat]
+            torch.testing.assert_close(n_v[:, :, unmasked], exp_slice[:, :, unmasked], atol=1e-6, rtol=1e-6)
+        # And cache.shared_noise is cleared after Phase 2 finishes.
+        self.assertIsNone(p.h3_state.video_hires.cache.shared_noise)
 
     def test_desmear_same_size_skips_redundant_spatial_refine(self):
         from forge_h3 import detail, extend, media, temporal_desmear, video_hires
@@ -1686,8 +1801,9 @@ class DecoupledUpscalePipelineTests(unittest.TestCase):
             self.assertEqual(upscale_calls[0][2], source.video_latent.shape[2])
             # Regen 2K LoRA applied ONCE across ALL 3 windows!
             self.assertEqual(len(lora_calls), 1)
-            # MultiDiffusion steps all 3 overlapping windows together across 2 Euler steps (3 * 2 = 6 calls).
-            self.assertEqual(s2_sampler.calls, 6)
+            # Few-step refines (steps=2 < MIN_MULTIDIFFUSION_STEPS=6) run causal pinned-prefix sequential refine (3 calls).
+            self.assertEqual(s2_sampler.calls, 3)
+            self.assertIsNone(p.h3_state.video_hires.cache.shared_noise)
             # Video VAE and Audio VAE each ran ONCE on the full stitched 22-latent (73-frame) clip!
             self.assertEqual(len(v_model.calls), 1)
             self.assertEqual(v_model.calls[0], ((1, 24, 22, 8, 8), True))

@@ -1613,6 +1613,36 @@ class FromLatentTests(unittest.TestCase):
             self.assertEqual(p_864_dense[0].frames, 90)
             self.assertEqual(p_864_dense[1].frames, 90)
 
+            # Async prefetch on 24 GiB + 19.7 GiB INT8 unlocks larger budgets and fewer windows.
+            int8_bytes = int(19.7 * gib)
+            b_veda_no_pf = video_hires.resident_video_token_budget(
+                24 * gib, attention_mode="Veda", model_bytes=int8_bytes, async_prefetch=False
+            )
+            b_veda_pf = video_hires.resident_video_token_budget(
+                24 * gib, attention_mode="Veda", model_bytes=int8_bytes, async_prefetch=True
+            )
+            b_dense_pf = video_hires.resident_video_token_budget(
+                24 * gib, attention_mode="Default", model_bytes=int8_bytes, async_prefetch=True
+            )
+            self.assertEqual(b_veda_no_pf, 56_000)
+            self.assertEqual(b_veda_pf, 110_000)
+            self.assertEqual(b_dense_pf, 80_000)
+            self.assertEqual(video_hires.max_refine_latent_frames(1664, 1024, b_veda_no_pf), 32)
+            self.assertEqual(video_hires.max_refine_latent_frames(1664, 1024, b_veda_pf), 62)
+
+            p_no_pf = video_hires.plan_latent_upscale_windows(
+                long_state, 1664, 1024, overlap_frames=22, attention_mode="Veda",
+                model_bytes=int8_bytes, async_prefetch=False,
+            )
+            p_pf = video_hires.plan_latent_upscale_windows(
+                long_state, 1664, 1024, overlap_frames=22, attention_mode="Veda",
+                model_bytes=int8_bytes, async_prefetch=True,
+            )
+            _assert_aligned(p_no_pf, 62)
+            _assert_aligned(p_pf, 62)
+            self.assertLess(len(p_pf), len(p_no_pf))
+            self.assertEqual(len(p_pf), 1)
+
     def test_run_from_latent_windows_batch_encodes_unique_prompts_and_caches_repeats(self):
         import tempfile
         from pathlib import Path

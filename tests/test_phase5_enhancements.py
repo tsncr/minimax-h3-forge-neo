@@ -374,6 +374,43 @@ class EndOverlapPinTests(unittest.TestCase):
         self.assertTrue(torch.allclose(gen.audio_latent[..., :-3], torch.full((1, 32, 2, 7), 5.0)))
         self.assertTrue(torch.allclose(gen.audio_latent[..., -3:], torch.full((1, 32, 2, 3), 4.0)))
 
+    def test_continuous_mask_noise_interpolation_and_feathered_prefix_mask(self):
+        from forge_h3 import sampler_hooks, video_hires_refine
+
+        shapes = _tiny_shapes(lat_t=5, h=2, w=2, audio_t=4)
+        pin_v = torch.full(shapes.video, 2.0, dtype=torch.float32)
+        noise_v = torch.full(shapes.video, 10.0, dtype=torch.float32)
+        audio_z = torch.zeros(shapes.audio, dtype=torch.float32)
+        raw_noise = shapes.pack(noise_v, audio_z)
+
+        mask_vals = [0.0, 0.25, 0.5, 0.75, 1.0]
+        mask_v = torch.tensor(mask_vals, dtype=torch.float32).view(1, 1, 5, 1, 1).expand(1, 1, 5, 2, 2).clone()
+        masked = sampler_hooks.mask_noise_for_pin(
+            shapes, raw_noise, pin_v, mask_v, device=raw_noise.device, dtype=raw_noise.dtype
+        )
+        nv, _ = shapes.unpack(masked)
+        expected = torch.tensor([2.0 + m * (10.0 - 2.0) for m in mask_vals], dtype=torch.float32)
+        torch.testing.assert_close(nv[0, 0, :, 0, 0], expected, atol=1e-6, rtol=1e-6)
+
+        # Feathered prefix mask shapes for pin_prefix = 0, 2, 4, 7.
+        lat = torch.zeros((1, 24, 12, 2, 2), dtype=torch.float32)
+        self.assertIsNone(video_hires_refine.build_feathered_prefix_mask(lat, 0))
+        self.assertIsNone(video_hires_refine.build_feathered_prefix_mask(lat, 12))
+
+        m2 = video_hires_refine.build_feathered_prefix_mask(lat, 2)
+        torch.testing.assert_close(m2[0, 0, :2, 0, 0], torch.zeros(2))
+        torch.testing.assert_close(m2[0, 0, 2:, 0, 0], torch.ones(10))
+
+        m4 = video_hires_refine.build_feathered_prefix_mask(lat, 4)
+        torch.testing.assert_close(m4[0, 0, :2, 0, 0], torch.zeros(2))
+        torch.testing.assert_close(m4[0, 0, 2:4, 0, 0], torch.tensor([1.0 / 3.0, 2.0 / 3.0]), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(m4[0, 0, 4:, 0, 0], torch.ones(8))
+
+        m7 = video_hires_refine.build_feathered_prefix_mask(lat, 7)
+        torch.testing.assert_close(m7[0, 0, :4, 0, 0], torch.zeros(4))
+        torch.testing.assert_close(m7[0, 0, 4:7, 0, 0], torch.tensor([0.25, 0.5, 0.75]), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(m7[0, 0, 7:, 0, 0], torch.ones(5))
+
 
 class PanelABICompatTests(unittest.TestCase):
     def test_62_element_short_list_defaults_safely(self):

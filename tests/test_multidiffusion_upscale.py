@@ -78,6 +78,9 @@ class MultiDiffusionPlanningTests(unittest.TestCase):
         wins3, _ = _make_windows(3, prompts=["a", "b", "c"])
         wins1, _ = _make_windows(1, prompts=["a"])
         self.assertTrue(video_hires.can_use_multidiffusion(wins3, max_lat=100, is_bridge=False))
+        self.assertFalse(video_hires.can_use_multidiffusion(wins3, max_lat=100, is_bridge=False, steps=2))
+        self.assertFalse(video_hires.can_use_multidiffusion(wins3, max_lat=100, is_bridge=False, steps=5))
+        self.assertTrue(video_hires.can_use_multidiffusion(wins3, max_lat=100, is_bridge=False, steps=6))
         self.assertFalse(video_hires.can_use_multidiffusion(wins1, max_lat=100, is_bridge=False))
         self.assertFalse(video_hires.can_use_multidiffusion(wins3, max_lat=100, is_bridge=True))
         # Window exceeds max_lat

@@ -80,6 +80,10 @@ _SPARSE_FIXED_BYTES = 1024 * 1024 * 1024
 _DENSE_BYTES_PER_TOKEN = 88 * 1024
 _DENSE_FIXED_BYTES = 1280 * 1024 * 1024
 _ASSUMED_DIT_BYTES = 15 * 1024 ** 3
+MIN_MULTIDIFFUSION_STEPS = 6
+PREFETCH_RESIDENT_DIT_BYTES = int(2.5 * 1024 ** 3)
+PREFETCH_MAX_TOKENS_SPARSE = 110_000
+PREFETCH_MAX_TOKENS_DENSE = 80_000
 
 
 def detect_loaded_dit_bytes(engine=None) -> int | None:
@@ -107,12 +111,38 @@ def resident_video_token_budget(
     *,
     attention_mode: str | None = None,
     model_bytes: int | None = None,
+    async_prefetch: bool = False,
 ) -> int:
-    """Compute the largest video-token budget that keeps the loaded DiT resident in VRAM."""
+    """Compute the largest video-token budget that keeps the loaded DiT resident (or prefetched) in VRAM."""
     vram = detect_total_vram_bytes() if vram_bytes is None else vram_bytes
     mbytes = detect_loaded_dit_bytes() if model_bytes is None else model_bytes
     if vram is None or vram <= 0:
         return refine_token_budget(vram)
+    if async_prefetch:
+        effective_dit = (
+            min(int(mbytes), PREFETCH_RESIDENT_DIT_BYTES)
+            if (mbytes is not None and mbytes > 0)
+            else PREFETCH_RESIDENT_DIT_BYTES
+        )
+        overhead = min(RESIDENT_OVERHEAD_BYTES, int(vram * 0.22))
+        avail_for_sampling = int(vram) - effective_dit - overhead
+        mode = (attention_mode or "default").lower()
+        is_sparse = "sparse" in mode or "veda" in mode
+        bytes_per_tok = _SPARSE_BYTES_PER_TOKEN if is_sparse else _DENSE_BYTES_PER_TOKEN
+        fixed_bytes = _SPARSE_FIXED_BYTES if is_sparse else _DENSE_FIXED_BYTES
+        if avail_for_sampling <= fixed_bytes + 512 * 1024 * 1024:
+            return refine_token_budget(vram)
+        max_total_tok = (avail_for_sampling - fixed_bytes) // bytes_per_tok
+        video_tok = max_total_tok - NON_VIDEO_SEQUENCE_TOKENS
+        base_cap = PREFETCH_MAX_TOKENS_SPARSE if is_sparse else PREFETCH_MAX_TOKENS_DENSE
+        if vram > 24 * 1024 ** 3:
+            prefetch_cap = min(
+                MAX_ADAPTIVE_REFINE_VIDEO_TOKENS,
+                int(base_cap * (float(vram) / float(24 * 1024 ** 3))),
+            )
+        else:
+            prefetch_cap = base_cap
+        return max(MIN_REFINE_VIDEO_TOKENS, min(prefetch_cap, int(video_tok)))
     if mbytes is None or mbytes <= 0:
         if vram >= 20 * 1024 ** 3 and attention_mode is not None:
             mbytes = _ASSUMED_DIT_BYTES
@@ -362,9 +392,12 @@ def can_use_multidiffusion(
     *,
     max_lat: int | None = None,
     is_bridge: bool = False,
+    steps: int | None = None,
 ) -> bool:
     """Return True when all windows can step together via overlapping MultiDiffusion."""
     if is_bridge or len(windows) <= 1:
+        return False
+    if steps is not None and int(steps) < MIN_MULTIDIFFUSION_STEPS:
         return False
     for i, win in enumerate(windows):
         length = int(win.end_lat) - int(win.start_lat)
@@ -653,6 +686,7 @@ def plan_latent_upscale_windows(
     token_budget: int | None = None,
     attention_mode: str | None = None,
     model_bytes: int | None = None,
+    async_prefetch: bool = False,
 ) -> list[LatentUpscaleWindow]:
     """Plan phase-aligned Stage-2 refine windows for a ContinuationState or CheckpointSummary."""
     if hasattr(source, "video_latent"):
@@ -666,9 +700,15 @@ def plan_latent_upscale_windows(
     if not _valid_stored_specs(raw_specs, total_lat):
         raw_specs = [extend.window_spec_entry(0, total_lat, overlap_frames=0, prompt="", seed=source.seed)]
 
-    use_resident = token_budget is None and (attention_mode is not None or model_bytes is not None)
+    use_resident = token_budget is None and (
+        attention_mode is not None or model_bytes is not None or async_prefetch
+    )
     if use_resident:
-        eff_budget = resident_video_token_budget(attention_mode=attention_mode, model_bytes=model_bytes)
+        eff_budget = resident_video_token_budget(
+            attention_mode=attention_mode,
+            model_bytes=model_bytes,
+            async_prefetch=async_prefetch,
+        )
         ov_floor = (extend.overlap_latent_t(overlap_frames) + 10) if overlap_frames > 0 else 12
         # Phase 2 pins overlap frames in-place inside the target video stream (no extra cond tokens).
         sub_max_lat = max_refine_latent_frames(
@@ -869,6 +909,7 @@ def format_status_line(
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
     attention_mode: str | None = None,
     model_bytes: int | None = None,
+    async_prefetch: bool = False,
 ) -> tuple[str, list[str]]:
     """Build compact status summary and warnings for the prompt bar."""
     parts: list[str] = []
@@ -894,6 +935,7 @@ def format_status_line(
                     overlap_frames=overlap_frames,
                     attention_mode=attention_mode,
                     model_bytes=model_bytes,
+                    async_prefetch=async_prefetch,
                 )
                 audio_label = "audio" if summary.has_audio else "silent"
                 win_label = "1 window" if len(planned) == 1 else f"{len(planned)} windows"
@@ -970,6 +1012,7 @@ def validate_from_latent_request(
     overlap_frames: int = extend.DEFAULT_OVERLAP_FRAMES,
     attention_mode: str | None = None,
     model_bytes: int | None = None,
+    async_prefetch: bool = False,
 ) -> tuple[extend.ContinuationState, list[LatentUpscaleWindow]]:
     """Validate `2-Stage: From latent`, load source checkpoint, and plan refine windows."""
     if has_control:
@@ -986,6 +1029,7 @@ def validate_from_latent_request(
         overlap_frames=overlap_frames,
         attention_mode=attention_mode,
         model_bytes=model_bytes,
+        async_prefetch=async_prefetch,
     )
     return source, planned
 

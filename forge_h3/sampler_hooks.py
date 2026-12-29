@@ -169,9 +169,9 @@ def mask_noise_for_pin(
         return raw_noise
     noise_v, noise_a = shapes.unpack(raw_noise[:1])
     if has_video_pin:
-        mask_dev = video_mask.to(device=device, dtype=dtype)
+        mask_dev = video_mask.to(device=device, dtype=dtype).clamp(0.0, 1.0)
         pin_dev = pinned_video.to(device=device, dtype=dtype)
-        noise_v = torch.where(mask_dev > 0, noise_v, pin_dev)
+        noise_v = pin_dev + mask_dev * (noise_v - pin_dev)
     if has_audio_pin and noise_a.numel():
         am = audio_mask.to(device=device, dtype=dtype)
         pin_a = pinned_audio.to(device=device, dtype=dtype) * float(audio_scale)
@@ -209,6 +209,7 @@ def run_masked_euler_pass(
     prepare_unet_fn: Callable[[], None] | None = None,
     schedule_override_fn: Callable[[list[float]], Callable] | None = None,
     end_sampling_fn: Callable | None = None,
+    init_noise_video: torch.Tensor | None = None,
 ):
     """Shared masked Euler sampling pass with uniform OOM recovery and UNet/shift/Veda cleanup."""
     from modules import sd_samplers
@@ -256,17 +257,27 @@ def run_masked_euler_pass(
         p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
         pin_audio_val = getattr(generation, "pinned_audio", None) if audio_mask is not None else None
         pin_audio_scale = float(getattr(generation, "audio_scale", 1.0))
-        stage2_noise = mask_noise_for_pin(
-            generation.shapes,
-            p_s2.rng.next().to(device=init_dev, dtype=init_dtype),
-            video_latent,
-            video_mask,
-            device=init_dev,
-            dtype=init_dtype,
-            pinned_audio=pin_audio_val,
-            audio_mask=audio_mask,
-            audio_scale=pin_audio_scale,
-        )
+
+        def _make_stage2_noise() -> torch.Tensor:
+            raw = p_s2.rng.next().to(device=init_dev, dtype=init_dtype)
+            if init_noise_video is not None:
+                nv, na = generation.shapes.unpack(raw[:1])
+                cand = init_noise_video.to(device=init_dev, dtype=init_dtype)
+                if cand.shape == nv.shape:
+                    raw = generation.shapes.pack(cand, na).to(device=init_dev, dtype=init_dtype)
+            return mask_noise_for_pin(
+                generation.shapes,
+                raw,
+                video_latent,
+                video_mask,
+                device=init_dev,
+                dtype=init_dtype,
+                pinned_audio=pin_audio_val,
+                audio_mask=audio_mask,
+                audio_scale=pin_audio_scale,
+            )
+
+        stage2_noise = _make_stage2_noise()
         packed_dev = packed_init.to(device=init_dev, dtype=init_dtype)
         p_s2.init_latent = packed_dev
 
@@ -280,17 +291,7 @@ def run_masked_euler_pass(
             if unet_holder is not None:
                 unet_holder[:] = [engine.forge_objects.unet]
             p_s2.rng = continuation_runner.build_window_rng(p, shape, seed)
-            stage2_noise = mask_noise_for_pin(
-                generation.shapes,
-                p_s2.rng.next().to(device=init_dev, dtype=init_dtype),
-                video_latent,
-                video_mask,
-                device=init_dev,
-                dtype=init_dtype,
-                pinned_audio=pin_audio_val,
-                audio_mask=audio_mask,
-                audio_scale=pin_audio_scale,
-            )
+            stage2_noise = _make_stage2_noise()
 
         def _sample():
             if continuation_runner.is_interrupted():

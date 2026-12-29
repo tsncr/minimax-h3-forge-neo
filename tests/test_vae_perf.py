@@ -412,6 +412,46 @@ class LatentUpscalerAndDetailPerfTests(unittest.TestCase):
         self.assertLess(mem_short, mem_32)
         self.assertEqual(mem_120, mem_32)
 
+    def test_temporal_chunk_cosine_blend_partition_of_unity_and_smoothing(self):
+        from forge_h3.native import latent_upscaler
+
+        # Constant-output model confirms exact partition of unity across chunk seams.
+        class ConstUpscaler(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv_in = nn.Conv3d(24, 24, 1)
+
+            def forward(self, x, h, w):
+                return torch.full((x.shape[0], x.shape[1], x.shape[2], h, w), 3.0, dtype=torch.float32)
+
+        const_model = ConstUpscaler().eval()
+        inp = torch.zeros(1, 24, 46, 2, 2)
+        out_const = latent_upscaler.upscale(const_model, inp, 4, 4, force_chunked=True)
+        mean, std = latent_upscaler._channel_stats(out_const)
+        expected_const = torch.full_like(out_const, 3.0) * std + mean
+        torch.testing.assert_close(out_const, expected_const, atol=1e-5, rtol=1e-5)
+
+        # Distinct per-chunk values blend smoothly across [c0 - blend, c0 + blend) instead of jumping at t=20.
+        seen_t = []
+
+        class StepUpscaler(nn.Module):
+            def forward(self, x, h, w):
+                val = float(len(seen_t))
+                seen_t.append(int(x.shape[2]))
+                return torch.full((x.shape[0], x.shape[1], x.shape[2], h, w), val, dtype=torch.float32)
+
+        out_step = latent_upscaler.upscale(StepUpscaler(), inp, 4, 4, force_chunked=True)
+        self.assertEqual(seen_t, [26, 32, 12])
+        unnorm = (out_step - mean) / std
+        profile = unnorm[0, 0, :, 0, 0]
+        # Blend region across boundary t=20 is [18, 22): strictly monotonic transition from 0.0 -> 1.0.
+        self.assertAlmostEqual(float(profile[17]), 0.0, places=5)
+        self.assertAlmostEqual(float(profile[22]), 1.0, places=5)
+        self.assertTrue(bool((profile[18:22] > 0.0).all() and (profile[18:22] < 1.0).all()))
+        self.assertTrue(bool((profile[19:22] > profile[18:21]).all()))
+        # Max single-frame step inside the blend is strictly smaller than the hard step jump (1.0).
+        self.assertLess(float((profile[18:23] - profile[17:22]).abs().max()), 0.6)
+
     def test_detail_cache_cap_apply_lora_to_unet_and_filebacked_upscaler(self):
         from forge_h3 import detail
         from forge_h3.native import filebacked, latent_upscaler

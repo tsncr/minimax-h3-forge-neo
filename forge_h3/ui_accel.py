@@ -309,6 +309,7 @@ class AccelFields:
             cont_from,
             cont_to,
             cont_overlap,
+            async_prefetch=False,
         ):
             saved = saved or {}
             mode = saved.get("mode", "fl2va")
@@ -346,6 +347,7 @@ class AccelFields:
                 end_latent_path=extend.extract_file_path(cont_to) if has_end_latent else "",
                 overlap_frames=ov_frames,
                 attention_mode=str(attention_mode or veda_bridge.ATTN_DEFAULT),
+                async_prefetch=bool(async_prefetch),
             )
             if desmear.active:
                 if desmear_found:
@@ -434,6 +436,7 @@ class AccelFields:
             self.cont_from,
             self.cont_to,
             self.cont_overlap,
+            self.async_prefetch,
         ]
         accel_outputs = [
             self.accel_status,
@@ -489,6 +492,7 @@ class AccelFields:
             self.cont_from,
             self.cont_to,
             self.cont_overlap,
+            self.async_prefetch,
         ]
         for comp in (width_comp, height_comp):
             if comp is not None:

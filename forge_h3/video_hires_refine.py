@@ -176,6 +176,27 @@ def _prepare_refine_audio(engine, win_audio: torch.Tensor | None, dtype: torch.d
     return (audio * engine.generation.audio_scale).to(dtype)
 
 
+def build_feathered_prefix_mask(video_latent: torch.Tensor, pin_prefix: int) -> torch.Tensor | None:
+    """Build a `[1, 1, T, H, W]` float32 mask pinning `pin_prefix` frames with a soft feather ramp at the tail."""
+    pin = int(pin_prefix or 0)
+    if pin <= 0 or pin >= int(video_latent.shape[2]):
+        return None
+    mask = torch.ones_like(video_latent[:, :1], dtype=torch.float32)
+    feather = min(3, max(0, pin - 2))
+    hard_pin = pin - feather
+    mask[:, :, :hard_pin] = 0.0
+    if feather > 0:
+        ramp = torch.linspace(
+            1.0 / float(feather + 1),
+            float(feather) / float(feather + 1),
+            feather,
+            dtype=torch.float32,
+            device=mask.device,
+        )
+        mask[:, :, hard_pin:pin] = ramp.view(1, 1, feather, 1, 1)
+    return mask
+
+
 def _run_single_stage2_refine(
     p,
     engine,
@@ -203,6 +224,7 @@ def _run_single_stage2_refine(
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
     pinned_prefix_lat: int = 0,
+    init_noise_video: torch.Tensor | None = None,
 ):
     """Run one Stage-2 Euler refine pass on an upscaled video latent (shared by 2-Stage & From latent)."""
     from . import sampler_hooks
@@ -231,9 +253,7 @@ def _run_single_stage2_refine(
 
         audio_scaled = _prepare_refine_audio(engine, win_audio, upscaled_video.dtype, settings.keep_audio)
         pin_prefix = int(pinned_prefix_lat or 0)
-        if 0 < pin_prefix < int(upscaled_video.shape[2]):
-            video_mask = torch.ones_like(upscaled_video[:, :1], dtype=torch.float32)
-            video_mask[:, :, :pin_prefix] = 0.0
+        video_mask = build_feathered_prefix_mask(upscaled_video, pin_prefix)
 
         pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
         sigmas = build_stage2_sigmas(
@@ -242,6 +262,12 @@ def _run_single_stage2_refine(
         s2_steps = len(sigmas)
         if settings.refiner == REFINER_CURRENT and pdd_block_count(pdd_heads):
             prefix = f"[MiniMax H3] 2-Stage refine (PDD {pdd_heads}-head, last {s2_steps} trained blocks):"
+            if s2_steps >= 2:
+                print(
+                    f"[MiniMax H3] Note: 32-head PDD snaps to trained 4-head blocks (sigma={sigmas[0]:.2f}, "
+                    "ignoring Strength); for minimal multi-window object drift use the unbaked base checkpoint "
+                    "at Strength 0.40-0.50 (or 1 step on Acc-8Step)."
+                )
         else:
             prefix = "[MiniMax H3] 2-Stage refine:"
         audio_tag = " (audio pinned)" if (settings.keep_audio and getattr(engine.generation, "pinned_audio", None) is not None) else ""
@@ -285,6 +311,7 @@ def _run_single_stage2_refine(
             prepare_unet_fn=_prepare_unet,
             schedule_override_fn=stage2_schedule_override,
             end_sampling_fn=_end_sampling,
+            init_noise_video=init_noise_video,
         )
     finally:
         engine.forge_objects.unet = prev_unet
@@ -318,11 +345,15 @@ def _refine_video_chunked(
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
     pinned_prefix_lat: int = 0,
+    init_noise_video: torch.Tensor | None = None,
 ):
     """Run `_run_single_stage2_refine`, auto-chunking when a dilated clip exceeds MAX_REFINE_VIDEO_TOKENS."""
     from .run_state import get_run_state
     state = get_run_state(p)
-    budget = resident_video_token_budget(attention_mode=(state.attention_mode if state is not None else None))
+    budget = resident_video_token_budget(
+        attention_mode=(state.attention_mode if state is not None else None),
+        async_prefetch=bool(state.async_prefetch if state is not None else False),
+    )
     max_lat = max_refine_latent_frames(final_w, final_h, token_budget=budget)
     lat_t = int(upscaled_video.shape[2])
     if lat_t <= max_lat:
@@ -341,6 +372,7 @@ def _refine_video_chunked(
             evict_lora_on_end=evict_lora_on_end,
             unet_holder=unet_holder,
             pinned_prefix_lat=pinned_prefix_lat,
+            init_noise_video=init_noise_video,
         )
     chunks = _chunk_latent_span(0, lat_t, max_lat, extend.DEFAULT_OVERLAP_FRAMES, seed=seed)
     saved_first, saved_last, saved_guide = engine.first_frame, engine.last_frame, engine.guide_latents
@@ -359,6 +391,11 @@ def _refine_video_chunked(
             engine.first_frame = saved_first if idx == 0 else None
             engine.last_frame = saved_last if idx == len(chunks) - 1 else None
             sv = upscaled_video[:, :, ch.start_lat:ch.end_lat]
+            ch_noise = (
+                init_noise_video[:, :, ch.start_lat:ch.end_lat]
+                if init_noise_video is not None
+                else None
+            )
             ch_pin = 0
             if idx == 0:
                 if 0 < int(pinned_prefix_lat or 0) < int(sv.shape[2]):
@@ -391,6 +428,7 @@ def _refine_video_chunked(
                 evict_lora_on_end=(evict_lora_on_end if idx == len(chunks) - 1 else False),
                 unet_holder=chunk_holder,
                 pinned_prefix_lat=ch_pin,
+                init_noise_video=ch_noise,
             )
             if chunk_holder and cur_patched is not None:
                 cur_patched = chunk_holder[0]

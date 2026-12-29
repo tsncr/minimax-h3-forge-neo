@@ -35,6 +35,7 @@ from .video_hires_plan import (  # noqa: F401
     MAX_STEPS,
     MAX_STRENGTH,
     MIN_DRAFT_SIDE,
+    MIN_MULTIDIFFUSION_STEPS,
     MIN_REFINE_VIDEO_TOKENS,
     MIN_STEPS,
     MIN_STRENGTH,
