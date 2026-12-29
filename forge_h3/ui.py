@@ -15,6 +15,7 @@ from .contracts import (
     H3_IMAGE,
     MAX_REF_AUDIOS,
     MAX_REF_VIDEOS,
+    MIN_FRAMES,
     PH3_IMAGE,
     STILL_VARIANTS,
     H3Error,
@@ -403,13 +404,31 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
             previous = saved.get("variant")
             current = (variant or previous or H3) if active else None
             still_only = current in STILL_VARIANTS
-            # the image models make still images only
+            leaving_still = active and not still_only and previous in STILL_VARIANTS
+            # the image models make still images only; remember the user's pre-still Output/Frames across the detour
             if still_only:
+                if previous not in STILL_VARIANTS and "pre_still_output" not in saved:
+                    saved["pre_still_output"] = output if output in ("Video", "Still image") else "Video"
+                    if not entering and output == "Video" and values[0] is not None and values[0] > MIN_FRAMES:
+                        saved["pre_still_frames"] = values[0]
                 output = "Still image"
+            elif leaving_still:
+                restored_output = saved.pop("pre_still_output", "Video")
+                output = restored_output if restored_output in ("Video", "Still image") else "Video"
+            elif not active:
+                saved.pop("pre_still_output", None)
+                saved.pop("pre_still_frames", None)
             updates = [gr.update() for _ in native]
             frames = values[0]
             if active:
-                frames = DEFAULT_FRAMES if entering else frames
+                if entering:
+                    frames = DEFAULT_FRAMES
+                elif leaving_still and output == "Video":
+                    restored_frames = saved.pop("pre_still_frames", None)
+                    if restored_frames is not None:
+                        frames = restored_frames
+                    elif frames is None or frames <= MIN_FRAMES:
+                        frames = DEFAULT_FRAMES
                 updates[0] = gr.update(**frame_view(True, output, frames))
                 frames = frame_view(True, output, frames)["value"]
                 updates[1] = gr.update(value=1, visible=False)
@@ -438,8 +457,8 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                 saved["variant"] = current
             if still_only:
                 output_update = gr.update(value="Still image", interactive=False)
-            elif previous in STILL_VARIANTS:
-                output_update = gr.update(interactive=True)
+            elif leaving_still:
+                output_update = gr.update(value=output, interactive=True)
             else:
                 output_update = gr.update()
             if error:
@@ -452,7 +471,7 @@ class Panel(MediaFields, ContinuationFields, AccelFields, QuickRouteFields):
                 status = ("Still image renders a single frame; in img2img the input image and the gallery are pictures "
                           "to edit.")
             video_active = active and output == "Video" and not still_only
-            bar_visible = video_active and _preset_allows_h3_video(preset_value)
+            bar_visible = video_active and (variant == H3 or _preset_allows_h3_video(preset_value))
             return [gr.update(visible=active), gr.update(visible=active and output == "Video"),
                     gr.update(visible=active and output == "Video"), gr.update(visible=active and output == "Video"),
                     gr.update(value=f"{frames} frames / {FPS} FPS = {frames / FPS:.2f} seconds" if active else "",

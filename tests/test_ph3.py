@@ -656,15 +656,17 @@ class PanelTests(unittest.TestCase):
                 self.assertIn("P-H3-Image makes still images", enter[5])
                 # sound and length are hidden: a still
                 self.assertFalse(enter[1]["visible"] or enter[2]["visible"] or enter[4]["visible"])
-                # the same checkpoint with H3's files: the h3 preset's settings, and Output free again
+                # the same checkpoint with H3's files: the h3 preset's settings, Output & video controls restored
                 back = fn("H3", "Still image", [p.name for p in h3_files], enter[7], *native, "ph3")
                 self.assertEqual([back[i]["value"] for i in (11, 12, 13)], ["Res Multistep", "Simple", 1.0])
-                self.assertEqual(back[-6], {"__type__": "update", "interactive": True})
-                self.assertIn("single frame", back[5])
+                self.assertEqual(back[-6], {"__type__": "update", "value": "Video", "interactive": True})
+                self.assertTrue(back[-1]["visible"])
+                self.assertIn("H3 generates audio jointly", back[5])
                 # nothing changes while the files stay the same
                 again = fn("H3", "Still image", [p.name for p in h3_files], back[7], *native, "ph3")
                 self.assertNotIn("value", again[11])
                 self.assertEqual(again[-6], {"__type__": "update"})
+                self.assertIn("single frame", again[5])
                 # mixed files: the message, and the last variant is kept
                 mixed = fn("H3", "Still image", [p.name for p in ph3_files + h3_files[2:]], enter[7], *native, "ph3")
                 self.assertIn("mixed", mixed[5])

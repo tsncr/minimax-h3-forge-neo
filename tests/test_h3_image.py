@@ -1196,11 +1196,36 @@ class PanelTests(unittest.TestCase):
                 self.assertEqual([enter[i]["value"] for i in (11, 12, 13)], ["H3-Image LCM", "Simple", 1.0])
                 self.assertIn("MiniMax-H3-Image makes still images", enter[5])
                 self.assertFalse(enter[1]["visible"] or enter[2]["visible"] or enter[4]["visible"])
-                # back to H3 with its files: the h3 preset's settings and Output free again, no Blank reference
+                # back to H3 with its files: the h3 preset's settings, Output & Video controls restored, no Blank reference
                 back = fn("H3", "Still image", [p.name for p in h3_files], enter[7], *native, "h3i")
                 self.assertEqual([back[i]["value"] for i in (11, 12, 13)], ["Res Multistep", "Simple", 1.0])
-                self.assertEqual(back[-6], {"__type__": "update", "interactive": True})
+                self.assertEqual(back[-6], {"__type__": "update", "value": "Video", "interactive": True})
                 self.assertFalse(back[-5]["visible"])
+                self.assertTrue(back[-4]["visible"])  # better_sound
+                self.assertTrue(back[-3]["visible"])  # accel_accordion
+                self.assertTrue(back[-2]["visible"])  # continuation_accordion
+                self.assertTrue(back[-1]["visible"])  # prompt_bar restored even while preset is still "h3i"
+                self.assertTrue(back[1]["visible"])   # audio
+                self.assertTrue(back[9]["visible"])   # Frames slider
+                self.assertEqual(back[9]["value"], 124)
+
+                # full round-trip: H3 (Video, 175f) -> H3I -> transient mismatch (H3 ckpt + image VAE) -> H3
+                start_h3 = fn("H3", "Video", [p.name for p in h3_files], {"active": False}, 175, 1, "Res Multistep", "Simple", 1.0, "h3")
+                to_img = fn("H3I", "Video", [H3_TE + ".safetensors", image_vae.name], start_h3[7], 175, 1, "Res Multistep", "Simple", 1.0, "h3i")
+                self.assertEqual((to_img[-6]["value"], to_img[-6]["interactive"]), ("Still image", False))
+                self.assertFalse(to_img[-1]["visible"])
+                # transient mismatch while switching checkpoint before modules finish updating
+                mismatch = fn("H3", "Still image", [H3_TE + ".safetensors", image_vae.name], to_img[7], 1, 1, "H3-Image LCM", "Simple", 1.0, "h3i")
+                self.assertEqual((mismatch[-6]["value"], mismatch[-6]["interactive"]), ("Still image", False))
+                # modules finish switching back to H3 video files
+                back_h3 = fn("H3", "Still image", [p.name for p in h3_files], mismatch[7], 1, 1, "H3-Image LCM", "Simple", 1.0, "h3i")
+                self.assertEqual(back_h3[-6], {"__type__": "update", "value": "Video", "interactive": True})
+                self.assertEqual(back_h3[9]["value"], 175)
+                self.assertTrue(back_h3[9]["visible"])
+                self.assertTrue(back_h3[-1]["visible"])
+                self.assertTrue(back_h3[-2]["visible"])
+                self.assertTrue(back_h3[-3]["visible"])
+                self.assertTrue(back_h3[-4]["visible"])
 
 
 if __name__ == "__main__":
