@@ -451,6 +451,11 @@ def _append_window_audio(acc_audio, win_audio, overlap_frames: int, crossfade_fr
     if acc_audio is None or win_audio is None:
         return None
     overlap_samples, blend_samples = extend._audio_blend_counts(overlap_frames, crossfade_frames)
+    if crossfade_frames > 0 and blend_samples > 0:
+        from . import audio_seam
+
+        if audio_seam.smart_audio_seam_enabled():
+            return audio_seam.smart_weld_append(acc_audio, win_audio, overlap_samples, blend_samples)
     return extend.blend_audio_append(acc_audio, win_audio, overlap_samples, blend_samples)
 
 
@@ -961,14 +966,21 @@ def run_continuation_windows(
             gen.waveform = None
             gen.pinned_audio = None
             if match_luma_enabled:
+                from . import seam_color
+
                 ov_v = continuation.overlap_frames * fps_mult
-                if not is_backward and prev_tail_frames is not None:
-                    win_frames = extend.level_match(prev_tail_frames, win_frames, body_skip=ov_v + 6)
-                    if len(win_frames) > ov_v + 1:
-                        win_frames = win_frames.copy()
-                        win_frames[ov_v:] = extend.luma_match(win_frames[ov_v:])
-                elif is_backward and acc_frames is not None and len(acc_frames) > 0:
-                    win_frames = extend.level_match(acc_frames[:12], win_frames, body_skip=0)
+                decay_n = 12 * fps_mult
+                if not is_backward and prev_tail_frames is not None and len(win_frames) > ov_v:
+                    win_frames = win_frames.copy()
+                    win_frames[ov_v:] = seam_color.correct_seam_color(
+                        prev_tail_frames, win_frames[ov_v:], decay_frames=decay_n
+                    )
+                elif is_backward and acc_frames is not None and len(acc_frames) > 0 and len(win_frames) > ov_v:
+                    end_pos = len(win_frames) - ov_v
+                    win_frames = win_frames.copy()
+                    win_frames[:end_pos] = seam_color.correct_seam_color(
+                        acc_frames[:12], win_frames[:end_pos], decay_frames=decay_n, reverse=True
+                    )
                 if not is_backward and len(win_frames) > 0:
                     prev_tail_frames = win_frames[-12:].copy()
             if stream_blender is not None:
@@ -1209,10 +1221,105 @@ def _slice_single_segment(frames, audio, overlap: int, overlap_samples: int, is_
     return export_frames, export_audio
 
 
+def _apply_single_window_seam_color(
+    frames,
+    *,
+    overlap_v: int,
+    mult: int,
+    is_backward: bool,
+    is_bridge: bool,
+    is_loop: bool,
+    prev_video_path: str,
+    end_video_path: str,
+    ffmpeg: str,
+):
+    from . import media as _media
+    from . import seam_color
+
+    if frames is None or len(frames) <= overlap_v:
+        return frames
+    decay_n = 12 * max(1, int(mult))
+    out = frames.copy()
+    if is_bridge:
+        if prev_video_path and len(out) > 2 * overlap_v:
+            tail_ref = _media.read_boundary_frames(prev_video_path, 4, which="tail", ffmpeg=ffmpeg)
+            if tail_ref is not None:
+                out[overlap_v : len(out) - overlap_v] = seam_color.correct_seam_color(
+                    tail_ref, out[overlap_v : len(out) - overlap_v], decay_frames=decay_n
+                )
+        if end_video_path and len(out) > 2 * overlap_v:
+            head_ref = _media.read_boundary_frames(end_video_path, 4, which="head", ffmpeg=ffmpeg)
+            if head_ref is not None:
+                out[overlap_v : len(out) - overlap_v] = seam_color.correct_seam_color(
+                    head_ref, out[overlap_v : len(out) - overlap_v], decay_frames=decay_n, reverse=True
+                )
+        return out
+    if is_loop:
+        return out
+    if is_backward and prev_video_path:
+        head_ref = _media.read_boundary_frames(prev_video_path, 4, which="head", ffmpeg=ffmpeg)
+        if head_ref is not None:
+            end_pos = len(out) - overlap_v
+            out[:end_pos] = seam_color.correct_seam_color(
+                head_ref, out[:end_pos], decay_frames=decay_n, reverse=True
+            )
+        return out
+    if not is_backward and prev_video_path:
+        tail_ref = _media.read_boundary_frames(prev_video_path, 4, which="tail", ffmpeg=ffmpeg)
+        if tail_ref is not None:
+            out[overlap_v:] = seam_color.correct_seam_color(
+                tail_ref, out[overlap_v:], decay_frames=decay_n
+            )
+        return out
+    return out
+
+
+def _audio_blend_cap_samples(blend_frames: int) -> int:
+    from .contracts import MAX_AUDIO_CROSSFADE_SECONDS
+
+    if blend_frames <= 0:
+        return 0
+    return round(min(blend_frames / float(FPS), MAX_AUDIO_CROSSFADE_SECONDS) * SAMPLE_RATE)
+
+
+def _prepare_lossless_stitch_wav(
+    target_video: Path,
+    stitched_pcm,
+    *,
+    expected_samples: int,
+    save_sidecar: bool,
+) -> tuple[Path, bool]:
+    """Write stitched PCM either to its final `.h3audio.wav` sidecar or a temp sibling WAV."""
+    from . import audio_seam
+
+    if save_sidecar:
+        wav_path = audio_seam.save_audio_sidecar(stitched_pcm, target_video, expected_samples=expected_samples)
+        return wav_path, False
+    tmp_wav = _temp_sibling(target_video, "audio-tmp").with_suffix(".wav")
+    saved = audio_seam.save_audio_sidecar(stitched_pcm, tmp_wav, expected_samples=expected_samples)
+    return saved, True
+
+
+def _maybe_save_segment_sidecar(audio, video_path: str | Path, frames_count: int, save_enabled: bool) -> None:
+    if not save_enabled or audio is None or frames_count <= 0:
+        return
+    from . import audio_seam
+
+    if not audio_seam.lossless_audio_sidecar_enabled():
+        return
+    try:
+        audio_seam.save_audio_sidecar(audio, video_path, expected_samples=round(frames_count / float(FPS) * SAMPLE_RATE))
+    except Exception:
+        pass
+
+
 def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, overlap_samples, blend_samples,
                    prev_video_path, prev_total_frames, end_video_path, end_total_frames,
                    *, info_text, cancelled, processed, ffmpeg, export_video_fn, stitch_videos_fn,
-                   fps: int = FPS):
+                   fps: int = FPS, prev_audio_source_path: str = "", save_sidecar: bool = False):
+    from . import audio_seam
+    from . import media as _media
+
     mult = max(1, int(fps or FPS) // FPS)
     fps_kw = {"fps": fps} if fps != FPS else {}
     overlap_v = overlap * mult
@@ -1226,6 +1333,64 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
     bs_end = blend_samples if can_end else 0
     if blend > 0 and ((prev_video_path and not can_start) or (end_video_path and not can_end)):
         processed.comments += "H3 bridge stitch skipped crossfade on a short seam; used clean cut instead.\n"
+
+    use_smart = audio_seam.smart_audio_seam_enabled()
+    use_sidecar = audio_seam.lossless_audio_sidecar_enabled()
+    ext_wav_path = None
+    ext_wav_is_temp = False
+    stitch_ext_kw: dict = {}
+
+    if (
+        audio is not None
+        and stitch_videos_fn is _media.stitch_videos
+        and (use_smart or use_sidecar)
+    ):
+        prev_pcm = None
+        end_pcm = None
+        if prev_video_path:
+            prev_pcm, _ = audio_seam.load_or_decode_audio(
+                prev_audio_source_path or prev_video_path,
+                expected_samples=round(prev_total_frames / float(FPS) * SAMPLE_RATE),
+                ffmpeg=ffmpeg,
+            )
+        if end_video_path:
+            end_pcm, _ = audio_seam.load_or_decode_audio(
+                end_video_path,
+                expected_samples=round(end_total_frames / float(FPS) * SAMPLE_RATE),
+                ffmpeg=ffmpeg,
+            )
+        if (not prev_video_path or prev_pcm is not None) and (not end_video_path or end_pcm is not None):
+            cur_pcm = audio
+            if prev_pcm is not None:
+                cur_pcm = audio_seam.smart_weld_append(
+                    prev_pcm,
+                    cur_pcm,
+                    overlap_samples,
+                    _audio_blend_cap_samples(b_start),
+                    gain_match=use_smart,
+                    smart_weld=use_smart,
+                )
+            if end_pcm is not None:
+                cur_pcm = audio_seam.smart_weld_prepend(
+                    cur_pcm,
+                    end_pcm,
+                    overlap_samples,
+                    _audio_blend_cap_samples(b_end),
+                    gain_match=use_smart,
+                    smart_weld=use_smart,
+                )
+            total_expected_f = (
+                (prev_total_frames if prev_video_path else 0)
+                + export_base_frames
+                + (end_total_frames if end_video_path else 0)
+            )
+            ext_wav_path, ext_wav_is_temp = _prepare_lossless_stitch_wav(
+                stitched_target,
+                cur_pcm,
+                expected_samples=round(total_expected_f / float(FPS) * SAMPLE_RATE),
+                save_sidecar=bool(save_sidecar and use_sidecar),
+            )
+            stitch_ext_kw = {"external_audio_wav": ext_wav_path}
 
     blend_tmp = None
     mid_tmp = None
@@ -1248,9 +1413,7 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
             bridge_in = output_path
 
         if prev_video_path and end_video_path:
-            from . import media as _media
-
-            if stitch_videos_fn is _media.stitch_videos and (b_start > 0 or b_end > 0):
+            if stitch_videos_fn is _media.stitch_videos and (b_start > 0 or b_end > 0 or ext_wav_path is not None):
                 final_video_path = _media.stitch_three_videos(
                     prev_video_path,
                     bridge_in,
@@ -1264,6 +1427,7 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
                     infotext=info_text,
                     cancelled=cancelled,
                     **fps_kw,
+                    **stitch_ext_kw,
                 )
             else:
                 mid_tmp = _temp_sibling(output_path, "bridge-mid")
@@ -1284,6 +1448,7 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
                 prev_video_path, bridge_in, stitched_target,
                 crossfade_frames=b_start, first_frames=prev_total_frames,
                 ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                **stitch_ext_kw,
             )
             total_frames = prev_total_frames + export_base_frames
             stitched_prev = prev_video_path
@@ -1292,11 +1457,14 @@ def _stitch_bridge(output_path, frames, audio, export_frames, overlap, blend, ov
                 bridge_in, end_video_path, stitched_target,
                 crossfade_frames=b_end, first_frames=export_base_frames + b_end,
                 ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                **stitch_ext_kw,
             )
             total_frames = export_base_frames + end_total_frames
             stitched_prev = ""
     finally:
         unlink_quiet(blend_tmp, mid_tmp)
+        if ext_wav_is_temp and ext_wav_path is not None:
+            unlink_quiet(ext_wav_path)
     processed.comments += f"H3 stitched bridge continuation saved to {final_video_path}\n"
     return final_video_path, total_frames, stitched_prev
 
@@ -1306,8 +1474,12 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                                    end_video_path: str = "", end_total_frames: int = 0,
                                    bridge_completed: bool = True, *,
                                    ffmpeg: str, export_video_fn, stitch_videos_fn,
-                                   fps: int = FPS, source_frames: int = 0):
+                                   fps: int = FPS, source_frames: int = 0,
+                                   prev_audio_source_path: str = ""):
     """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
+    from . import audio_seam
+    from . import media as _media
+
     out_fps = max(1, int(fps or FPS))
     mult = max(1, out_fps // FPS)
     fps_kw = {"fps": out_fps} if out_fps != FPS else {}
@@ -1320,6 +1492,26 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
     is_loop = bool(continuation.is_loop and bridge_completed)
     is_bridge = bool(continuation.is_bridge and bridge_completed)
     is_backward = continuation.is_backward
+    save_sidecar = bool(getattr(continuation, "save_latent", False)) and audio_seam.lossless_audio_sidecar_enabled()
+    use_smart = audio_seam.smart_audio_seam_enabled()
+
+    if (
+        getattr(continuation, "match_luma", False)
+        and continuation.stitch_previous
+        and stitch_videos_fn is _media.stitch_videos
+        and (prev_video_path or end_video_path)
+    ):
+        frames = _apply_single_window_seam_color(
+            frames,
+            overlap_v=overlap_v,
+            mult=mult,
+            is_backward=is_backward,
+            is_bridge=is_bridge,
+            is_loop=is_loop,
+            prev_video_path=prev_video_path,
+            end_video_path=end_video_path,
+            ffmpeg=ffmpeg,
+        )
 
     if is_loop:
         if 0 < int(source_frames) <= overlap:
@@ -1344,35 +1536,65 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                         out=export_frames[:b_v],
                     )
                 if audio is not None:
-                    max_audio_blend = round(extend.MAX_AUDIO_CROSSFADE_SECONDS * SAMPLE_RATE)
-                    b_samples = min(blend_samples, max_audio_blend, overlap_samples, audio.shape[1] - overlap_samples)
+                    b_samples = min(_audio_blend_cap_samples(blend), overlap_samples, audio.shape[1] - overlap_samples)
                     if b_samples > 0:
-                        export_audio = np.array(audio[:, :-overlap_samples], dtype=np.float32, copy=True)
-                        tail_a_start = audio.shape[1] - overlap_samples
-                        export_audio[:, :b_samples] = extend._mix_audio_seam(
-                            audio[:, tail_a_start : tail_a_start + b_samples].astype(np.float32, copy=False),
-                            audio[:, :b_samples].astype(np.float32, copy=False),
-                        )
+                        if use_smart:
+                            export_audio = audio_seam.smart_weld_wrap_inplace(
+                                audio, overlap_samples, b_samples, gain_match=True, smart_weld=True
+                            )
+                        else:
+                            export_audio = np.array(audio[:, :-overlap_samples], dtype=np.float32, copy=True)
+                            tail_a_start = audio.shape[1] - overlap_samples
+                            export_audio[:, :b_samples] = extend._mix_audio_seam(
+                                audio[:, tail_a_start : tail_a_start + b_samples].astype(np.float32, copy=False),
+                                audio[:, :b_samples].astype(np.float32, copy=False),
+                            )
             output_path = export_video_fn(
                 export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
             )
             total_frames = len(export_frames) // mult
+            _maybe_save_segment_sidecar(export_audio, output_path, total_frames, save_sidecar)
             processed.comments += f"H3 seamless latent loop saved to {output_path} ({total_frames}f)\n"
             return output_path, output_path, export_frames, export_audio, total_frames, ""
         export_frames, export_audio = _slice_bridge_segment(frames, audio, overlap_v, overlap_samples)
         output_path = export_video_fn(
             export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
         )
-        final_video_path = output_path
         export_base_frames = len(export_frames) // mult
+        _maybe_save_segment_sidecar(export_audio, output_path, export_base_frames, save_sidecar)
+        final_video_path = output_path
         total_frames = export_base_frames
         stitched_prev = ""
         if continuation.stitch_previous and prev_video_path:
-            from . import media as _media
-
             loop_target = Path(output_path).with_name(Path(output_path).stem + "-loop.mp4")
             b = blend if _can_xfade(prev_total_frames, export_base_frames, blend) else 0
             stitched_ok = False
+            ext_wav_path = None
+            ext_wav_is_temp = False
+            stitch_ext_kw: dict = {}
+            if audio is not None and stitch_videos_fn is _media.stitch_videos and (use_smart or save_sidecar):
+                prev_pcm, _ = audio_seam.load_or_decode_audio(
+                    prev_audio_source_path or prev_video_path,
+                    expected_samples=round(prev_total_frames / float(FPS) * SAMPLE_RATE),
+                    ffmpeg=ffmpeg,
+                )
+                if prev_pcm is not None:
+                    loop_pcm = audio_seam.smart_weld_loop(
+                        prev_pcm,
+                        audio,
+                        overlap_samples,
+                        _audio_blend_cap_samples(b),
+                        target_samples=round((prev_total_frames + export_base_frames) / float(FPS) * SAMPLE_RATE),
+                        gain_match=use_smart,
+                        smart_weld=use_smart,
+                    )
+                    ext_wav_path, ext_wav_is_temp = _prepare_lossless_stitch_wav(
+                        loop_target,
+                        loop_pcm,
+                        expected_samples=round((prev_total_frames + export_base_frames) / float(FPS) * SAMPLE_RATE),
+                        save_sidecar=save_sidecar,
+                    )
+                    stitch_ext_kw = {"external_audio_wav": ext_wav_path}
             if b > 0:
                 b_v = b * mult
                 b_samples = round(b / FPS * SAMPLE_RATE)
@@ -1409,6 +1631,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                                 infotext=info_text,
                                 cancelled=cancelled,
                                 **fps_kw,
+                                **stitch_ext_kw,
                             )
                             stitched_ok = True
                         except GenerationCancelled:
@@ -1436,6 +1659,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                                 prev_video_path, blend_tmp, loop_target,
                                 crossfade_frames=b, first_frames=prev_total_frames,
                                 ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                                **stitch_ext_kw,
                             )
                             stitched_ok = True
                         except GenerationCancelled:
@@ -1455,6 +1679,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                         prev_video_path, output_path, loop_target,
                         crossfade_frames=0, first_frames=prev_total_frames,
                         ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                        **stitch_ext_kw,
                     )
                     stitched_ok = True
                     if b == 0 and blend > 0:
@@ -1469,6 +1694,8 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                     print(f"[MiniMax H3] {msg}")
                     processed.comments += f"H3 warning: {msg}\n"
                     final_video_path = output_path
+            if ext_wav_is_temp and ext_wav_path is not None:
+                unlink_quiet(ext_wav_path)
             if stitched_ok:
                 total_frames = prev_total_frames + export_base_frames
                 stitched_prev = prev_video_path
@@ -1480,8 +1707,10 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
         output_path = export_video_fn(
             export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
         )
+        export_base_frames = len(export_frames) // mult
+        _maybe_save_segment_sidecar(export_audio, output_path, export_base_frames, save_sidecar)
         final_video_path = output_path
-        total_frames = len(export_frames) // mult
+        total_frames = export_base_frames
         stitched_prev = ""
         if continuation.stitch_previous and (prev_video_path or end_video_path):
             final_video_path, total_frames, stitched_prev = _stitch_bridge(
@@ -1489,7 +1718,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                 prev_video_path, prev_total_frames, end_video_path, end_total_frames,
                 info_text=info_text, cancelled=cancelled, processed=processed,
                 ffmpeg=ffmpeg, export_video_fn=export_video_fn, stitch_videos_fn=stitch_videos_fn,
-                fps=out_fps,
+                fps=out_fps, prev_audio_source_path=prev_audio_source_path, save_sidecar=save_sidecar,
             )
         return output_path, final_video_path, export_frames, export_audio, total_frames, stitched_prev
 
@@ -1499,53 +1728,88 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
     )
     final_video_path = output_path
     export_base_frames = len(export_frames) // mult
+    _maybe_save_segment_sidecar(export_audio, output_path, export_base_frames, save_sidecar)
     total_frames = export_base_frames
     stitched_prev = ""
 
     if prev_video_path and continuation.stitch_previous:
         stitched_target = Path(output_path).with_name(Path(output_path).stem + "-stitched.mp4")
-        if _can_xfade(prev_total_frames, export_base_frames, blend):
-            if is_backward:
-                blend_frames = frames[:len(frames) - overlap_v + blend_v]
-                blend_audio = None
-                if audio is not None:
-                    keep = audio.shape[1] - overlap_samples + blend_samples
-                    if keep <= 0:
-                        raise H3Error("Continuation audio is too short to crossfade across the overlap seam.")
-                    blend_audio = audio[:, :keep]
-            else:
-                blend_frames = frames[overlap_v - blend_v:]
-                blend_audio = None
-                if audio is not None:
-                    if audio.shape[1] <= overlap_samples - blend_samples:
-                        raise H3Error("Continuation audio is too short to crossfade across the overlap seam.")
-                    blend_audio = audio[:, overlap_samples - blend_samples:]
-            blend_tmp = _temp_sibling(output_path, "blend")
-            try:
-                export_video_fn(
-                    blend_frames, blend_audio, blend_tmp, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
+        can_xf = _can_xfade(prev_total_frames, export_base_frames, blend)
+        b_eff = blend if can_xf else 0
+        ext_wav_path = None
+        ext_wav_is_temp = False
+        stitch_ext_kw: dict = {}
+        if audio is not None and stitch_videos_fn is _media.stitch_videos and (use_smart or save_sidecar):
+            prev_pcm, _ = audio_seam.load_or_decode_audio(
+                prev_audio_source_path or prev_video_path,
+                expected_samples=round(prev_total_frames / float(FPS) * SAMPLE_RATE),
+                ffmpeg=ffmpeg,
+            )
+            if prev_pcm is not None:
+                a_blend = _audio_blend_cap_samples(b_eff)
+                if is_backward:
+                    stitched_pcm = audio_seam.smart_weld_prepend(
+                        audio, prev_pcm, overlap_samples, a_blend, gain_match=use_smart, smart_weld=use_smart
+                    )
+                else:
+                    stitched_pcm = audio_seam.smart_weld_append(
+                        prev_pcm, audio, overlap_samples, a_blend, gain_match=use_smart, smart_weld=use_smart
+                    )
+                ext_wav_path, ext_wav_is_temp = _prepare_lossless_stitch_wav(
+                    stitched_target,
+                    stitched_pcm,
+                    expected_samples=round((prev_total_frames + export_base_frames) / float(FPS) * SAMPLE_RATE),
+                    save_sidecar=save_sidecar,
                 )
-                first_in = blend_tmp if is_backward else prev_video_path
-                second_in = prev_video_path if is_backward else blend_tmp
-                first_count = (len(blend_frames) // mult) if is_backward else prev_total_frames
+                stitch_ext_kw = {"external_audio_wav": ext_wav_path}
+        try:
+            if can_xf:
+                if is_backward:
+                    blend_frames = frames[:len(frames) - overlap_v + blend_v]
+                    blend_audio = None
+                    if audio is not None:
+                        keep = audio.shape[1] - overlap_samples + blend_samples
+                        if keep <= 0:
+                            raise H3Error("Continuation audio is too short to crossfade across the overlap seam.")
+                        blend_audio = audio[:, :keep]
+                else:
+                    blend_frames = frames[overlap_v - blend_v:]
+                    blend_audio = None
+                    if audio is not None:
+                        if audio.shape[1] <= overlap_samples - blend_samples:
+                            raise H3Error("Continuation audio is too short to crossfade across the overlap seam.")
+                        blend_audio = audio[:, overlap_samples - blend_samples:]
+                blend_tmp = _temp_sibling(output_path, "blend")
+                try:
+                    export_video_fn(
+                        blend_frames, blend_audio, blend_tmp, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
+                    )
+                    first_in = blend_tmp if is_backward else prev_video_path
+                    second_in = prev_video_path if is_backward else blend_tmp
+                    first_count = (len(blend_frames) // mult) if is_backward else prev_total_frames
+                    final_video_path = stitch_videos_fn(
+                        first_in, second_in, stitched_target,
+                        crossfade_frames=blend, first_frames=first_count,
+                        ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                        **stitch_ext_kw,
+                    )
+                finally:
+                    unlink_quiet(blend_tmp)
+            else:
+                first_in = output_path if is_backward else prev_video_path
+                second_in = prev_video_path if is_backward else output_path
+                first_count = export_base_frames if is_backward else prev_total_frames
                 final_video_path = stitch_videos_fn(
                     first_in, second_in, stitched_target,
-                    crossfade_frames=blend, first_frames=first_count,
+                    crossfade_frames=0, first_frames=first_count,
                     ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                    **stitch_ext_kw,
                 )
-            finally:
-                unlink_quiet(blend_tmp)
-        else:
-            first_in = output_path if is_backward else prev_video_path
-            second_in = prev_video_path if is_backward else output_path
-            first_count = export_base_frames if is_backward else prev_total_frames
-            final_video_path = stitch_videos_fn(
-                first_in, second_in, stitched_target,
-                crossfade_frames=0, first_frames=first_count,
-                ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-            )
-            if blend > 0:
-                processed.comments += "H3 stitch skipped crossfade (segment too short); used clean cut instead.\n"
+                if blend > 0:
+                    processed.comments += "H3 stitch skipped crossfade (segment too short); used clean cut instead.\n"
+        finally:
+            if ext_wav_is_temp and ext_wav_path is not None:
+                unlink_quiet(ext_wav_path)
         total_frames = prev_total_frames + export_base_frames
         stitched_prev = prev_video_path
         dir_note = " backward" if is_backward else ""

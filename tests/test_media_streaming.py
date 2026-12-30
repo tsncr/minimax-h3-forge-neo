@@ -309,10 +309,10 @@ def test_stitch_bridge_single_pass_ffmpeg_e2e(tmp_path, b_start, b_end, with_aud
             stitch_videos_fn=media.stitch_videos,
         )
 
-    # Exactly ONE FFmpeg filter_complex pass (never two sequential passes!)
+    # Exactly ONE FFmpeg filter_complex pass (never two sequential passes!); audio muxes via 4th -i lossless WAV.
     assert len(filter_complex_calls) == 1
     cmd = filter_complex_calls[0]
-    assert cmd.count("-i") == 3
+    assert cmd.count("-i") == (4 if with_audio else 3)
     assert stitched_prev == str(prev_path)
     assert Path(final_path).is_file()
     assert total_frames == prev_total + len(export_frames) + end_total

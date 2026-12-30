@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from . import (
+    audio_seam,
     clip_naming,
     continuation_runner,
     extend,
@@ -110,6 +111,7 @@ def video_target(p, seed):
             and not target.with_suffix(".json").exists()
             and not extend.continuation_path_for(target).exists()
             and not extend.full_latent_path_for(target).exists()
+            and not audio_seam.audio_sidecar_path_for(target).exists()
         ):
             return target.resolve()
     raise H3Error(f"No free file name for the H3 video in {folder}.")
@@ -120,7 +122,7 @@ def _export_and_stitch_continuation(output, frames, audio, continuation, prev_vi
                                     prev_total_frames, infotext, cancelled, processed,
                                     end_video_path: str = "", end_total_frames: int = 0,
                                     bridge_completed: bool = True, *, fps: int = FPS,
-                                    source_frames: int = 0):
+                                    source_frames: int = 0, prev_audio_source_path: str = ""):
     """Trim overlap(s), export the new segment, and optionally stitch with validated Start/End MP4s."""
     from modules import shared
 
@@ -134,6 +136,7 @@ def _export_and_stitch_continuation(output, frames, audio, continuation, prev_vi
         stitch_videos_fn=stitch_videos,
         fps=fps,
         source_frames=source_frames,
+        prev_audio_source_path=prev_audio_source_path,
     )
 
 
@@ -568,6 +571,7 @@ def _write_video(p, processed, request, generation):
                         bridge_completed=(bridge_completed or loop_completed),
                         fps=export_fps,
                         source_frames=int(cont_source.frames),
+                        prev_audio_source_path=prev_video_path,
                     )
                 )
                 if stitched_prev == str(trimmed_prev_tmp):
@@ -591,6 +595,19 @@ def _write_video(p, processed, request, generation):
         output = str(stream_result["output_path"])
         final_video_path = output
         total_frames = int(stream_result["total_frames"]) // fps_mult
+        if (
+            continuation is not None
+            and continuation.save_latent
+            and export_audio is not None
+            and audio_seam.lossless_audio_sidecar_enabled()
+        ):
+            try:
+                audio_seam.save_audio_sidecar(
+                    export_audio, final_video_path,
+                    expected_samples=round(total_frames / float(FPS) * SAMPLE_RATE),
+                )
+            except Exception:
+                pass
     else:
         export_frames = frames
         export_audio = audio
@@ -612,6 +629,19 @@ def _write_video(p, processed, request, generation):
                               fps=export_fps)
         final_video_path = output
         total_frames = len(export_frames) // fps_mult
+        if (
+            continuation is not None
+            and continuation.save_latent
+            and export_audio is not None
+            and audio_seam.lossless_audio_sidecar_enabled()
+        ):
+            try:
+                audio_seam.save_audio_sidecar(
+                    export_audio, final_video_path,
+                    expected_samples=round(total_frames / float(FPS) * SAMPLE_RATE),
+                )
+            except Exception:
+                pass
 
     stitched_end = (
         end_video_path

@@ -735,23 +735,26 @@ class LoopFixesRegressionTests(unittest.TestCase):
             crossfade_frames=blend,
             stitch_previous=True,
         )
+        from forge_h3 import audio_seam
+
         proc = types.SimpleNamespace(comments="")
-        _, _, exp_f, exp_a, total_f, _ = continuation_runner.export_and_stitch_continuation(
-            Path("/tmp/loop.mp4"),
-            frames,
-            audio,
-            cont_fade,
-            "",
-            ov,
-            "",
-            lambda: False,
-            proc,
-            bridge_completed=True,
-            ffmpeg="ffmpeg",
-            export_video_fn=_fake_export,
-            stitch_videos_fn=lambda *_a, **_kw: "bad.mp4",
-            source_frames=ov,
-        )
+        with patch.object(audio_seam, "smart_audio_seam_enabled", return_value=False):
+            _, _, exp_f, exp_a, total_f, _ = continuation_runner.export_and_stitch_continuation(
+                Path("/tmp/loop.mp4"),
+                frames,
+                audio,
+                cont_fade,
+                "",
+                ov,
+                "",
+                lambda: False,
+                proc,
+                bridge_completed=True,
+                ffmpeg="ffmpeg",
+                export_video_fn=_fake_export,
+                stitch_videos_fn=lambda *_a, **_kw: "bad.mp4",
+                source_frames=ov,
+            )
         self.assertEqual(total_f, n_total - ov)
         self.assertEqual(len(exp_f), n_total - ov)
         self.assertEqual(exp_a.shape[1], n_samp - ov_samp)

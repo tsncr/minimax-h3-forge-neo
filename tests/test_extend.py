@@ -207,21 +207,32 @@ class ExtendCheckpointAndBlendingTests(unittest.TestCase):
         self.assertEqual(blend_s, round(0.035 * 32000))
         self.assertEqual(extend._audio_blend_counts(22, 0), (ov_samples, 0))
 
-        # append_window / prepend_window keep exact lengths and only blend the final <= 35 ms.
+        # append_window / prepend_window keep exact lengths; test legacy end/start alignment and smart-weld path.
+        from unittest import mock
+
+        from forge_h3 import audio_seam
+
         marker_prev = np.zeros((2, n_samples), dtype=np.float32)
         marker_next = np.ones((2, n_samples), dtype=np.float32)
         dummy_v = np.zeros((124, 8, 8, 3), dtype=np.uint8)
-        _, win_app_a = extend.append_window(dummy_v, marker_prev, dummy_v, marker_next, overlap_frames=22, crossfade_frames=6)
-        self.assertEqual(win_app_a.shape, (2, 2 * n_samples - ov_samples))
-        self.assertEqual(float(win_app_a[0, n_samples - blend_s - 1]), 0.0)
-        self.assertGreater(float(win_app_a[0, n_samples - blend_s]), 0.0)
+        with mock.patch.object(audio_seam, "smart_audio_seam_enabled", return_value=False):
+            _, win_app_a = extend.append_window(dummy_v, marker_prev, dummy_v, marker_next, overlap_frames=22, crossfade_frames=6)
+            self.assertEqual(win_app_a.shape, (2, 2 * n_samples - ov_samples))
+            self.assertEqual(float(win_app_a[0, n_samples - blend_s - 1]), 0.0)
+            self.assertGreater(float(win_app_a[0, n_samples - blend_s]), 0.0)
 
-        _, win_pre_a = extend.prepend_window(dummy_v, marker_next, dummy_v, marker_prev, overlap_frames=22, crossfade_frames=6)
-        self.assertEqual(win_pre_a.shape, (2, 2 * n_samples - ov_samples))
-        ov_start = n_samples - ov_samples
-        self.assertEqual(float(win_pre_a[0, ov_start - 1]), 0.0)
-        self.assertGreater(float(win_pre_a[0, ov_start + blend_s - 1]), 0.0)
-        self.assertEqual(float(win_pre_a[0, ov_start + blend_s]), 1.0)
+            _, win_pre_a = extend.prepend_window(dummy_v, marker_next, dummy_v, marker_prev, overlap_frames=22, crossfade_frames=6)
+            self.assertEqual(win_pre_a.shape, (2, 2 * n_samples - ov_samples))
+            ov_start = n_samples - ov_samples
+            self.assertEqual(float(win_pre_a[0, ov_start - 1]), 0.0)
+            self.assertGreater(float(win_pre_a[0, ov_start + blend_s - 1]), 0.0)
+            self.assertEqual(float(win_pre_a[0, ov_start + blend_s]), 1.0)
+
+        with mock.patch.object(audio_seam, "smart_audio_seam_enabled", return_value=True):
+            _, win_app_sw = extend.append_window(dummy_v, marker_prev, dummy_v, marker_next, overlap_frames=22, crossfade_frames=6)
+            _, win_pre_sw = extend.prepend_window(dummy_v, marker_next, dummy_v, marker_prev, overlap_frames=22, crossfade_frames=6)
+            self.assertEqual(win_app_sw.shape, (2, 2 * n_samples - ov_samples))
+            self.assertEqual(win_pre_sw.shape, (2, 2 * n_samples - ov_samples))
 
     def test_slice_tail_audio_alignment_across_frame_residues(self):
         # Verify N % 3 residues align to round((N - overlap) / 24 * 40), reducing max error to <= 8.33 ms.
@@ -1837,14 +1848,14 @@ class FullLatentTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(app_v).all())
         self.assertAlmostEqual(float(app_v[0, 0, 0, 0, 0]), 1.0)
         self.assertAlmostEqual(float(app_v[0, 0, -1, 0, 0]), 3.0)
-        self.assertEqual(app_a.shape, (1, 32, 2, 93 + 93 - extend.overlap_audio_t(22)))
+        self.assertEqual(app_a.shape, (1, 32, 2, round(90 / 24 * 40)))
         self.assertTrue(torch.isfinite(app_a).all())
 
         pre_v, pre_a = extend.prepend_latent_window(v2, a2, v1, a1, overlap_frames=22)
         self.assertEqual(pre_v.shape, (1, 24, 27, 6, 8))
         self.assertAlmostEqual(float(pre_v[0, 0, 0, 0, 0]), 1.0)
         self.assertAlmostEqual(float(pre_v[0, 0, -1, 0, 0]), 3.0)
-        self.assertEqual(pre_a.shape, (1, 32, 2, 93 + 93 - extend.overlap_audio_t(22)))
+        self.assertEqual(pre_a.shape, (1, 32, 2, round(90 / 24 * 40)))
 
     def test_save_full_latent_default_true_and_override(self):
         default_s = extend.parse_settings([True, "", 2, 22, 6, True, "", "Forward", ""])

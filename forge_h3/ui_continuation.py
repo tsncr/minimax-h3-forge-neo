@@ -168,7 +168,7 @@ class ContinuationFields(LatentEditorFields):
                 self.cont_match_luma = gr.Checkbox(
                     value=False,
                     label="Match brightness across seams",
-                    info="Flatten post-overlap exposure flashes and prevent luminance drift on pixel-stitched multi-window continuations.",
+                    info="Progressive YCbCr + 4x4 local flash/color correction decaying over 12 frames across both single-window and multi-window stitched continuation seams.",
                     elem_id=f"{self.tab}_h3_cont_match_luma",
                 )
                 self.cont_pin_end_overlap = gr.Checkbox(

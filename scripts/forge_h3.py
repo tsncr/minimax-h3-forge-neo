@@ -181,6 +181,29 @@ def settings():
             "checkpoints and .json sidecars for privacy and Windows/Linux portability"
         ),
     )
+    from forge_h3 import audio_seam
+    shared.opts.add_option(
+        audio_seam.SMART_AUDIO_SEAM_SETTING,
+        shared.OptionInfo(
+            True,
+            "[H3] Smart-weld audio seams (low-energy splice + RMS gain match)",
+            section=section,
+        ).info(
+            "places the <= 35 ms equal-power audio crossfade at the quietest valley inside the overlap window "
+            "and smoothly matches RMS level (+/- 3 dB, decaying over 1 s) across continuation seams"
+        ),
+    )
+    shared.opts.add_option(
+        audio_seam.LOSSLESS_AUDIO_SIDECAR_SETTING,
+        shared.OptionInfo(
+            True,
+            "[H3] Save lossless PCM audio sidecar (.h3audio.wav) for chained continuations",
+            section=section,
+        ).info(
+            "saves a 32 kHz stereo PCM sidecar next to continuation MP4s so chained extensions avoid repeated "
+            "AAC decode/re-encode loss and mux AAC once at export"
+        ),
+    )
     if REFORGE:
         reforge.add_settings(section)
 

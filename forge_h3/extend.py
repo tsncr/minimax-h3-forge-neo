@@ -1099,7 +1099,19 @@ def append_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.n
     mult = max(1, int(fps_multiplier or 1))
     frames = blend_video_append(accumulated_frames, window_frames, overlap_frames * mult, crossfade_frames * mult)
     overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
-    audio = blend_audio_append(accumulated_audio, window_audio, overlap_samples, blend_samples)
+    if accumulated_audio is None or window_audio is None:
+        audio = None
+    elif crossfade_frames > 0 and blend_samples > 0:
+        from . import audio_seam
+
+        if audio_seam.smart_audio_seam_enabled():
+            audio = audio_seam.smart_weld_append(
+                accumulated_audio, window_audio, overlap_samples, blend_samples
+            )
+        else:
+            audio = blend_audio_append(accumulated_audio, window_audio, overlap_samples, blend_samples)
+    else:
+        audio = blend_audio_append(accumulated_audio, window_audio, overlap_samples, blend_samples)
     return frames, audio
 
 
@@ -1162,7 +1174,19 @@ def prepend_window(accumulated_frames: np.ndarray | None, accumulated_audio: np.
     mult = max(1, int(fps_multiplier or 1))
     frames = blend_video_prepend(prev_frames, accumulated_frames, overlap_frames * mult, crossfade_frames * mult)
     overlap_samples, blend_samples = _audio_blend_counts(overlap_frames, crossfade_frames)
-    audio = blend_audio_prepend(prev_audio, accumulated_audio, overlap_samples, blend_samples)
+    if prev_audio is None or accumulated_audio is None:
+        audio = None
+    elif crossfade_frames > 0 and blend_samples > 0:
+        from . import audio_seam
+
+        if audio_seam.smart_audio_seam_enabled():
+            audio = audio_seam.smart_weld_prepend(
+                prev_audio, accumulated_audio, overlap_samples, blend_samples
+            )
+        else:
+            audio = blend_audio_prepend(prev_audio, accumulated_audio, overlap_samples, blend_samples)
+    else:
+        audio = blend_audio_prepend(prev_audio, accumulated_audio, overlap_samples, blend_samples)
     return frames, audio
 
 
@@ -1209,6 +1233,7 @@ def blend_audio_latent_append(
     overlap_frames: int,
     *,
     validate_accumulated: bool = True,
+    target_total_frames: int | None = None,
 ) -> torch.Tensor | None:
     """Append stereo audio latent [1, 32, 2, T] onto accumulated with a short linear seam blend."""
     if accumulated is None or next_audio is None:
@@ -1221,6 +1246,12 @@ def blend_audio_latent_append(
     acc = _to_cpu_float(accumulated)
     nxt = _to_cpu_float(next_audio)
     ov_at = overlap_audio_t(overlap_frames)
+    if target_total_frames is not None:
+        from . import audio_seam
+
+        ov_at = audio_seam.cumulative_audio_latent_overlap(
+            int(acc.shape[-1]), int(nxt.shape[-1]), int(target_total_frames), ov_at
+        )
     if nxt.shape[-1] <= ov_at:
         raise H3Error(f"Next audio latent ({nxt.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     blend_at = min(ov_at, acc.shape[-1], AUDIO_LATENT_BLEND_STEPS)
@@ -1267,6 +1298,7 @@ def blend_audio_latent_prepend(
     overlap_frames: int,
     *,
     validate_accumulated: bool = True,
+    target_total_frames: int | None = None,
 ) -> torch.Tensor | None:
     """Prepend stereo audio latent [1, 32, 2, T] before accumulated with a short linear seam blend."""
     if prev_audio is None or accumulated is None:
@@ -1279,6 +1311,12 @@ def blend_audio_latent_prepend(
     prev = _to_cpu_float(prev_audio)
     acc = _to_cpu_float(accumulated)
     ov_at = overlap_audio_t(overlap_frames)
+    if target_total_frames is not None:
+        from . import audio_seam
+
+        ov_at = audio_seam.cumulative_audio_latent_overlap(
+            int(prev.shape[-1]), int(acc.shape[-1]), int(target_total_frames), ov_at
+        )
     if prev.shape[-1] <= ov_at:
         raise H3Error(f"Previous audio latent ({prev.shape[-1]} steps) must exceed overlap ({ov_at} steps).")
     ov_start = prev.shape[-1] - ov_at
@@ -1309,7 +1347,10 @@ def append_latent_window(
             out_a = _to_cpu_float(next_a).contiguous()
         return out_v, out_a
     video = blend_video_latent_append(acc_v, next_v, overlap_frames, validate_accumulated=validate_accumulated)
-    audio = blend_audio_latent_append(acc_a, next_a, overlap_frames, validate_accumulated=validate_accumulated)
+    audio = blend_audio_latent_append(
+        acc_a, next_a, overlap_frames, validate_accumulated=validate_accumulated,
+        target_total_frames=pixel_frames(video.shape[2]),
+    )
     return video, audio
 
 
@@ -1332,7 +1373,10 @@ def prepend_latent_window(
             out_a = _to_cpu_float(prev_a).contiguous()
         return out_v, out_a
     video = blend_video_latent_prepend(prev_v, acc_v, overlap_frames, validate_accumulated=validate_accumulated)
-    audio = blend_audio_latent_prepend(prev_a, acc_a, overlap_frames, validate_accumulated=validate_accumulated)
+    audio = blend_audio_latent_prepend(
+        prev_a, acc_a, overlap_frames, validate_accumulated=validate_accumulated,
+        target_total_frames=pixel_frames(video.shape[2]),
+    )
     return video, audio
 
 
@@ -2762,9 +2806,10 @@ def trim_checkpoint(
     mp4_keep_frames = max(keep, prefix + keep) if prefix else keep
 
     def _trim_head_mp4(src: Path, dst: Path) -> None:
-        from . import media
+        from . import audio_seam, media
 
         media.trim_video(src, dst, mp4_keep_frames, ffmpeg=ffmpeg)
+        audio_seam.trim_audio_sidecar(src, dst, 0, mp4_keep_frames)
 
     return _save_sliced_checkpoint(
         state,
@@ -2817,9 +2862,10 @@ def trim_checkpoint_tail(
     mp4_start = _video_prefix_frames(state) + start
 
     def _trim_tail_mp4(src: Path, dst: Path) -> None:
-        from . import media
+        from . import audio_seam, media
 
         media.trim_video_range(src, dst, mp4_start, None, ffmpeg=ffmpeg)
+        audio_seam.trim_audio_sidecar(src, dst, mp4_start, remaining)
 
     return _save_sliced_checkpoint(
         state,
@@ -2899,9 +2945,10 @@ def excise_checkpoint_middle(
     left_mp4_keep = max(c_start, prefix + c_start) if prefix else c_start
 
     def _trim_left_mp4(src: Path, dst: Path) -> None:
-        from . import media
+        from . import audio_seam, media
 
         media.trim_video(src, dst, left_mp4_keep, ffmpeg=ffmpeg)
+        audio_seam.trim_audio_sidecar(src, dst, 0, left_mp4_keep)
 
     left_result = _save_sliced_checkpoint(
         state,
@@ -2926,9 +2973,10 @@ def excise_checkpoint_middle(
     right_mp4_start = prefix + c_end
 
     def _trim_right_mp4(src: Path, dst: Path) -> None:
-        from . import media
+        from . import audio_seam, media
 
         media.trim_video_range(src, dst, right_mp4_start, None, ffmpeg=ffmpeg)
+        audio_seam.trim_audio_sidecar(src, dst, right_mp4_start, right_frames)
 
     right_result = _save_sliced_checkpoint(
         state,
@@ -3041,9 +3089,10 @@ def extract_checkpoint_middle(
     mp4_end = prefix + end
 
     def _trim_mid_mp4(src: Path, dst: Path) -> None:
-        from . import media
+        from . import audio_seam, media
 
         media.trim_video_range(src, dst, mp4_start, mp4_end, ffmpeg=ffmpeg)
+        audio_seam.trim_audio_sidecar(src, dst, mp4_start, length)
 
     return _save_sliced_checkpoint(
         state,

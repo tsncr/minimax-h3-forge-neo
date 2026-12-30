@@ -751,8 +751,48 @@ def _audio_seam_fade(video_fade_seconds: float) -> float:
     return min(max(0.0, float(video_fade_seconds)), MAX_AUDIO_CROSSFADE_SECONDS)
 
 
+def read_boundary_frames(path, count: int = 4, *, which: str = "tail", ffmpeg: str = "") -> np.ndarray | None:
+    """Decode the first (`head`) or last (`tail`) `count` RGB24 frames of an MP4 into uint8 `[N, H, W, 3]`."""
+    src = Path(path)
+    want = max(1, int(count))
+    if not src.is_file():
+        return None
+    try:
+        executable = find_ffmpeg(ffmpeg)
+        info = probe_video(src, executable)
+        if info.width <= 0 or info.height <= 0:
+            return None
+        frame_bytes = info.width * info.height * 3
+        if which == "head":
+            cmd = [
+                executable, "-v", "error", "-i", str(src),
+                "-vframes", str(want),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ]
+        else:
+            seek = ["-sseof", "-1.0"] if info.seconds > 2.0 else []
+            cmd = [
+                executable, "-v", "error", *seek, "-i", str(src),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ]
+        result = subprocess.run(
+            cmd, capture_output=True, check=False, timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
+    if result.returncode != 0 or not result.stdout or len(result.stdout) < frame_bytes:
+        return None
+    n_frames = len(result.stdout) // frame_bytes
+    arr = np.frombuffer(result.stdout[: n_frames * frame_bytes], dtype=np.uint8).reshape(
+        n_frames, info.height, info.width, 3
+    ).copy()
+    return arr[-want:] if which != "head" else arr[:want]
+
+
 def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
-                  ffmpeg: str = "", infotext: str = "", cancelled=lambda: False, fps: int = FPS):
+                  ffmpeg: str = "", infotext: str = "", cancelled=lambda: False, fps: int = FPS,
+                  external_audio_wav: str | Path | None = None):
     """Concatenate two same-size H3 MP4 segments, optionally crossfading across their boundary."""
     out_fps = max(1, int(fps or FPS))
     first = Path(first_path).resolve()
@@ -764,8 +804,9 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
     executable = find_ffmpeg(ffmpeg)
     first_info = probe_video(first, executable)
     second_info = probe_video(second, executable)
+    ext_wav = Path(external_audio_wav).resolve() if (external_audio_wav and Path(external_audio_wav).is_file()) else None
     both_audio = first_info.has_audio and second_info.has_audio
-    one_sided_audio = first_info.has_audio != second_info.has_audio
+    one_sided_audio = ext_wav is None and (first_info.has_audio != second_info.has_audio)
     fade = max(0, int(crossfade_frames)) / FPS
     first_dur = _exact_or_probed_seconds(first_frames, first_info.seconds)
     use_xfade = crossfade_frames > 0 and first_dur > fade and second_info.seconds > fade
@@ -789,7 +830,12 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 f"[1:v]setpts=PTS-STARTPTS,fps={out_fps}[v1];"
                 f"[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
             )
-            if both_audio:
+            extra_in: list[str] = []
+            if ext_wav is not None:
+                filter_graph = v_graph
+                extra_in = ["-i", str(ext_wav)]
+                maps = ["-map", "[v]", "-map", "2:a:0", "-c:a", "aac", "-b:a", "192k"]
+            elif both_audio:
                 a_fade = _audio_seam_fade(fade)
                 lead = max(0.0, (fade - a_fade) * 0.5)
                 end0 = first_dur - lead
@@ -804,7 +850,7 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 filter_graph = v_graph
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
-                       "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
+                       "-i", str(first), "-i", str(second), *extra_in, "-filter_complex", filter_graph, *maps,
                        *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                        "-metadata", "comment=" + infotext, str(encoded)]
         elif out_fps != FPS:
@@ -813,7 +859,12 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 f"[0:v]setpts=PTS-STARTPTS,fps={out_fps}[v0];"
                 f"[1:v]setpts=PTS-STARTPTS,fps={out_fps}[v1];"
             )
-            if both_audio:
+            extra_in = []
+            if ext_wav is not None:
+                filter_graph = f"{v_prefix}[v0][v1]concat=n=2:v=1:a=0[v]"
+                extra_in = ["-i", str(ext_wav)]
+                maps = ["-map", "[v]", "-map", "2:a:0", "-c:a", "aac", "-b:a", "192k"]
+            elif both_audio:
                 if abs(first_dur - first_info.seconds) <= 0.15:
                     a0 = f"[0:a]{anorm},apad=whole_dur={first_dur:.6f},atrim=start=0:end={first_dur:.6f},asetpts=PTS-STARTPTS[a0]"
                 else:
@@ -825,7 +876,7 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 filter_graph = f"{v_prefix}[v0][v1]concat=n=2:v=1:a=0[v]"
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
-                       "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
+                       "-i", str(first), "-i", str(second), *extra_in, "-filter_complex", filter_graph, *maps,
                        *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                        "-metadata", "comment=" + infotext, str(encoded)]
         else:
@@ -833,10 +884,18 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
             escaped_first = str(first).replace("'", "'\\''")
             escaped_second = str(second).replace("'", "'\\''")
             listing.write_text(f"file '{escaped_first}'\nfile '{escaped_second}'\n", encoding="utf-8")
-            command = [executable, "-hide_banner", "-loglevel", "error", "-y",
-                       "-f", "concat", "-safe", "0", "-i", str(listing),
-                       "-c", "copy", "-movflags", "+faststart",
-                       "-metadata", "comment=" + infotext, str(encoded)]
+            if ext_wav is not None:
+                command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                           "-f", "concat", "-safe", "0", "-i", str(listing),
+                           "-i", str(ext_wav),
+                           "-map", "0:v:0", "-map", "1:a:0",
+                           "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                           "-metadata", "comment=" + infotext, str(encoded)]
+            else:
+                command = [executable, "-hide_banner", "-loglevel", "error", "-y",
+                           "-f", "concat", "-safe", "0", "-i", str(listing),
+                           "-c", "copy", "-movflags", "+faststart",
+                           "-metadata", "comment=" + infotext, str(encoded)]
         _run_stitch_command(command, encoded, cancelled=cancelled)
         if cancelled():
             raise GenerationCancelled("H3 stitch cancelled.")
@@ -858,6 +917,7 @@ def stitch_three_videos(
     infotext: str = "",
     cancelled=lambda: False,
     fps: int = FPS,
+    external_audio_wav: str | Path | None = None,
 ) -> str:
     """Concatenate three same-size H3 MP4 segments (start + bridge + end) in a single FFmpeg pass."""
     out_fps = max(1, int(fps or FPS))
@@ -872,8 +932,9 @@ def stitch_three_videos(
     first_info = probe_video(first, executable)
     middle_info = probe_video(middle, executable)
     third_info = probe_video(third, executable)
+    ext_wav = Path(external_audio_wav).resolve() if (external_audio_wav and Path(external_audio_wav).is_file()) else None
     audio_flags = (first_info.has_audio, middle_info.has_audio, third_info.has_audio)
-    if len(set(audio_flags)) > 1:
+    if ext_wav is None and len(set(audio_flags)) > 1:
         raise H3Error("Cannot stitch a video with audio to a silent video segment.")
     all_audio = all(audio_flags)
 
@@ -906,12 +967,22 @@ def stitch_three_videos(
                 escaped = str(seg).replace("'", "'\\''")
                 lines.append(f"file '{escaped}'")
             listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            command = [
-                executable, "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(listing),
-                "-c", "copy", "-movflags", "+faststart",
-                "-metadata", "comment=" + infotext, str(encoded),
-            ]
+            if ext_wav is not None:
+                command = [
+                    executable, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(listing),
+                    "-i", str(ext_wav),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                    "-metadata", "comment=" + infotext, str(encoded),
+                ]
+            else:
+                command = [
+                    executable, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(listing),
+                    "-c", "copy", "-movflags", "+faststart",
+                    "-metadata", "comment=" + infotext, str(encoded),
+                ]
         else:
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             parts: list[str] = [
@@ -930,7 +1001,11 @@ def stitch_three_videos(
             else:
                 parts.append("[v01][v2]concat=n=2:v=1:a=0[v]")
 
-            if all_audio:
+            extra_in: list[str] = []
+            if ext_wav is not None:
+                extra_in = ["-i", str(ext_wav)]
+                maps = ["-map", "[v]", "-map", "3:a:0", "-c:a", "aac", "-b:a", "192k"]
+            elif all_audio:
                 anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
                 a_fade1 = _audio_seam_fade(fade1) if use_xfade1 else 0.0
                 lead1 = max(0.0, (fade1 - a_fade1) * 0.5) if use_xfade1 else 0.0
@@ -969,7 +1044,7 @@ def stitch_three_videos(
             filter_graph = ";".join(parts)
             command = [
                 executable, "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(first), "-i", str(middle), "-i", str(third),
+                "-i", str(first), "-i", str(middle), "-i", str(third), *extra_in,
                 "-filter_complex", filter_graph, *maps,
                 *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                 "-metadata", "comment=" + infotext, str(encoded),
@@ -993,6 +1068,7 @@ def stitch_loop_videos(
     infotext: str = "",
     cancelled=lambda: False,
     fps: int = FPS,
+    external_audio_wav: str | Path | None = None,
 ) -> str:
     """Stitch a source clip (`P` frames) and extended bridge (`b + M + b` frames) with dual-seam crossfade."""
     out_fps = max(1, int(fps or FPS))
@@ -1005,7 +1081,8 @@ def stitch_loop_videos(
     executable = find_ffmpeg(ffmpeg)
     first_info = probe_video(first, executable)
     second_info = probe_video(second, executable)
-    if first_info.has_audio != second_info.has_audio:
+    ext_wav = Path(external_audio_wav).resolve() if (external_audio_wav and Path(external_audio_wav).is_file()) else None
+    if ext_wav is None and first_info.has_audio != second_info.has_audio:
         raise H3Error("Cannot stitch a video with audio to a silent video segment.")
     both_audio = first_info.has_audio and second_info.has_audio
 
@@ -1030,6 +1107,7 @@ def stitch_loop_videos(
             infotext=infotext,
             cancelled=cancelled,
             fps=out_fps,
+            external_audio_wav=ext_wav,
         )
 
     target = Path(output).resolve()
@@ -1061,7 +1139,12 @@ def stitch_loop_videos(
         f"[loop_head][s_rest]concat=n=2:v=1:a=0,fps={out_fps}[s_wrap];"
         f"[s_wrap][b_main]xfade=transition=fade:duration={fade:.6f}:offset={offset1:.6f}[v]"
     )
-    if both_audio:
+    extra_in: list[str] = []
+    if ext_wav is not None:
+        filter_graph = v_graph
+        extra_in = ["-i", str(ext_wav)]
+        maps = ["-map", "[v]", "-map", "4:a:0", "-c:a", "aac", "-b:a", "192k"]
+    elif both_audio:
         anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
         a_fade = _audio_seam_fade(fade)
         lead = max(0.0, (fade - a_fade) * 0.5)
@@ -1085,7 +1168,7 @@ def stitch_loop_videos(
         encoded = scratch / "stitched.mp4"
         command = [
             executable, "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(first), "-i", str(first), "-i", str(second), "-i", str(second),
+            "-i", str(first), "-i", str(first), "-i", str(second), "-i", str(second), *extra_in,
             "-filter_complex", filter_graph, *maps,
             *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-metadata", "comment=" + infotext, str(encoded),
