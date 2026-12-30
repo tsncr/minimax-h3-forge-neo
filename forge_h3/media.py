@@ -763,10 +763,11 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
         if use_xfade:
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             offset = max(0.0, first_dur - fade)
-            if out_fps != FPS:
-                v_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
-            else:
-                v_graph = f"[0:v][1:v]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
+            v_graph = (
+                f"[0:v]fps={out_fps},settb=AVTB[v0];"
+                f"[1:v]fps={out_fps},settb=AVTB[v1];"
+                f"[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
+            )
             if both_audio:
                 filter_graph = f"{v_graph};[0:a][1:a]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
@@ -884,7 +885,7 @@ def stitch_three_videos(
                 offset1 = max(0.0, d0 - fade1)
                 parts.append(f"[v0][v1]xfade=transition=fade:duration={fade1:.6f}:offset={offset1:.6f}[v01]")
             else:
-                parts.append("[v0][v1]concat=n=2:v=1:a=0,settb=AVTB[v01]")
+                parts.append(f"[v0][v1]concat=n=2:v=1:a=0,fps={out_fps},settb=AVTB[v01]")
             if use_xfade2:
                 offset2 = max(0.0, d01 - fade2)
                 parts.append(f"[v01][v2]xfade=transition=fade:duration={fade2:.6f}:offset={offset2:.6f}[v]")
@@ -947,7 +948,11 @@ def stitch_loop_videos(
         raise H3Error("Cannot stitch a video with audio to a silent video segment.")
     both_audio = first_info.has_audio and second_info.has_audio
 
-    p_frames = int(first_frames) if (first_frames and first_frames > 0) else round(first_info.seconds * FPS)
+    actual_p = max(1, round(first_info.seconds * FPS)) if first_info.seconds > 0 else 0
+    if first_frames and first_frames > 0:
+        p_frames = min(int(first_frames), actual_p) if actual_p > 0 else int(first_frames)
+    else:
+        p_frames = actual_p
     m_frames = (
         int(bridge_frames)
         if (bridge_frames and bridge_frames > 0)
@@ -980,21 +985,27 @@ def stitch_loop_videos(
     b_main_end = (b + m_frames) / float(FPS)
     offset1 = max(0.0, s_dur - fade)
 
+    scale0 = f"scale={max_w}:{max_h}:flags=lanczos," if (first_info.width, first_info.height) != (max_w, max_h) else ""
+    scale1 = f"scale={max_w}:{max_h}:flags=lanczos," if (second_info.width, second_info.height) != (max_w, max_h) else ""
+    norm0 = f"{scale0}format=yuv420p,setsar=1,fps={out_fps},settb=AVTB"
+    norm1 = f"{scale1}format=yuv420p,setsar=1,fps={out_fps},settb=AVTB"
+
     v_graph = (
-        f"[0:v]fps={out_fps},settb=AVTB,trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS[s_head];"
-        f"[1:v]fps={out_fps},settb=AVTB,trim=start_frame={b_out}:end_frame={p_out},setpts=PTS-STARTPTS[s_rest];"
-        f"[2:v]fps={out_fps},settb=AVTB,trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS[b_main];"
-        f"[3:v]fps={out_fps},settb=AVTB,trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS[b_tail];"
+        f"[0:v]{norm0},trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS[s_head];"
+        f"[1:v]{norm0},trim=start_frame={b_out}:end_frame={p_out},setpts=PTS-STARTPTS[s_rest];"
+        f"[2:v]{norm1},trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS[b_main];"
+        f"[3:v]{norm1},trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS[b_tail];"
         f"[b_tail][s_head]blend=all_expr='A*(1-min(max((T*{out_fps}+1)/{b_out + 1},0),1))+B*min(max((T*{out_fps}+1)/{b_out + 1},0),1)'[loop_head];"
-        f"[loop_head][s_rest]concat=n=2:v=1:a=0,settb=AVTB[s_wrap];"
+        f"[loop_head][s_rest]concat=n=2:v=1:a=0,fps={out_fps},settb=AVTB[s_wrap];"
         f"[s_wrap][b_main]xfade=transition=fade:duration={fade:.6f}:offset={offset1:.6f}[v]"
     )
     if both_audio:
+        anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
         a_graph = (
-            f"[0:a]atrim=start=0:end={fade:.6f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade:.6f}[a_head_f];"
-            f"[1:a]atrim=start={fade:.6f}:end={s_dur:.6f},asetpts=PTS-STARTPTS[a_rest];"
-            f"[2:a]atrim=start=0:end={b_main_end:.6f},asetpts=PTS-STARTPTS[ab_main];"
-            f"[3:a]atrim=start={b_main_end:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={fade:.6f}[ab_tail_f];"
+            f"[0:a]{anorm},atrim=start=0:end={fade:.6f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade:.6f}[a_head_f];"
+            f"[1:a]{anorm},atrim=start={fade:.6f}:end={s_dur:.6f},asetpts=PTS-STARTPTS[a_rest];"
+            f"[2:a]{anorm},atrim=start=0:end={b_main_end:.6f},asetpts=PTS-STARTPTS[ab_main];"
+            f"[3:a]{anorm},atrim=start={b_main_end:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={fade:.6f}[ab_tail_f];"
             f"[a_head_f][ab_tail_f]amix=inputs=2:duration=first:normalize=0[a_loop_head];"
             f"[a_loop_head][a_rest]concat=n=2:v=0:a=1[a_wrap];"
             f"[a_wrap][ab_main]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"

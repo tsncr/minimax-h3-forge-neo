@@ -351,17 +351,21 @@ class ManualSaveVideoTests(unittest.TestCase):
         self.assertIs(integration.wrap_ui_save(self.ui_common.save_files), wrapped_save)
 
         # Normal image saves and whitespace h3_video_path pass straight through untouched
-        orig = self.ui_common.save_files(js_text, [("img.png",)], False, 0)
+        orig = self.ui_common.save_files(plain.js(), [("img.png",)], False, 0)
         self.assertEqual(orig[0], "ORIG")
         orig_plain = self.ui_common.save_files(json.dumps({"prompt": "hi"}), [], False, -1)
         self.assertEqual(orig_plain[0], "ORIG")
         orig_ws = self.ui_common.save_files(json.dumps({"h3_video_path": "   "}), [], False, -1)
         self.assertEqual(orig_ws[0], "ORIG")
 
-        # H3 video save (no gallery images) intercepts and copies files
+        # H3 video save intercepts and copies files even if stale gallery images are present
         saved_update, _ = self.ui_common.save_files(js_text, [], False, -1)
         self.assertTrue(saved_update["visible"])
         self.assertEqual([Path(p).name for p in saved_update["value"]], [mp4.name, sidecar.name])
+
+        saved_with_stale, _ = self.ui_common.save_files(js_text, [("stale.png",)], False, 0)
+        self.assertTrue(saved_with_stale["visible"])
+        self.assertEqual([Path(p).name for p in saved_with_stale["value"]], ["00000-42-clip-1.mp4", "00000-42-clip-1.json"])
 
     def test_manual_save_includes_full_latent_and_preserves_metadata(self):
         import torch

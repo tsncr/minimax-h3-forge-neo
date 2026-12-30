@@ -986,6 +986,146 @@ class LoopFixesRegressionTests(unittest.TestCase):
         self.assertTrue(torch.allclose(seen_refine["upscaled_video"][:, :, -7:], end_g["latent"]))
         self.assertEqual(float(seen_refine["upscaled_video"][:, :, 7:-7].abs().max()), 0.0)
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
+    def test_stitch_loop_videos_normalizes_mismatch_and_resets_concat_fps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_frames, m_frames, b = 90, 46, 6
+            s_frames = np.full((p_frames, 128, 128, 3), 180, dtype=np.uint8)
+            b_frames = np.full((b + m_frames + b, 64, 64, 3), 60, dtype=np.uint8)
+            s_audio = np.full((1, round(p_frames / FPS * SAMPLE_RATE)), 0.1, dtype=np.float32)
+            b_audio = np.full((2, round((b + m_frames + b) / FPS * SAMPLE_RATE)), 0.2, dtype=np.float32)
+
+            s_path = root / "s_big_mono.mp4"
+            b_path = root / "b_small_stereo.mp4"
+            out_path = root / "loop_norm.mp4"
+            media.export_video(s_frames, s_audio, s_path, fps=FPS)
+            media.export_video(b_frames, b_audio, b_path, fps=FPS)
+
+            seen_cmds = []
+            orig_run = media._run_stitch_command
+
+            def _spy_run(cmd, encoded, *, cancelled):
+                seen_cmds.append(list(cmd))
+                return orig_run(cmd, encoded, cancelled=cancelled)
+
+            with patch.object(media, "_run_stitch_command", side_effect=_spy_run):
+                media.stitch_loop_videos(
+                    s_path, b_path, out_path, crossfade_frames=b, first_frames=p_frames + 10, bridge_frames=m_frames, fps=FPS
+                )
+            self.assertEqual(len(seen_cmds), 1)
+            fg_idx = seen_cmds[0].index("-filter_complex") + 1
+            fg = seen_cmds[0][fg_idx]
+            self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS},settb=AVTB", fg)
+            self.assertIn(f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo", fg)
+            self.assertIn("scale=128:128:flags=lanczos", fg)
+            info = media.probe_video(out_path)
+            self.assertEqual((info.width, info.height), (128, 128))
+            self.assertTrue(info.has_audio)
+
+    def test_loop_stitch_fallback_chain_and_cancellation(self):
+        from forge_h3.contracts import GenerationCancelled, H3Error
+
+        cont = extend.ContinuationSettings(
+            direction=extend.DIRECTION_LOOP,
+            continue_from="src.h3cont.safetensors",
+            overlap_frames=22,
+            crossfade_frames=6,
+            stitch_previous=True,
+        )
+        frames = np.zeros((90, 8, 8, 3), dtype=np.uint8)
+        n_samp = round(90 / FPS * SAMPLE_RATE)
+        audio = np.zeros((2, n_samp), dtype=np.float32)
+
+        # 1. Dual-seam H3Error -> re-exports single-seam blend_tmp (52f) and falls back to single-seam stitch_videos
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exports = []
+            stitches = []
+
+            def _fake_export(f, a, dst, **_kw):
+                exports.append((Path(dst).name, len(f), a.shape[1] if a is not None else 0))
+                Path(dst).write_bytes(b"mp4")
+                return str(dst)
+
+            def _fake_single_stitch(_first, _second, dst, **kw):
+                stitches.append(kw.get("crossfade_frames"))
+                return str(dst)
+
+            processed = types.SimpleNamespace(comments="")
+            with (
+                patch.object(media, "stitch_videos", _fake_single_stitch),
+                patch.object(media, "stitch_loop_videos", side_effect=H3Error("dual boom")),
+            ):
+                out_p, final_p, _ef, _ea, total_f, prev_p = continuation_runner.export_and_stitch_continuation(
+                    root / "clip.mp4", frames, audio, cont, str(root / "src.mp4"), 90,
+                    "", lambda: False, processed, bridge_completed=True,
+                    ffmpeg="ffmpeg", export_video_fn=_fake_export, stitch_videos_fn=_fake_single_stitch,
+                    source_frames=90,
+                )
+            self.assertEqual(final_p, str(root / "clip-loop.mp4"))
+            self.assertNotEqual(out_p, final_p)
+            self.assertEqual(total_f, 136)
+            self.assertEqual(prev_p, str(root / "src.mp4"))
+            self.assertEqual(stitches, [6])
+            # 1st: standalone bridge (46f), 2nd: dual-seam blend (58f), 3rd: single-seam blend (52f)
+            self.assertEqual([e[1] for e in exports], [46, 58, 52])
+            self.assertIn("falling back to single-seam crossfade stitch", processed.comments)
+
+        # 2. All stitch stages fail -> keeps standalone output_path so latents/metadata still save
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _fake_export_all(_f, _a, dst, **_kw):
+                Path(dst).write_bytes(b"mp4")
+                return str(dst)
+
+            def _always_fail_stitch(*_a, **_kw):
+                raise H3Error("ffmpeg dead")
+
+            processed_all = types.SimpleNamespace(comments="")
+            with (
+                patch.object(media, "stitch_videos", _always_fail_stitch),
+                patch.object(media, "stitch_loop_videos", side_effect=H3Error("dual dead")),
+            ):
+                out_p, final_p, _ef, _ea, total_f, prev_p = continuation_runner.export_and_stitch_continuation(
+                    root / "clip.mp4", frames, audio, cont, str(root / "src.mp4"), 90,
+                    "", lambda: False, processed_all, bridge_completed=True,
+                    ffmpeg="ffmpeg", export_video_fn=_fake_export_all, stitch_videos_fn=_always_fail_stitch,
+                    source_frames=90,
+                )
+            self.assertEqual(final_p, out_p)
+            self.assertEqual(total_f, 46)
+            self.assertEqual(prev_p, "")
+            self.assertIn("keeping standalone segment so latents and metadata are still saved", processed_all.comments)
+
+        # 3. GenerationCancelled propagates immediately instead of falling back
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exports_c = []
+
+            def _fake_export_c(_f, _a, dst, **_kw):
+                exports_c.append(Path(dst).name)
+                Path(dst).write_bytes(b"mp4")
+                return str(dst)
+
+            def _never_stitch(*_a, **_kw):
+                raise AssertionError("Should not fall back after GenerationCancelled")
+
+            processed_c = types.SimpleNamespace(comments="")
+            with (
+                patch.object(media, "stitch_videos", _never_stitch),
+                patch.object(media, "stitch_loop_videos", side_effect=GenerationCancelled("stop")),
+            ):
+                with self.assertRaises(GenerationCancelled):
+                    continuation_runner.export_and_stitch_continuation(
+                        root / "clip.mp4", frames, audio, cont, str(root / "src.mp4"), 90,
+                        "", lambda: False, processed_c, bridge_completed=True,
+                        ffmpeg="ffmpeg", export_video_fn=_fake_export_c, stitch_videos_fn=_never_stitch,
+                        source_frames=90,
+                    )
+            self.assertEqual(len(exports_c), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

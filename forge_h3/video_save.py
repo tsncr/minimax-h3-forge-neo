@@ -302,7 +302,7 @@ def wrap_ui_save(original):
 
     @functools.wraps(original)
     def save_files(js_data, images, do_make_zip, index):
-        if not images and js_data:
+        if js_data:
             try:
                 data = json.loads(js_data) if isinstance(js_data, str) else js_data
             except Exception:

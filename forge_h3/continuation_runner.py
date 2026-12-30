@@ -5,7 +5,13 @@ import secrets
 from pathlib import Path
 
 from . import extend
-from .contracts import FPS, GENERATED_SOUNDTRACK, SAMPLE_RATE, H3Error
+from .contracts import (
+    FPS,
+    GENERATED_SOUNDTRACK,
+    SAMPLE_RATE,
+    GenerationCancelled,
+    H3Error,
+)
 from .run_state import ensure_run_state, get_run_state
 from .video_save import unlink_quiet
 
@@ -1275,6 +1281,7 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
 
             loop_target = Path(output_path).with_name(Path(output_path).stem + "-loop.mp4")
             b = blend if _can_xfade(prev_total_frames, export_base_frames, blend) else 0
+            stitched_ok = False
             if b > 0:
                 b_v = b * mult
                 b_samples = round(b / FPS * SAMPLE_RATE)
@@ -1299,37 +1306,82 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                         ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
                     )
                     if use_dual_loop_stitch:
-                        final_video_path = _media.stitch_loop_videos(
-                            prev_video_path,
-                            blend_tmp,
-                            loop_target,
-                            crossfade_frames=b,
-                            first_frames=prev_total_frames,
-                            bridge_frames=export_base_frames,
-                            ffmpeg=ffmpeg,
-                            infotext=info_text,
-                            cancelled=cancelled,
-                            **fps_kw,
-                        )
-                    else:
-                        final_video_path = stitch_videos_fn(
-                            prev_video_path, blend_tmp, loop_target,
-                            crossfade_frames=b, first_frames=prev_total_frames,
-                            ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-                        )
+                        try:
+                            final_video_path = _media.stitch_loop_videos(
+                                prev_video_path,
+                                blend_tmp,
+                                loop_target,
+                                crossfade_frames=b,
+                                first_frames=prev_total_frames,
+                                bridge_frames=export_base_frames,
+                                ffmpeg=ffmpeg,
+                                infotext=info_text,
+                                cancelled=cancelled,
+                                **fps_kw,
+                            )
+                            stitched_ok = True
+                        except GenerationCancelled:
+                            raise
+                        except H3Error as dual_exc:
+                            msg = (
+                                f"Dual-seam loop stitch failed ({dual_exc}); "
+                                "falling back to single-seam crossfade stitch."
+                            )
+                            print(f"[MiniMax H3] {msg}")
+                            processed.comments += f"H3 warning: {msg}\n"
+                            single_frames = frames[overlap_v - b_v : len(frames) - overlap_v]
+                            single_audio = (
+                                audio[:, overlap_samples - b_samples : audio.shape[1] - overlap_samples]
+                                if audio is not None
+                                else None
+                            )
+                            export_video_fn(
+                                single_frames, single_audio, blend_tmp,
+                                ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                            )
+                    if not stitched_ok:
+                        try:
+                            final_video_path = stitch_videos_fn(
+                                prev_video_path, blend_tmp, loop_target,
+                                crossfade_frames=b, first_frames=prev_total_frames,
+                                ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                            )
+                            stitched_ok = True
+                        except GenerationCancelled:
+                            raise
+                        except H3Error as xfade_exc:
+                            msg = (
+                                f"Crossfade loop stitch failed ({xfade_exc}); "
+                                "falling back to clean cut stitch."
+                            )
+                            print(f"[MiniMax H3] {msg}")
+                            processed.comments += f"H3 warning: {msg}\n"
                 finally:
                     unlink_quiet(blend_tmp)
-            else:
-                final_video_path = stitch_videos_fn(
-                    prev_video_path, output_path, loop_target,
-                    crossfade_frames=0, first_frames=prev_total_frames,
-                    ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-                )
-                if blend > 0:
-                    processed.comments += "H3 loop stitch skipped crossfade (segment too short); used clean cut.\n"
-            total_frames = prev_total_frames + export_base_frames
-            stitched_prev = prev_video_path
-            processed.comments += f"H3 stitched seamless loop saved to {final_video_path} ({total_frames}f)\n"
+            if not stitched_ok:
+                try:
+                    final_video_path = stitch_videos_fn(
+                        prev_video_path, output_path, loop_target,
+                        crossfade_frames=0, first_frames=prev_total_frames,
+                        ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                    )
+                    stitched_ok = True
+                    if b == 0 and blend > 0:
+                        processed.comments += "H3 loop stitch skipped crossfade (segment too short); used clean cut.\n"
+                except GenerationCancelled:
+                    raise
+                except H3Error as cut_exc:
+                    msg = (
+                        f"Loop stitch failed ({cut_exc}); "
+                        "keeping standalone segment so latents and metadata are still saved."
+                    )
+                    print(f"[MiniMax H3] {msg}")
+                    processed.comments += f"H3 warning: {msg}\n"
+                    final_video_path = output_path
+            if stitched_ok:
+                total_frames = prev_total_frames + export_base_frames
+                stitched_prev = prev_video_path
+                processed.comments += f"H3 stitched seamless loop saved to {final_video_path} ({total_frames}f)\n"
         return output_path, final_video_path, export_frames, export_audio, total_frames, stitched_prev
 
     if is_bridge:
