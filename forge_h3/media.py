@@ -773,8 +773,8 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             offset = max(0.0, first_dur - fade)
             v_graph = (
-                f"[0:v]fps={out_fps},setpts=PTS-STARTPTS[v0];"
-                f"[1:v]fps={out_fps},setpts=PTS-STARTPTS[v1];"
+                f"[0:v]setpts=PTS-STARTPTS,fps={out_fps}[v0];"
+                f"[1:v]setpts=PTS-STARTPTS,fps={out_fps}[v1];"
                 f"[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
             )
             if both_audio:
@@ -886,9 +886,9 @@ def stitch_three_videos(
         else:
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             parts: list[str] = [
-                f"[0:v]fps={out_fps},setpts=PTS-STARTPTS[v0]",
-                f"[1:v]fps={out_fps},setpts=PTS-STARTPTS[v1]",
-                f"[2:v]fps={out_fps},setpts=PTS-STARTPTS[v2]",
+                f"[0:v]setpts=PTS-STARTPTS,fps={out_fps}[v0]",
+                f"[1:v]setpts=PTS-STARTPTS,fps={out_fps}[v1]",
+                f"[2:v]setpts=PTS-STARTPTS,fps={out_fps}[v2]",
             ]
             if use_xfade1:
                 offset1 = max(0.0, d0 - fade1)
@@ -1000,10 +1000,10 @@ def stitch_loop_videos(
     norm1 = f"{scale1}format=yuv420p,setsar=1,fps={out_fps}"
 
     v_graph = (
-        f"[0:v]{norm0},trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS[s_head];"
-        f"[1:v]{norm0},trim=start_frame={b_out}:end_frame={p_out},setpts=PTS-STARTPTS[s_rest];"
-        f"[2:v]{norm1},trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS[b_main];"
-        f"[3:v]{norm1},trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS[b_tail];"
+        f"[0:v]{norm0},trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS,fps={out_fps}[s_head];"
+        f"[1:v]{norm0},trim=start_frame={b_out}:end_frame={p_out},setpts=PTS-STARTPTS,fps={out_fps}[s_rest];"
+        f"[2:v]{norm1},trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS,fps={out_fps}[b_main];"
+        f"[3:v]{norm1},trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS,fps={out_fps}[b_tail];"
         f"[b_tail][s_head]blend=all_expr='A*(1-min(max((T*{out_fps}+1)/{b_out + 1},0),1))+B*min(max((T*{out_fps}+1)/{b_out + 1},0),1)'[loop_head];"
         f"[loop_head][s_rest]concat=n=2:v=1:a=0,fps={out_fps}[s_wrap];"
         f"[s_wrap][b_main]xfade=transition=fade:duration={fade:.6f}:offset={offset1:.6f}[v]"

@@ -1105,6 +1105,8 @@ class LoopFixesRegressionTests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), 1)
             fg_idx = seen_cmds[0].index("-filter_complex") + 1
             fg = seen_cmds[0][fg_idx]
+            self.assertIn(f"setpts=PTS-STARTPTS,fps={FPS}[b_main]", fg)
+            self.assertIn(f"setpts=PTS-STARTPTS,fps={FPS}[s_head]", fg)
             self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS}", fg)
             self.assertNotIn("settb=AVTB", fg)
             self.assertIn(f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo", fg)
@@ -1152,8 +1154,8 @@ class LoopFixesRegressionTests(unittest.TestCase):
 
             self.assertEqual(len(seen_cmds), 1)
             fg = seen_cmds[0][seen_cmds[0].index("-filter_complex") + 1]
-            self.assertIn(f"[0:v]fps={FPS},setpts=PTS-STARTPTS[v0]", fg)
-            self.assertIn(f"[1:v]fps={FPS},setpts=PTS-STARTPTS[v1]", fg)
+            self.assertIn(f"[0:v]setpts=PTS-STARTPTS,fps={FPS}[v0]", fg)
+            self.assertIn(f"[1:v]setpts=PTS-STARTPTS,fps={FPS}[v1]", fg)
             self.assertNotIn("settb=AVTB", fg)
 
             dec = media.read_video(out, w, h, 200)
