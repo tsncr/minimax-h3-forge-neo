@@ -204,6 +204,21 @@ def settings():
             "AAC decode/re-encode loss and mux AAC once at export"
         ),
     )
+    from forge_h3.native import circular_loop
+    shared.opts.add_option(
+        circular_loop.CIRCULAR_LOOP_VIEWS_SETTING,
+        shared.OptionInfo(
+            circular_loop.DEFAULT_CIRCULAR_LOOP_VIEWS,
+            "[H3] Native circular loop mode",
+            gr.Radio,
+            {"choices": list(circular_loop.CIRCULAR_LOOP_VIEWS_CHOICES)},
+            section=section,
+        ).info(
+            "when Start anchor = None and End anchor = Loop: '1 (Fast + Rotate)' runs 1 DiT pass/step and rolls "
+            "the wrap boundary each step; '2 (Clean Audio, ~1.8x)' adds a half-rotated pass for cosine-blended "
+            "seam-free audio"
+        ),
+    )
     if REFORGE:
         reforge.add_settings(section)
 

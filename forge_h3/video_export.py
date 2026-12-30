@@ -611,7 +611,12 @@ def _write_video(p, processed, request, generation):
     else:
         export_frames = frames
         export_audio = audio
-        if (
+        is_circular_loop = getattr(generation, "circular_loop", None) is not None
+        if is_circular_loop and export_frames is not None:
+            processed.comments += (
+                f"H3 native circular-padding loop: decoded {len(export_frames) // fps_mult} seamless loop frames.\n"
+            )
+        elif (
             continuation is not None
             and continuation.is_loop
             and cont_source is None

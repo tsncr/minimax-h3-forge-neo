@@ -20,6 +20,7 @@ from ..blank_reference import blank_split
 from ..contracts import raise_pending_error
 from . import (
     block_prefetch,
+    circular_loop,
     fun_control,
     half,
     kernels,
@@ -222,8 +223,21 @@ class MiniMaxH3Model(nn.Module):
             else:
                 context = context[:, with_len:]
                 refs, spans = [], []
-        payload = self.condition_payload(context.shape[1], shapes, generation.keyframes, refs, spans, generation.seed,
-                                         generation.audio_scale)
+        pinned_audio = getattr(generation, "pinned_audio", None)
+        gen_audio_mask = getattr(generation, "audio_denoise_mask", None)
+        pinned_video = getattr(generation, "pinned_video", None)
+        video_mask = getattr(generation, "video_denoise_mask", None)
+        cl = getattr(generation, "circular_loop", None)
+        use_circular = bool(
+            cl is not None
+            and video_mask is None
+            and pinned_video is None
+            and pinned_audio is None
+            and not generation.controls
+        )
+        payload_shapes = cl.padded_shapes if use_circular else shapes
+        payload = self.condition_payload(context.shape[1], payload_shapes, generation.keyframes, refs, spans,
+                                         generation.seed, generation.audio_scale)
         if generation.controls:
             payload["controls"] = generation.controls
         sample_sigmas = getattr(generation, "sample_sigmas_override", None)
@@ -237,15 +251,12 @@ class MiniMaxH3Model(nn.Module):
             options["minimax_h3_veda"] = generation.veda
         if getattr(generation, "async_prefetch", False):
             options["minimax_h3_async_prefetch"] = True
-        pinned_audio = getattr(generation, "pinned_audio", None)
-        gen_audio_mask = getattr(generation, "audio_denoise_mask", None)
-        pinned_video = getattr(generation, "pinned_video", None)
-        video_mask = getattr(generation, "video_denoise_mask", None)
         veda_runner = getattr(generation, "veda", None)
         prev_veda_step = getattr(veda_runner, "_step_counter", None) if veda_runner is not None else None
         prev_veda_last_sigma = getattr(veda_runner, "_last_sigma", None) if veda_runner is not None else None
         prev_veda_sparse = getattr(veda_runner, "_sparse_calls", None) if veda_runner is not None else None
         prev_veda_dense = getattr(veda_runner, "_dense_calls", None) if veda_runner is not None else None
+        prev_cl_state = cl.snapshot() if use_circular else None
 
         def _run_step():
             if veda_runner is not None:
@@ -256,12 +267,53 @@ class MiniMaxH3Model(nn.Module):
                     veda_runner._sparse_calls = prev_veda_sparse
                 if prev_veda_dense is not None:
                     veda_runner._dense_calls = prev_veda_dense
+            if use_circular:
+                cl.restore(prev_cl_state)
             outputs = []
             # on-the-fly LoRAs keep the INT8 matmuls, with the LoRA as a low-rank term (native/lora.py)
             with lora.low_rank(self):
                 for i in range(x.shape[0]):
                     video, audio = shapes.unpack(x[i:i + 1])
                     stream_kwargs = {"minimax_payload": {**payload, "fallback_latent": x[i:i + 1]}}
+                    if use_circular:
+                        scale = float(payload.get("audio_scale", 1.0))
+                        sigma_v = float((timestep[i:i + 1].flatten()[0] / 1000.0).float().clamp(min=1e-6))
+                        if scale != 1.0 and audio.numel():
+                            shift_v, shift_a = self._shifts(options)
+                            sigma_a = float(time_shift_sigma(
+                                torch.tensor(sigma_v, dtype=torch.float32), shift_v, shift_a
+                            ))
+                            carry = sigma_a / sigma_v
+                            audio_in = (audio * carry).to(audio.dtype)
+                        else:
+                            sigma_a = sigma_v
+                            audio_in = audio
+
+                        def _call_dit(v_pad, a_pad, _i=i, _payload=stream_kwargs["minimax_payload"]):
+                            return self._forward(
+                                [v_pad, a_pad],
+                                timestep[_i:_i + 1],
+                                context[_i:_i + 1],
+                                {**options, "minimax_h3_item": _i},
+                                minimax_payload=_payload,
+                            )
+
+                        v, a = circular_loop.run_circular_step(
+                            _call_dit,
+                            video,
+                            audio_in,
+                            sigma_v=sigma_v,
+                            sigma_a=sigma_a,
+                            item_idx=i,
+                            state=cl,
+                        )
+                        if scale != 1.0 and audio.numel():
+                            a = (
+                                (1.0 - scale) * audio_in
+                                + (1.0 + (scale - 1.0) * sigma_a) * a
+                            ).to(audio.dtype)
+                        outputs.append(shapes.pack(v, a))
+                        continue
                     soft_pin_info = None
                     if video_mask is not None:
                         m = video_mask.to(device=video.device, dtype=video.dtype)

@@ -82,6 +82,8 @@ class Generation:
     sparse: object | None = None
     # Veda learned sparse attention for this request (native/veda/bridge.py), when Attention is set to Veda
     veda: object | None = None
+    # Native circular-padding loop state (native/circular_loop.py), when Start=None and End=Loop
+    circular_loop: object | None = None
     # Clean Stage-1 audio latent pinned during 2-stage video refine (unscaled, audio_denoise_mask = 0)
     pinned_audio: torch.Tensor | None = None
     # Clean frozen video tokens pinned during masked Temporal De-Smear Pass-2 repair (video_denoise_mask = 0)

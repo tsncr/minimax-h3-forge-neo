@@ -185,15 +185,25 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
         self.assertGreater(sheet.width, 128)
 
     def test_loop_anchor_settings_evaluate_validate_and_plan(self):
-        # Start=None, End=Loop => warns
-        direction, status, _plan = extend.evaluate_anchors(
+        # Start=None, End=Loop => native circular-padding loop ready (FL2VA & Ref2VA)
+        direction, status, plan = extend.evaluate_anchors(
             start_mode=extend.ANCHOR_NONE,
             end_mode=extend.ANCHOR_LOOP,
-            frames=90,
+            frames=107,
             mode="fl2va",
         )
         self.assertEqual(direction, extend.DIRECTION_LOOP)
-        self.assertIn("Select a Start frame", status)
+        self.assertIn("Text → Loop", status)
+        self.assertIn("native circular-padding loop", plan)
+
+        direction, status, _plan = extend.evaluate_anchors(
+            start_mode=extend.ANCHOR_NONE,
+            end_mode=extend.ANCHOR_LOOP,
+            frames=362,
+            mode="fl2va",
+        )
+        self.assertEqual(direction, extend.DIRECTION_LOOP)
+        self.assertIn("up to 328", status)
 
         # Start=Frame, End=Loop in Ref2VA => warns
         direction, status, _plan = extend.evaluate_anchors(
@@ -232,9 +242,25 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
             req_ref = types.SimpleNamespace(output="Video", frames=90, mode="ref2va", first_frame=True, last_frame=False)
             extend.validate_request(frame_loop, req_ref, is_img2img=False, has_guide=False)
 
+        # Start=None, End=Loop validates on both fl2va and ref2va within 22..328 frames
+        circular_req_fl = types.SimpleNamespace(output="Video", frames=107, mode="fl2va", first_frame=False, last_frame=False)
+        extend.validate_request(frame_loop, circular_req_fl, is_img2img=False, has_guide=False)
+        circular_req_ref = types.SimpleNamespace(output="Video", frames=107, mode="ref2va", first_frame=False, last_frame=False)
+        extend.validate_request(frame_loop, circular_req_ref, is_img2img=False, has_guide=False)
         with self.assertRaises(H3Error):
-            req_no_img = types.SimpleNamespace(output="Video", frames=90, mode="fl2va", first_frame=False, last_frame=False)
-            extend.validate_request(frame_loop, req_no_img, is_img2img=False, has_guide=False)
+            extend.validate_request(
+                frame_loop,
+                types.SimpleNamespace(output="Video", frames=362, mode="fl2va", first_frame=False, last_frame=False),
+                is_img2img=False,
+                has_guide=False,
+            )
+        with self.assertRaises(H3Error):
+            extend.validate_request(
+                frame_loop,
+                types.SimpleNamespace(output="Video", frames=5, mode="fl2va", first_frame=False, last_frame=False),
+                is_img2img=False,
+                has_guide=False,
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = Path(tmp) / "src.h3cont.safetensors"

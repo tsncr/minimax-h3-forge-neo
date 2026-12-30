@@ -32,6 +32,7 @@ from ..contracts import (
 from ..frame_line import add as add_frame_line
 from ..resize import area_resize_to, scaled_size
 from . import (
+    circular_loop,
     dit,
     filebacked,
     fun_control,
@@ -109,7 +110,9 @@ def _rows(latent) -> int:
 
 
 def _sequence_tokens(generation: Generation, *, include_keyframes: bool) -> int:
-    tokens = _rows(generation.shapes.video) + _rows(generation.shapes.audio) + STILL_TEXT_TOKENS
+    cl = getattr(generation, "circular_loop", None)
+    seq_shapes = cl.padded_shapes if cl is not None else generation.shapes
+    tokens = _rows(seq_shapes.video) + _rows(seq_shapes.audio) + STILL_TEXT_TOKENS
     if include_keyframes:
         for kf in getattr(generation, "keyframes", ()) or ():
             for key in ("latent", "audio_latent"):
@@ -823,6 +826,37 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     generation.video_latent = video.detach().cpu().float()
                 generation.audio_latent = None
 
+            cl = getattr(generation, "circular_loop", None)
+            use_cl_audio = cl is not None and cl.core_a > 0 and generation.shapes.video[2] > 1
+
+            def _run_audio_decode(audio_latent):
+                audio_wrapped, pad_a = (
+                    circular_loop.wrap_audio_for_loop_decode(audio_latent, cl)
+                    if use_cl_audio
+                    else (audio_latent, 0)
+                )
+
+                def _decode_audio_inner():
+                    with oom_diag.phase("audio_vae_decode"):
+                        audio_in = oom_recovery.move_for_current_mode(
+                            audio_wrapped, self.audio_vae.device, torch.float32
+                        )
+                        return self.audio_vae.first_stage_model.decode(audio_in)
+
+                with oom_recovery.match_inference_mode(self.audio_vae):
+                    waveform = oom_recovery.run_vae_decode(
+                        "audio_vae_decode",
+                        self.audio_vae.patcher,
+                        AUDIO_DECODE_MEMORY,
+                        _decode_audio_inner,
+                        allow_tile_cap=False,
+                        mm=memory_management,
+                    )
+                wav_cpu = waveform[0].float().cpu()
+                if use_cl_audio:
+                    wav_cpu = circular_loop.crop_decoded_loop_audio(wav_cpu, cl, pad_a, audio_wrapped.shape[-1])
+                return wav_cpu
+
             if getattr(generation, "skip_video_decode", False):
                 generation.frames = None
                 has_audio_stream = (
@@ -836,23 +870,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     if getattr(generation, "skip_audio_decode", False) or self.audio_vae is None:
                         generation.waveform = None
                     else:
-                        def _decode_audio_only():
-                            with oom_diag.phase("audio_vae_decode"):
-                                audio_in = oom_recovery.move_for_current_mode(
-                                    audio, self.audio_vae.device, torch.float32
-                                )
-                                return self.audio_vae.first_stage_model.decode(audio_in)
-
-                        with oom_recovery.match_inference_mode(self.audio_vae):
-                            waveform = oom_recovery.run_vae_decode(
-                                "audio_vae_decode",
-                                self.audio_vae.patcher,
-                                AUDIO_DECODE_MEMORY,
-                                _decode_audio_only,
-                                allow_tile_cap=False,
-                                mm=memory_management,
-                            )
-                        generation.waveform = waveform[0].float().cpu()
+                        generation.waveform = _run_audio_decode(audio)
                 elif getattr(generation, "skip_audio_decode", False):
                     generation.waveform = None
                 return torch.zeros((1, 3, 64, 64), dtype=torch.float32)
@@ -869,27 +887,30 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
             video_vae = self.forge_objects.vae
             sliced_in_vae = False
+            use_cl_video = cl is not None and generation.shapes.video[2] > 1 and self.steppe is None and starts is None
             if self.steppe is not None and generation.shapes.video[2] == 1:
                 frames = self._steppe_decode(video)
             else:
+                decode_shapes = cl.padded_shapes if use_cl_video else generation.shapes
+                decode_video_latent = circular_loop.wrap_video_for_loop_decode(video, cl) if use_cl_video else video
                 is_sol = isinstance(video_vae.first_stage_model, sol_vae.SolVideoVAE)
                 if is_sol:
                     # Sol-H3-VAE decodes the whole clip at once, not in 256-pixel tiles
                     base_mem = max(
-                        still_decode_memory(generation.shapes),
-                        video_vae.first_stage_model.decode_memory(generation.shapes.video, video_vae.vae_dtype),
+                        still_decode_memory(decode_shapes),
+                        video_vae.first_stage_model.decode_memory(decode_shapes.video, video_vae.vae_dtype),
                     )
                 elif generation.shapes.video[2] == 1:
                     # a still decodes at once: room for its activations too (aoleg's fork, 8d405a3)
-                    base_mem = still_decode_memory(generation.shapes)
+                    base_mem = still_decode_memory(decode_shapes)
                 else:
-                    base_mem = video_decode_memory(generation.shapes)
+                    base_mem = video_decode_memory(decode_shapes)
 
                 pass_keep = bool(starts) and _accepts_keep_frame_indices(video_vae.first_stage_model.decode)
                 if pass_keep:
                     shape_fn = getattr(video_vae.first_stage_model, "decode_output_shape", None)
                     if callable(shape_fn):
-                        expected_t = int(shape_fn(video.shape)[2])
+                        expected_t = int(shape_fn(decode_video_latent.shape)[2])
                         if starts[-1] >= expected_t:
                             raise H3Error(
                                 f"Temporal De-Smear hold map expects {starts[-1] + 1} frames, "
@@ -898,7 +919,9 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
 
                 def _decode_video():
                     with oom_diag.phase("video_vae_decode"):
-                        video_in = oom_recovery.move_for_current_mode(video, video_vae.device, video_vae.vae_dtype)
+                        video_in = oom_recovery.move_for_current_mode(
+                            decode_video_latent, video_vae.device, video_vae.vae_dtype
+                        )
                         if pass_keep:
                             return video_vae.first_stage_model.decode(video_in, keep_frame_indices=starts)
                         return video_vae.first_stage_model.decode(video_in)  # [1, 3, T, H, W] in [0, 1]
@@ -916,6 +939,8 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     advice = " Start Forge Neo with --fp32-vae." if video_vae.vae_dtype != torch.float32 else ""
                     raise H3Error(f"The H3 video VAE produced NaN or Inf values: the video would come out black.{advice}")
                 frames = pixels[0].float()
+                if use_cl_video:
+                    frames = circular_loop.crop_decoded_loop_video(frames, cl)
                 sliced_in_vae = pass_keep
 
             if starts is not None:
@@ -947,23 +972,7 @@ class MiniMaxH3Engine(ForgeDiffusionEngine):
                     generation.audio_latent = audio.detach().cpu().float()
 
                 if not getattr(generation, "skip_audio_decode", False):
-                    def _decode_audio():
-                        with oom_diag.phase("audio_vae_decode"):
-                            audio_in = oom_recovery.move_for_current_mode(
-                                audio, self.audio_vae.device, torch.float32
-                            )
-                            return self.audio_vae.first_stage_model.decode(audio_in)
-
-                    with oom_recovery.match_inference_mode(self.audio_vae):
-                        waveform = oom_recovery.run_vae_decode(
-                            "audio_vae_decode",
-                            self.audio_vae.patcher,
-                            AUDIO_DECODE_MEMORY,
-                            _decode_audio,
-                            allow_tile_cap=False,
-                            mm=memory_management,
-                        )
-                    generation.waveform = waveform[0].float().cpu()
+                    generation.waveform = _run_audio_decode(audio)
                 else:
                     generation.waveform = None
 

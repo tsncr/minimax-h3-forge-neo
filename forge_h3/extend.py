@@ -1610,7 +1610,21 @@ def _collect_anchor_warnings(
 
     if e_mode == ANCHOR_LOOP:
         if s_mode == ANCHOR_NONE:
-            warnings.append("Select a Start frame (image) or Start latent to generate a Loop.")
+            from .native import circular_loop
+
+            if f_int < circular_loop.MIN_CIRCULAR_LOOP_FRAMES:
+                warnings.append(
+                    f"Native circular-padding loop needs at least {circular_loop.MIN_CIRCULAR_LOOP_FRAMES} frames."
+                )
+            elif f_int > circular_loop.MAX_CIRCULAR_LOOP_FRAMES:
+                warnings.append(
+                    f"Native circular-padding loop supports up to {circular_loop.MAX_CIRCULAR_LOOP_FRAMES} frames "
+                    "(wrap padding adds 34 frames within H3's 362-frame max)."
+                )
+            if settings.windows > 1:
+                warnings.append("Native circular-padding loop generates a single seamless clip; set Continuation windows to 1.")
+            if has_guide:
+                warnings.append("Clear Guide video/audio — cannot combine Guide with native circular-padding loop.")
         elif s_mode == ANCHOR_FRAME and mode == "ref2va":
             warnings.append("Single-frame Loop requires an FL2VA checkpoint; use a Start latent or switch to FL2VA.")
     if direction == DIRECTION_BRIDGE and (s_path or e_path) and f_int <= 2 * settings.overlap_frames:
@@ -1753,7 +1767,7 @@ def evaluate_anchors(
             s_mode, e_mode, save_latent, s_path, e_path, windows, overlap, crossfade, stitch_previous
         )
         direction = settings.direction
-        plan_text = format_plan(f_int, settings)
+        plan_text = format_plan(f_int, settings, start_mode=s_mode)
     except (H3Error, TypeError, ValueError) as exc:
         msg = f"⚠️ {html.escape(str(exc))}"
         return _infer_anchor_direction(s_mode, e_mode), msg, f"**Plan:** {html.escape(str(exc))}"
@@ -1823,11 +1837,30 @@ def validate_request(settings: ContinuationSettings, request, *, is_img2img: boo
                     f"H3 Frames ({request.frames}) must be greater than twice the Continuation overlap "
                     f"({2 * settings.overlap_frames}) in Loop mode."
                 )
-        else:
+        elif is_img2img or request.first_frame:
             if request.mode != "fl2va":
                 raise H3Error("H3 Single-frame Loop requires an FL2VA checkpoint (or use a Start latent).")
-            if not (is_img2img or request.first_frame):
-                raise H3Error("H3 Loop mode requires a Start frame image or a Start latent.")
+        else:
+            from .native import circular_loop
+
+            if request.frames < circular_loop.MIN_CIRCULAR_LOOP_FRAMES:
+                raise H3Error(
+                    f"H3 Native circular-padding loop needs at least {circular_loop.MIN_CIRCULAR_LOOP_FRAMES} frames; "
+                    f"got {request.frames}."
+                )
+            if request.frames > circular_loop.MAX_CIRCULAR_LOOP_FRAMES:
+                raise H3Error(
+                    f"H3 Native circular-padding loop supports up to {circular_loop.MAX_CIRCULAR_LOOP_FRAMES} frames "
+                    "(wrap padding adds 34 frames within H3's 362-frame max)."
+                )
+            if settings.windows > 1:
+                raise H3Error("H3 Native circular-padding loop generates a single clip; set Continuation windows to 1.")
+            if has_guide:
+                raise H3Error("H3 Native circular-padding loop cannot be combined with Guide video/audio. Clear Guide.")
+            if getattr(request, "control", False):
+                raise H3Error("H3 Native circular-padding loop cannot be combined with Fun ControlNet. Clear Control.")
+            if getattr(request, "last_frame", False):
+                raise H3Error("H3 Native circular-padding loop cannot be combined with a Last frame. Clear Last frame.")
     elif (settings.continue_from or settings.windows > 1) and request.frames <= settings.overlap_frames:
         raise H3Error(
             f"H3 Frames ({request.frames}) must be greater than Continuation overlap ({settings.overlap_frames})."
@@ -1948,7 +1981,7 @@ def total_planned_frames(base_frames: int, overlap_frames: int, windows: int) ->
     return int(base_frames) + (int(windows) - 1) * (int(base_frames) - int(overlap_frames))
 
 
-def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
+def format_plan(base_frames: int, settings: ContinuationSettings, *, start_mode: str | None = None) -> str:
     if not settings.active:
         if settings.is_backward:
             return "load a .h3cont.safetensors file to extend backward"
@@ -1958,6 +1991,18 @@ def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
     fade_note = f", fade {settings.crossfade_frames}f" if settings.crossfade_frames else ", hard cut"
     if settings.is_loop:
         if not settings.continue_from:
+            if start_mode == ANCHOR_NONE:
+                from .native import circular_loop
+
+                if base_frames < circular_loop.MIN_CIRCULAR_LOOP_FRAMES:
+                    return (
+                        f"native circular-padding loop needs at least {circular_loop.MIN_CIRCULAR_LOOP_FRAMES} frames"
+                    )
+                core_f = circular_loop.loop_core_frames(base_frames)
+                note = f"native circular-padding loop ({core_f}f / {core_f / FPS:.2f} s seamless wrap, wrapped VAE decode)"
+                if not circular_loop.is_exact_audio_loop_frames(base_frames):
+                    note += "; exact audio grid: 56/107/158/209/260/311f"
+                return note
             return "seamless frame loop (mirrors Start → Last frame, drops duplicate final frame)"
         if base_frames <= 2 * settings.overlap_frames:
             return (f"Frames ({base_frames}) must be greater than twice the overlap "

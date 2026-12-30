@@ -1049,6 +1049,32 @@ def before_sampling(p, noise):
     elif plan is not None:
         _keep_draft(p)
     from_latent_active = sr_repair_active or bool(vh is not None and vh.is_from_latent and request.output == "Video")
+    native_circular_loop = bool(
+        continuation is not None
+        and continuation.is_loop
+        and not continuation.continue_from
+        and not request.first_frame
+        and not request.last_frame
+        and request.output == "Video"
+        and not from_latent_active
+        and getattr(engine, "generation", None) is not None
+    )
+    if native_circular_loop:
+        if desmear_active:
+            raise H3Error("Native circular-padding loop is not compatible with Temporal De-Smear. Set De-Smear to Off.")
+        if vh is not None and vh_draft is not None:
+            raise H3Error("Native circular-padding loop is not compatible with 2-Stage Video Hires. Set 2-Stage to Off.")
+        from .native import circular_loop
+
+        views = circular_loop.circular_loop_views()
+        cl_state = circular_loop.create_state(engine.generation.shapes, seed=int(p.seeds[0]), views=views)
+        engine.generation.circular_loop = cl_state
+        mode_desc = "2-view clean audio" if views >= 2 else "1-view rotate"
+        print(
+            f"[MiniMax H3] Native circular-padding loop enabled "
+            f"({cl_state.core_frames}f seamless wrap, {mode_desc}, pad=17f)"
+        )
+        p.extra_generation_params["H3 Circular Loop"] = f"{cl_state.core_frames}f ({mode_desc})"
     if not from_latent_active:
         _set_sparse_attention(p)
     _add_control(p)
