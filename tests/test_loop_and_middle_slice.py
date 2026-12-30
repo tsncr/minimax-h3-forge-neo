@@ -1105,9 +1105,13 @@ class LoopFixesRegressionTests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), 1)
             fg_idx = seen_cmds[0].index("-filter_complex") + 1
             fg = seen_cmds[0][fg_idx]
+            self.assertIn(f"setpts=PTS-STARTPTS,fps={FPS},trim=", fg)
             self.assertIn(f"setpts=PTS-STARTPTS,fps={FPS}[b_main]", fg)
             self.assertIn(f"setpts=PTS-STARTPTS,fps={FPS}[s_head]", fg)
             self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS}", fg)
+            self.assertIn("apad=whole_dur=", fg)
+            self.assertIn("atrim=0:", fg)
+            self.assertNotIn("-shortest", seen_cmds[0])
             self.assertNotIn("settb=AVTB", fg)
             self.assertIn(f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo", fg)
             self.assertIn("scale=128:128:flags=lanczos", fg)
@@ -1508,6 +1512,146 @@ class LoopCheckpointGuardTests(unittest.TestCase):
             )
             self.assertEqual(extend.inspect_checkpoint(saved_cont).direction, extend.DIRECTION_LOOP)
             self.assertEqual(extend.inspect_checkpoint(saved_full).direction, extend.DIRECTION_LOOP)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
+    def test_stitch_loop_videos_handles_nonzero_start_pts_and_short_audio(self):
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_frames, m_frames, b = 40, 24, 6
+            total = p_frames + m_frames
+            h, w = 64, 256
+
+            def _mk_bars(indices):
+                arr = np.zeros((len(indices), h, w, 3), dtype=np.uint8)
+                for i, idx in enumerate(indices):
+                    x = (idx % total) * 3 + 8
+                    arr[i, :, x : x + 4, :] = 255
+                return arr
+
+            raw_s = root / "raw_s.mp4"
+            raw_b = root / "raw_b.mp4"
+            off_s = root / "off_s.mp4"
+            off_b = root / "off_b.mp4"
+            out_loop = root / "loop.mp4"
+
+            # Slightly short audio (-60 ms) to verify apad + atrim + -shortest preserves all video frames.
+            s_audio = np.zeros((2, round((p_frames / FPS - 0.06) * SAMPLE_RATE)), dtype=np.float32)
+            b_audio = np.zeros((2, round(((b + m_frames + b) / FPS - 0.06) * SAMPLE_RATE)), dtype=np.float32)
+            media.export_video(_mk_bars(range(0, p_frames)), s_audio, raw_s, fps=FPS)
+            media.export_video(_mk_bars(range(p_frames - b, p_frames + m_frames + b)), b_audio, raw_b, fps=FPS)
+
+            # Shift input stream timestamps by +2 frames (0.083333s) to mimic B-frame / edit-list non-zero PTS.
+            for src, dst in ((raw_s, off_s), (raw_b, off_b)):
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(src), "-c", "copy", "-output_ts_offset", f"{2.0 / FPS:.6f}", str(dst),
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+            media.stitch_loop_videos(
+                off_s, off_b, out_loop, crossfade_frames=b, first_frames=p_frames, bridge_frames=m_frames, fps=FPS
+            )
+
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(out_loop)],
+                capture_output=True, text=True, check=True,
+            )
+            streams = {s["codec_type"]: s for s in json.loads(probe.stdout)["streams"]}
+            self.assertEqual(int(streams["video"]["nb_read_frames"]), total)
+            v_dur = float(streams["video"]["duration"])
+            a_dur = float(streams["audio"]["duration"])
+            self.assertLessEqual(a_dur, v_dur + 1e-3, f"audio ({a_dur}) should not overhang video ({v_dur})")
+
+            # Check wrap seam bar centers: last frame of bridge -> frame 0 of loop moves by +3 px.
+            frames_out = media.read_video(out_loop, w, h, total + 10)
+            self.assertEqual(len(frames_out), total)
+            xs_last = np.where(frames_out[-1][h // 2, :, 0] > 100)[0]
+            xs_first = np.where(frames_out[0][h // 2, :, 0] > 100)[0]
+            self.assertGreater(len(xs_last), 0)
+            self.assertGreater(len(xs_first), 0)
+            # Frame total-1 sits at x = (total-1)*3 + 8, frame 0 sits at x = 8.
+            self.assertAlmostEqual(float(xs_last.mean()), (total - 1) * 3 + 9.5, delta=1.5)
+            self.assertAlmostEqual(float(xs_first.mean()), 9.5, delta=1.5)
+
+    def test_partial_multiclip_checkpoint_loop_warning_and_guard(self):
+        from forge_h3.contracts import GenerationRequest, H3Error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v, a, frames = self._make_latents(17)  # 56f
+            partial_cont = root / "partial.h3cont.safetensors"
+            full_ckpt = root / "full.h3full.safetensors"
+            extend.save_single_window_checkpoint(
+                partial_cont, v, a, width=64, height=64, prompt="p", seed=1,
+                previous_video="clip-stitched.mp4", total_frames=90, direction=extend.DIRECTION_FORWARD,
+            )
+            extend.save_full_clip_checkpoint(
+                full_ckpt, v, a, width=64, height=64, seed=1,
+                window_specs=[extend.window_spec_entry(0, 17, prompt="p", seed=1)],
+                previous_video="clip-stitched.mp4", total_frames=90, direction=extend.DIRECTION_FORWARD,
+            )
+            s_partial = extend.inspect_checkpoint(partial_cont)
+            s_full = extend.inspect_checkpoint(full_ckpt)
+            self.assertEqual(s_partial.frames, frames)
+            self.assertTrue(extend.is_partial_multiclip_checkpoint(s_partial))
+            self.assertFalse(extend.is_partial_multiclip_checkpoint(s_full))
+            self.assertFalse(extend.is_partial_multiclip_checkpoint(None))
+
+            cfg = extend.ContinuationSettings(direction=extend.DIRECTION_LOOP, overlap_frames=22)
+            w_partial = extend._collect_anchor_warnings(
+                s_mode=extend.ANCHOR_LATENT, e_mode=extend.ANCHOR_LOOP,
+                s_path=str(partial_cont), e_path="",
+                start_sum=s_partial, end_sum=None, direction=extend.DIRECTION_LOOP, settings=cfg,
+                f_int=56, w_int=64, h_int=64, include_audio=True, mode="fl2va",
+                is_img2img=False, has_guide=False, has_soundtrack=False,
+            )
+            self.assertTrue(any("partial .h3cont" in w for w in w_partial))
+
+            w_full = extend._collect_anchor_warnings(
+                s_mode=extend.ANCHOR_LATENT, e_mode=extend.ANCHOR_LOOP,
+                s_path=str(full_ckpt), e_path="",
+                start_sum=s_full, end_sum=None, direction=extend.DIRECTION_LOOP, settings=cfg,
+                f_int=56, w_int=64, h_int=64, include_audio=True, mode="fl2va",
+                is_img2img=False, has_guide=False, has_soundtrack=False,
+            )
+            self.assertFalse(any("partial .h3cont" in w for w in w_full))
+
+            req = GenerationRequest(width=64, height=64, frames=56, output="Video", include_audio=True)
+            # Loop + stitch_previous=True on partial .h3cont -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot stitch Loop from partial checkpoint"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req,
+                    extend.ContinuationSettings(
+                        direction=extend.DIRECTION_LOOP, continue_from=str(partial_cont),
+                        overlap_frames=22, stitch_previous=True,
+                    ),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Loop + stitch_previous=False on partial .h3cont -> allowed
+            continuation_runner.prepare_continuation_request(
+                types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                req,
+                extend.ContinuationSettings(
+                    direction=extend.DIRECTION_LOOP, continue_from=str(partial_cont),
+                    overlap_frames=22, stitch_previous=False,
+                ),
+                is_img2img=False, soundtrack=None,
+            )
+            # Loop + stitch_previous=True on full .h3full -> allowed
+            continuation_runner.prepare_continuation_request(
+                types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                req,
+                extend.ContinuationSettings(
+                    direction=extend.DIRECTION_LOOP, continue_from=str(full_ckpt),
+                    overlap_frames=22, stitch_previous=True,
+                ),
+                is_img2img=False, soundtrack=None,
+            )
 
 
 if __name__ == "__main__":

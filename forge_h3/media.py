@@ -992,12 +992,13 @@ def stitch_loop_videos(
     fade = b / float(FPS)
     s_dur = p_frames / float(FPS)
     b_main_end = (b + m_frames) / float(FPS)
+    total_dur = (p_frames + m_frames) / float(FPS)
     offset1 = max(0.0, s_dur - fade)
 
     scale0 = f"scale={max_w}:{max_h}:flags=lanczos," if (first_info.width, first_info.height) != (max_w, max_h) else ""
     scale1 = f"scale={max_w}:{max_h}:flags=lanczos," if (second_info.width, second_info.height) != (max_w, max_h) else ""
-    norm0 = f"{scale0}format=yuv420p,setsar=1,fps={out_fps}"
-    norm1 = f"{scale1}format=yuv420p,setsar=1,fps={out_fps}"
+    norm0 = f"{scale0}format=yuv420p,setsar=1,setpts=PTS-STARTPTS,fps={out_fps}"
+    norm1 = f"{scale1}format=yuv420p,setsar=1,setpts=PTS-STARTPTS,fps={out_fps}"
 
     v_graph = (
         f"[0:v]{norm0},trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS,fps={out_fps}[s_head];"
@@ -1017,7 +1018,7 @@ def stitch_loop_videos(
             f"[3:a]{anorm},atrim=start={b_main_end:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={fade:.6f}[ab_tail_f];"
             f"[a_head_f][ab_tail_f]amix=inputs=2:duration=first:normalize=0[a_loop_head];"
             f"[a_loop_head][a_rest]concat=n=2:v=0:a=1[a_wrap];"
-            f"[a_wrap][ab_main]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
+            f"[a_wrap][ab_main]acrossfade=d={fade:.6f}:c1=tri:c2=tri,apad=whole_dur={total_dur:.6f},atrim=0:{total_dur:.6f}[a]"
         )
         filter_graph = f"{v_graph};{a_graph}"
         maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]

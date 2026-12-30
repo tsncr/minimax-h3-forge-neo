@@ -550,6 +550,15 @@ def is_loop_checkpoint(source_or_summary) -> bool:
     return prev.endswith("-loop.mp4")
 
 
+def is_partial_multiclip_checkpoint(source_or_summary) -> bool:
+    """Return True when a single-window .h3cont only holds the tail of a longer stitched/multi-window clip."""
+    if source_or_summary is None or bool(getattr(source_or_summary, "is_full", False)):
+        return False
+    frames = int(getattr(source_or_summary, "frames", 0) or 0)
+    total = int(getattr(source_or_summary, "total_frames", 0) or 0)
+    return total > frames > 0
+
+
 _GRADIO_HASH_RE = re.compile(r"[0-9a-f]{8,64}")
 
 
@@ -1567,6 +1576,15 @@ def _collect_anchor_warnings(
             "Start latent was saved by a Loop run: its trailing overlap wraps back to frame 0 and was trimmed "
             "out of -loop.mp4, so continuing forward from it will cut at the seam. Load a non-loop checkpoint, "
             "or Trim before the loop wrap first."
+        )
+    elif (
+        direction == DIRECTION_LOOP
+        and start_sum is not None
+        and is_partial_multiclip_checkpoint(start_sum)
+    ):
+        warnings.append(
+            "Start latent is a partial .h3cont (only the last window of a longer stitched clip), so its first "
+            "frame is not frame 0 of the video. Load the matching .h3full.safetensors to loop the full clip."
         )
     if end_sum is not None and is_loop_checkpoint(end_sum) and not end_sum.is_full:
         warnings.append(

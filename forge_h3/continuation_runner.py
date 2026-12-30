@@ -185,6 +185,12 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
         source = extend.load_checkpoint(continuation.continue_from)
         _check_checkpoint_size(source, request, "Loop source latent", verb="loop")
         _check_loop_checkpoint_anchor(source, role="start")
+        if continuation.stitch_previous and extend.is_partial_multiclip_checkpoint(source):
+            raise H3Error(
+                f"Cannot stitch Loop from partial checkpoint {source.path.name} ({source.frames}f of "
+                f"{source.total_frames}f): its first frame is mid-clip rather than frame 0 of the stitched MP4. "
+                "Load the matching .h3full.safetensors instead (or uncheck 'Stitch with previous MP4')."
+            )
         if continuation.stitch_previous and source.frames > continuation.overlap_frames:
             src_audio = source.audio_latent is not None
             if src_audio != bool(request.include_audio):
