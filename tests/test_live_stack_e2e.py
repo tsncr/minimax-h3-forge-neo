@@ -21,6 +21,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
+pytestmark = pytest.mark.slow
+
 gradio = pytest.importorskip("gradio")
 fastapi = pytest.importorskip("fastapi")
 uvicorn = pytest.importorskip("uvicorn")

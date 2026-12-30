@@ -924,6 +924,8 @@ class LoopFixesRegressionTests(unittest.TestCase):
             h3_state=state,
             sampler=None,
         )
+        import forge_h3.native as _native_mod
+
         fake_rng = types.SimpleNamespace(ImageRNG=_FakeRNG)
         fake_modules = types.SimpleNamespace(rng=fake_rng)
         fake_patches = types.SimpleNamespace(begin_sampling=lambda: None)
@@ -936,6 +938,7 @@ class LoopFixesRegressionTests(unittest.TestCase):
                     "forge_h3.native.patches": fake_patches,
                 },
             ),
+            patch.object(_native_mod, "patches", fake_patches, create=True),
             patch.object(integration.spot_repair, "courtesy_offload_sam3", lambda: None),
             patch.object(integration, "_set_sparse_attention", lambda _p: None),
             patch.object(integration, "_add_control", lambda _p: None),

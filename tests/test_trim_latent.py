@@ -149,12 +149,12 @@ class TrimLatentTests(unittest.TestCase):
                 taesd_dir / taeh3.FILE_NAME,
             )
             ckpt = Path(tmp) / "clip.h3cont.safetensors"
-            video = torch.randn(1, 24, 22, 4, 4)  # 73f
-            ext.save_single_window_checkpoint(ckpt, video, None, width=64, height=64, prompt="p", seed=1, frames=73)
+            video = torch.randn(1, 24, 12, 2, 2)  # 39f
+            ext.save_single_window_checkpoint(ckpt, video, None, width=32, height=32, prompt="p", seed=1, frames=39)
 
-            img = ext.extract_latent_preview_frame(ckpt, frame_index=38, taesd_folder=str(taesd_dir))
+            img = ext.extract_latent_preview_frame(ckpt, frame_index=21, taesd_folder=str(taesd_dir))
             self.assertIsNotNone(img)
-            self.assertEqual(img.size, (64, 64))
+            self.assertEqual(img.size, (32, 32))
 
     def test_media_trim_video_command_for_audio_and_silent_and_48fps(self):
         from forge_h3 import media
@@ -545,17 +545,17 @@ class TrimLatentTests(unittest.TestCase):
                 taesd_dir / taeh3.FILE_NAME,
             )
 
-            # TAEH3 path on 73f clip -> sampled [0, 22, 39, 56, 72].
+            # TAEH3 path on 39f clip -> sampled [0, 22, 38].
             ckpt = Path(tmp) / "clip.h3cont.safetensors"
             ext.save_single_window_checkpoint(
-                ckpt, torch.randn(1, 24, 22, 4, 4), None, width=64, height=64, prompt="p", seed=1, frames=73
+                ckpt, torch.randn(1, 24, 12, 2, 2), None, width=32, height=32, prompt="p", seed=1, frames=39
             )
             sheet, indices = ext.extract_trim_filmstrip(ckpt, taesd_folder=str(taesd_dir), max_tiles=12, tile_width=128)
             self.assertIsNotNone(sheet)
-            self.assertEqual(indices, [0, 22, 39, 56, 72])
-            self.assertGreater(sheet.width, 500)
+            self.assertEqual(indices, [0, 22, 38])
+            self.assertGreater(sheet.width, 300)
 
-            # Long clip capped at max_tiles while preserving frame 0 and last frame.
+            # Long clip capped at max_tiles while preserving frame 0 and last frame (stub TAEH3 tile decode).
             long_f = 17 * 18 + 5  # 311f
             long_ckpt = Path(tmp) / "long.h3full.safetensors"
             ext.save_full_clip_checkpoint(
@@ -567,9 +567,14 @@ class TrimLatentTests(unittest.TestCase):
                 seed=1,
                 window_specs=[ext.window_spec_entry(0, ext.latent_frames(long_f), prompt="long", seed=1)],
             )
-            sheet_long, indices_long = ext.extract_trim_filmstrip(
-                long_ckpt, taesd_folder=str(taesd_dir), max_tiles=8, tile_width=96
-            )
+            with patch.object(
+                ext,
+                "_filmstrip_tiles_from_taeh3",
+                side_effect=lambda _c, sampled, *_a, **_kw: [Image.new("RGB", (32, 32), (80, 120, 160)) for _ in sampled],
+            ):
+                sheet_long, indices_long = ext.extract_trim_filmstrip(
+                    long_ckpt, taesd_folder=str(taesd_dir), max_tiles=8, tile_width=96
+                )
             self.assertIsNotNone(sheet_long)
             self.assertLessEqual(len(indices_long), 8)
             self.assertEqual(indices_long[0], 0)

@@ -17,10 +17,14 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:
     sync_playwright = None
+
+pytestmark = pytest.mark.slow
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JS_FILE = REPO_ROOT / "javascript" / "h3_spot_repair_studio.js"

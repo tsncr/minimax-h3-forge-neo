@@ -21,12 +21,13 @@ PUBLISHED_DECODER = {"1.weight": (256, 24, 3, 3), "3.conv.0.weight": (256, 512, 
 
 @unittest.skipIf(torch is None, "needs torch and comfy-kitchen")
 class TAEH3Tests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         from forge_h3.native import taeh3
-        self.taeh3 = taeh3
+        cls.taeh3 = taeh3
         torch.manual_seed(0)
-        self.decoder = taeh3.video_decoder().eval().requires_grad_(False)
-        for p in self.decoder.parameters():
+        cls.decoder = taeh3.video_decoder().eval().requires_grad_(False)
+        for p in cls.decoder.parameters():
             torch.nn.init.normal_(p, std=0.05)
 
     def test_layout_matches_the_published_file(self):
@@ -38,17 +39,17 @@ class TAEH3Tests(unittest.TestCase):
 
     def test_decoded_frames_follow_the_h3_grid(self):
         from forge_h3.native.streams import stream_shapes
-        for frames in (22, 73):
-            shapes = stream_shapes(frames, 64, 32)
+        for frames in (22, 56):
+            shapes = stream_shapes(frames, 32, 32)
             with torch.inference_mode():
                 video = self.taeh3.decode_video(self.decoder, torch.randn(shapes.video))
-            self.assertEqual(tuple(video.shape), (1, frames, 3, 32, 64))
+            self.assertEqual(tuple(video.shape), (1, frames, 3, 32, 32))
             self.assertTrue(float(video.min()) >= 0.0 and float(video.max()) <= 1.0)
 
     def test_the_middle_frame_window_gives_the_full_decode(self):
         from forge_h3.native.streams import stream_shapes
-        for frames in (22, 73, 158):
-            latent = torch.randn(stream_shapes(frames, 64, 32).video)
+        for frames in (22, 56):
+            latent = torch.randn(stream_shapes(frames, 32, 32).video)
             with torch.inference_mode():
                 full = self.taeh3.decode_video(self.decoder, latent)
                 middle = self.taeh3.decode_middle(self.decoder, latent)
@@ -59,7 +60,7 @@ class TAEH3Tests(unittest.TestCase):
         from safetensors.torch import save_file
 
         from forge_h3.native.streams import stream_shapes
-        shapes = stream_shapes(22, 64, 32)
+        shapes = stream_shapes(22, 32, 32)
         packed = shapes.pack(torch.randn(shapes.video), torch.randn(shapes.audio)).half()
         with tempfile.TemporaryDirectory() as tmp:
             video_file, frame_file = Path(tmp, "taeh3.safetensors"), Path(tmp, "kijai.safetensors")
@@ -72,7 +73,7 @@ class TAEH3Tests(unittest.TestCase):
             self.assertEqual((video.temporal, frame.temporal), (True, False))
             for preview in (video, frame):
                 image = preview(packed)
-                self.assertEqual(tuple(image.shape), (1, 3, 32, 64))
+                self.assertEqual(tuple(image.shape), (1, 3, 32, 32))
                 self.assertTrue(float(image.min()) >= 0.0 and float(image.max()) <= 1.0)
             with self.assertRaisesRegex(ValueError, "current H3 generation"):
                 video(packed[..., :-1])

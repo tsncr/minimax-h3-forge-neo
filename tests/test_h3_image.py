@@ -624,6 +624,16 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.working_memory([], many_blocks), prompt_memory([], many_blocks))
 
 
+_H3I_VAE_CACHE = None
+
+
+def _cached_toy_vae():
+    global _H3I_VAE_CACHE
+    if _H3I_VAE_CACHE is None:
+        _H3I_VAE_CACHE = toy_vae().requires_grad_(False)
+    return _H3I_VAE_CACHE
+
+
 @unittest.skipIf(torch is None, "needs torch and comfy-kitchen")
 class H3ImageFlowTests(unittest.TestCase):
     """A MiniMax-H3-Image still through Forge's order (see test_flow), with the real engine, VAE and DiT at toy sizes."""
@@ -660,7 +670,7 @@ class H3ImageFlowTests(unittest.TestCase):
         engine.variant = H3_IMAGE
         predictor = engine._h3_predictor(types.SimpleNamespace(sampling_settings={}, unet_config={}))
         engine.forge_objects = types.SimpleNamespace(
-            vae=types.SimpleNamespace(patcher=None, device="cpu", vae_dtype=torch.float32, first_stage_model=toy_vae()),
+            vae=types.SimpleNamespace(patcher=None, device="cpu", vae_dtype=torch.float32, first_stage_model=_cached_toy_vae()),
             unet=FakeUnetPatcher(types.SimpleNamespace(
                 diffusion_model=tiny_image_dit(), predictor=predictor, memory_required=forge_memory_estimate)),
             clip=types.SimpleNamespace(patcher=None))

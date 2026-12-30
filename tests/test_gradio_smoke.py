@@ -8,7 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from test_contracts import AUDIO_VAE, DIT, TE, VIDEO_VAE, checkpoint
+
+pytestmark = pytest.mark.slow
 
 
 @unittest.skipUnless(importlib.util.find_spec("gradio"), "Gradio is optional for CPU tests")

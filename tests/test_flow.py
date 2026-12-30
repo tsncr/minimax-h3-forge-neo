@@ -129,6 +129,27 @@ def forge_modules(root, files):
             "forge_h3.native.patches": patches}
 
 
+_FLOW_VAE_CACHE = None
+
+
+def _cached_flow_vaes():
+    global _FLOW_VAE_CACHE
+    if _FLOW_VAE_CACHE is None:
+        from forge_h3.native.audio_vae import MiniMaxH3AudioVAE
+        from forge_h3.native.video_vae import MiniMaxH3VideoVAE
+
+        torch.manual_seed(0)
+        video_vae = MiniMaxH3VideoVAE(ch=32, num_layers=1)
+        audio_vae = MiniMaxH3AudioVAE(encoder_dim=8, latent_dim=64, decoder_dim=256)
+        with torch.no_grad():
+            for p in (*video_vae.parameters(), *audio_vae.parameters()):
+                torch.nn.init.normal_(p, std=0.02)
+            audio_vae.latents_mean.zero_()
+            audio_vae.latents_std.fill_(1.0)
+        _FLOW_VAE_CACHE = (video_vae.requires_grad_(False), audio_vae.requires_grad_(False))
+    return _FLOW_VAE_CACHE
+
+
 @unittest.skipIf(torch is None, "needs torch and comfy-kitchen")
 class FlowTests(unittest.TestCase):
     def setUp(self):
@@ -149,27 +170,19 @@ class FlowTests(unittest.TestCase):
     def make_engine(self):
         from test_native import tiny_dit
 
-        from forge_h3.native.audio_vae import MiniMaxH3AudioVAE
         from forge_h3.native.engine import MiniMaxH3Engine
-        from forge_h3.native.video_vae import MiniMaxH3VideoVAE
+        video_vae, audio_vae = _cached_flow_vaes()
         torch.manual_seed(0)
-        video_vae = MiniMaxH3VideoVAE(ch=32, num_layers=1)
-        audio_vae = MiniMaxH3AudioVAE(encoder_dim=8, latent_dim=64, decoder_dim=256)
-        with torch.no_grad():
-            for p in (*video_vae.parameters(), *audio_vae.parameters()):
-                torch.nn.init.normal_(p, std=0.02)
-            audio_vae.latents_mean.zero_()
-            audio_vae.latents_std.fill_(1.0)
         engine = object.__new__(MiniMaxH3Engine)
         dit = tiny_dit(17)
         engine.forge_objects = types.SimpleNamespace(
             vae=types.SimpleNamespace(patcher=None, device="cpu", vae_dtype=torch.float32,
-                                      first_stage_model=video_vae.requires_grad_(False)),
+                                      first_stage_model=video_vae),
             unet=FakeUnetPatcher(types.SimpleNamespace(
                 diffusion_model=dit, predictor=types.SimpleNamespace(percent_to_sigma=lambda percent: 1.0 - percent),
                 memory_required=forge_memory_estimate)),
             clip=types.SimpleNamespace(patcher=None))
-        engine.audio_vae = types.SimpleNamespace(patcher=None, device="cpu", first_stage_model=audio_vae.requires_grad_(False))
+        engine.audio_vae = types.SimpleNamespace(patcher=None, device="cpu", first_stage_model=audio_vae)
         engine.text_processing_engine_h3 = FakeTextEngine()
         engine.is_h3, engine.video_shift, engine.generation = True, 12.0, None
         engine.first_frame = engine.last_frame = None

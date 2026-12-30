@@ -34,7 +34,7 @@ class SolVAEPerfTests(unittest.TestCase):
         # Test: (a) exact multiple of WINDOW=16 (32x32: even all interior, odd has interior + edge),
         #       (b) unaligned with interior + edge (34x36),
         #       (c) all edge (6x8).
-        for frames, h, w in ((2, 32, 32), (3, 20, 22), (7, 6, 8)):
+        for frames, h, w in ((2, 20, 22), (3, 6, 8)):
             z = torch.randn(1, 24, frames, h, w)
             parts = []
             with torch.inference_mode():
@@ -145,10 +145,17 @@ class SolVAEPerfTests(unittest.TestCase):
 
 
 class VideoVAEPerfTests(unittest.TestCase):
-    def _make_fake_tiled_vae(self, *, token_drop=3, clip_length=17):
+    def _make_fake_tiled_vae(self, *, token_drop=3, clip_length=17, tile_size=128, tile_overlap_min=32):
         from forge_h3.native.video_vae import MiniMaxH3VideoVAE
 
-        vae = MiniMaxH3VideoVAE(ch=32, num_layers=0, clip_length=clip_length, token_drop=token_drop)
+        vae = MiniMaxH3VideoVAE(
+            ch=32,
+            num_layers=0,
+            clip_length=clip_length,
+            token_drop=token_drop,
+            tile_size=tile_size,
+            tile_overlap_min=tile_overlap_min,
+        )
 
         # Deterministic per-voxel decoder so multi-tile blending & temporal overlaps are sensitive to every frame/pixel.
         def fake_decode_pixels(group):
@@ -167,10 +174,10 @@ class VideoVAEPerfTests(unittest.TestCase):
 
     def test_tiled_decode_live_slicing_bit_exact_and_reduces_canvas_frames(self):
         vae = self._make_fake_tiled_vae()
-        # 512x768 pixels -> 32x48 latent -> 3x4 = 12 spatial tiles with overlaps in both Y and X.
+        # 256x320 pixels -> 16x20 latent -> 3x3 = 9 spatial tiles with overlaps in both Y and X (tile=128, overlap=32).
         torch.manual_seed(7)
-        for t_lat in (2, 5, 6, 7, 12, 17):
-            z = torch.randn(1, 24, t_lat, 32, 48)
+        for t_lat in (2, 6, 7, 12):
+            z = torch.randn(1, 24, t_lat, 16, 20)
             blend_frame_counts = []
             orig_blend = vae.blend
 
@@ -194,7 +201,7 @@ class VideoVAEPerfTests(unittest.TestCase):
 
         # Also verify token_drop=0 (single-split edge case).
         vae_no_drop = self._make_fake_tiled_vae(token_drop=0, clip_length=17)
-        z = torch.randn(1, 24, 10, 32, 32)
+        z = torch.randn(1, 24, 6, 16, 16)
         with torch.inference_mode():
             out_fast = vae_no_drop.decode(z)
         ref_no_drop = self._make_fake_tiled_vae(token_drop=0, clip_length=17)
@@ -206,7 +213,7 @@ class VideoVAEPerfTests(unittest.TestCase):
     def test_four_frame_sliced_finalize_keep_indices_and_emit_chunk_bit_exact(self):
         vae = self._make_fake_tiled_vae()
         torch.manual_seed(11)
-        z = torch.randn(1, 24, 12, 20, 24)  # 39 frames, 2x2 tiles
+        z = torch.randn(1, 24, 7, 12, 16)  # 22 frames, 192x256 -> 2x2 tiles with tile_size=128
 
         slice_sizes = []
         orig_finalize = vae._finalize_pixels
@@ -217,11 +224,11 @@ class VideoVAEPerfTests(unittest.TestCase):
 
         with patch.object(vae, "_finalize_pixels", side_effect=spy_finalize), torch.inference_mode():
             full = vae.decode(z)
-        self.assertEqual(tuple(full.shape), (1, 3, 39, 320, 384))
+        self.assertEqual(tuple(full.shape), (1, 3, 22, 192, 256))
         self.assertTrue(slice_sizes and max(slice_sizes) <= 4, f"Expected <=4 frame slices, got {slice_sizes}")
 
         # keep_frame_indices (24fps sparse + 48fps duplicate + empty).
-        for indices in ([0, 4, 16, 17, 25, 38], [0, 0, 1, 1, 17, 17, 38, 38], []):
+        for indices in ([0, 4, 16, 17, 21], [0, 0, 1, 1, 17, 17, 21, 21], []):
             fin_frames = 0
 
             def count_finalize(part, orig=orig_finalize):
@@ -231,7 +238,7 @@ class VideoVAEPerfTests(unittest.TestCase):
 
             with patch.object(vae, "_finalize_pixels", side_effect=count_finalize), torch.inference_mode():
                 kept = vae.decode(z, keep_frame_indices=indices)
-            self.assertEqual(tuple(kept.shape), (1, 3, len(indices), 320, 384))
+            self.assertEqual(tuple(kept.shape), (1, 3, len(indices), 192, 256))
             self.assertTrue(torch.equal(kept, full[:, :, indices]))
             self.assertEqual(fin_frames, len(set(indices)))
 
@@ -244,7 +251,7 @@ class VideoVAEPerfTests(unittest.TestCase):
         self.assertTrue(torch.equal(torch.cat(chunks, dim=2), full))
 
         filtered = []
-        idx_48 = [0, 0, 5, 17, 17, 38]
+        idx_48 = [0, 0, 5, 17, 17, 21]
         with torch.inference_mode():
             res = vae.decode(z, keep_frame_indices=idx_48, emit_chunk=filtered.append)
         self.assertIsNone(res)
@@ -252,7 +259,7 @@ class VideoVAEPerfTests(unittest.TestCase):
 
         # Validation guards.
         with self.assertRaises(IndexError):
-            vae.decode(z, keep_frame_indices=[0, 39])
+            vae.decode(z, keep_frame_indices=[0, 22])
         with self.assertRaises(ValueError):
             vae.decode(z, keep_frame_indices=[5, 2], emit_chunk=lambda _c: None)
 

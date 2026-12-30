@@ -823,31 +823,36 @@ class EngineDecodeTests(unittest.TestCase):
 
 @unittest.skipIf(torch is None, "needs torch")
 class TAEH3PerfAndOffloadTests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         import forge_stubs
 
         forge_stubs.install_comfy_kitchen_shim()
         from forge_h3.native import oom_recovery, taeh3
 
-        self.taeh3 = taeh3
-        self.rec = oom_recovery
-        self.rec.reset()
+        cls.taeh3 = taeh3
+        cls.rec = oom_recovery
         torch.manual_seed(0)
-        self.decoder = taeh3.video_decoder().eval().requires_grad_(False)
-        for p in self.decoder.parameters():
+        cls.decoder = taeh3.video_decoder().eval().requires_grad_(False)
+        for p in cls.decoder.parameters():
             torch.nn.init.normal_(p, std=0.05)
+
+    def setUp(self):
+        self.rec.reset()
 
     def tearDown(self):
         self.taeh3._cached_decoders.clear()
         self.rec.reset()
 
     def test_streaming_gap_skipping_matches_decode_video_and_skips_dead_tokens(self):
+        import copy
+
         from forge_h3.native.streams import stream_shapes
 
         # 226 frames = 67 latent tokens; 2x2 storyboard targets are ~22 tokens apart (> 10-token warmup).
         frames = 226
-        dec64 = self.decoder.double()
-        latent = torch.randn(stream_shapes(frames, 64, 32).video, dtype=torch.float64)
+        dec64 = copy.deepcopy(self.decoder).double()
+        latent = torch.randn(stream_shapes(frames, 32, 32).video, dtype=torch.float64)
         targets = self.taeh3.storyboard_frame_indices(frames, 4)
 
         processed_tokens = []

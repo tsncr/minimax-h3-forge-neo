@@ -349,8 +349,9 @@ class TemporalDesmearPipelineTests(unittest.TestCase):
 @unittest.skipIf(torch is None, "needs torch")
 class EngineHoldMapTests(unittest.TestCase):
     def test_decode_first_stage_hold_map_and_capture_overrides(self):
-        fake_ck = types.ModuleType("comfy_kitchen")
-        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+        import forge_stubs
+
+        with patch.dict(sys.modules, forge_stubs.engine_modules()):
             from forge_h3 import temporal_desmear as td
             from forge_h3.native import engine as eng_mod
             from forge_h3.native.streams import Generation, StreamShapes
@@ -398,10 +399,10 @@ class EngineHoldMapTests(unittest.TestCase):
             self.assertEqual(float(gen.video_latent[0, 0, 0, 0, 0]), 5.0)
 
     def test_48fps_hold_map_decode_blend_and_panel_abi(self):
+        import forge_stubs
         import numpy as np
 
-        fake_ck = types.ModuleType("comfy_kitchen")
-        with patch.dict(sys.modules, {"comfy_kitchen": fake_ck}):
+        with patch.dict(sys.modules, forge_stubs.engine_modules()):
             from forge_h3 import extend, integration
             from forge_h3 import temporal_desmear as td
             from forge_h3.native import engine as eng_mod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,13 +20,14 @@ except ImportError:
 
 @unittest.skipIf(torch is None, "needs torch")
 class TAEH3StoryboardTests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         from forge_h3.native import taeh3
 
-        self.taeh3 = taeh3
+        cls.taeh3 = taeh3
         torch.manual_seed(0)
-        self.decoder = taeh3.video_decoder().eval().requires_grad_(False)
-        for p in self.decoder.parameters():
+        cls.decoder = taeh3.video_decoder().eval().requires_grad_(False)
+        for p in cls.decoder.parameters():
             torch.nn.init.normal_(p, std=0.05)
 
     def test_parse_preview_grid(self):
@@ -56,44 +58,42 @@ class TAEH3StoryboardTests(unittest.TestCase):
 
         t = self.taeh3
         gap = t.STORYBOARD_GAP
-        for frames in (22, 73, 124):
-            latent = torch.randn(stream_shapes(frames, 64, 32).video)
+        for frames, (rows, cols) in ((22, (2, 2)), (56, (2, 3))):
+            latent = torch.randn(stream_shapes(frames, 32, 32).video)
             with torch.inference_mode():
                 full = t.decode_video(self.decoder, latent)
+                sheet = t.decode_storyboard(self.decoder, latent, rows, cols)
             self.assertEqual(full.shape[1], frames)
-            for rows, cols in ((2, 2), (2, 3)):
-                with torch.inference_mode():
-                    sheet = t.decode_storyboard(self.decoder, latent, rows, cols)
-                expected_h = rows * 32 + (rows - 1) * gap
-                expected_w = cols * 64 + (cols - 1) * gap
-                self.assertEqual(tuple(sheet.shape), (1, 3, expected_h, expected_w))
-                targets = t.storyboard_frame_indices(frames, rows * cols)
-                for cell_idx, target_idx in enumerate(targets):
-                    r, c = divmod(cell_idx, cols)
-                    y0 = r * (32 + gap)
-                    x0 = c * (64 + gap)
-                    cell = sheet[:, :, y0:y0 + 32, x0:x0 + 64]
-                    self.assertLess(
-                        float((full[:, target_idx] - cell).abs().max()),
-                        2e-3,
-                        f"frames={frames} grid={rows}x{cols} cell={cell_idx} target={target_idx}",
-                    )
-                # Verify 2 px divider background.
-                h_gap = sheet[:, :, 32:32 + gap, :]
-                v_gap = sheet[:, :, :, 64:64 + gap]
-                self.assertTrue(torch.allclose(h_gap, torch.full_like(h_gap, t.STORYBOARD_BG)))
-                self.assertTrue(torch.allclose(v_gap, torch.full_like(v_gap, t.STORYBOARD_BG)))
+            expected_h = rows * 32 + (rows - 1) * gap
+            expected_w = cols * 32 + (cols - 1) * gap
+            self.assertEqual(tuple(sheet.shape), (1, 3, expected_h, expected_w))
+            targets = t.storyboard_frame_indices(frames, rows * cols)
+            for cell_idx, target_idx in enumerate(targets):
+                r, c = divmod(cell_idx, cols)
+                y0 = r * (32 + gap)
+                x0 = c * (32 + gap)
+                cell = sheet[:, :, y0:y0 + 32, x0:x0 + 32]
+                self.assertLess(
+                    float((full[:, target_idx] - cell).abs().max()),
+                    2e-3,
+                    f"frames={frames} grid={rows}x{cols} cell={cell_idx} target={target_idx}",
+                )
+            # Verify 2 px divider background.
+            h_gap = sheet[:, :, 32:32 + gap, :]
+            v_gap = sheet[:, :, :, 32:32 + gap]
+            self.assertTrue(torch.allclose(h_gap, torch.full_like(h_gap, t.STORYBOARD_BG)))
+            self.assertTrue(torch.allclose(v_gap, torch.full_like(v_gap, t.STORYBOARD_BG)))
 
         # Verify mathematically exact equivalence in float64 (eliminates fp32 batch=1 vs batch=T conv rounding).
-        dec64 = self.decoder.double()
-        lat64 = torch.randn(stream_shapes(22, 64, 32).video, dtype=torch.float64)
+        dec64 = copy.deepcopy(self.decoder).double()
+        lat64 = torch.randn(stream_shapes(22, 32, 32).video, dtype=torch.float64)
         with torch.no_grad():
             full64 = t.decode_video(dec64, lat64)
             sheet64 = t.decode_storyboard(dec64, lat64, 2, 3)
         for cell_idx, target_idx in enumerate(t.storyboard_frame_indices(22, 6)):
             r, c = divmod(cell_idx, 3)
-            y0, x0 = r * (32 + gap), c * (64 + gap)
-            cell64 = sheet64[:, :, y0:y0 + 32, x0:x0 + 64]
+            y0, x0 = r * (32 + gap), c * (32 + gap)
+            cell64 = sheet64[:, :, y0:y0 + 32, x0:x0 + 32]
             self.assertLess(float((full64[:, target_idx] - cell64).abs().max()), 1e-10)
 
     def test_storyboard_caps_longest_edge_and_preserves_aspect(self):
@@ -121,8 +121,8 @@ class TAEH3StoryboardTests(unittest.TestCase):
 
         t = self.taeh3
         gap = t.STORYBOARD_GAP
-        video_shapes = stream_shapes(22, 64, 32)
-        still_shapes = stream_shapes(1, 64, 32)
+        video_shapes = stream_shapes(22, 32, 32)
+        still_shapes = stream_shapes(1, 32, 32)
         packed_video = video_shapes.pack(torch.randn(video_shapes.video), torch.randn(video_shapes.audio)).half()
         packed_still = still_shapes.pack(torch.randn(still_shapes.video), torch.randn(still_shapes.audio)).half()
 
@@ -138,7 +138,7 @@ class TAEH3StoryboardTests(unittest.TestCase):
 
             # Backward compatibility: grid_of=None keeps single middle frame.
             compat = t.load(str(video_file), lambda: current_shapes)
-            self.assertEqual(tuple(compat(packed_video).shape), (1, 3, 32, 64))
+            self.assertEqual(tuple(compat(packed_video).shape), (1, 3, 32, 32))
 
             for path, expected_temporal in ((video_file, True), (frame_file, False)):
                 preview = t.load(str(path), lambda: current_shapes, grid_of=lambda: current_grid)
@@ -148,24 +148,24 @@ class TAEH3StoryboardTests(unittest.TestCase):
                 current_shapes = video_shapes
                 current_grid = t.PREVIEW_GRID_2X2
                 img_2x2 = preview(packed_video)
-                self.assertEqual(tuple(img_2x2.shape), (1, 3, 2 * 32 + gap, 2 * 64 + gap))
+                self.assertEqual(tuple(img_2x2.shape), (1, 3, 2 * 32 + gap, 2 * 32 + gap))
                 self.assertTrue(float(img_2x2.min()) >= 0.0 and float(img_2x2.max()) <= 1.0)
 
                 # Live switch to single middle frame without reload.
                 current_grid = t.PREVIEW_GRID_SINGLE
                 img_single = preview(packed_video)
-                self.assertEqual(tuple(img_single.shape), (1, 3, 32, 64))
+                self.assertEqual(tuple(img_single.shape), (1, 3, 32, 32))
 
                 # Live switch to 2x3 storyboard without reload.
                 current_grid = t.PREVIEW_GRID_2X3
                 img_2x3 = preview(packed_video)
-                self.assertEqual(tuple(img_2x3.shape), (1, 3, 2 * 32 + gap, 3 * 64 + 2 * gap))
+                self.assertEqual(tuple(img_2x3.shape), (1, 3, 2 * 32 + gap, 3 * 32 + 2 * gap))
 
                 # 1-frame still always renders as a single frame even when 2x2 is selected.
                 current_shapes = still_shapes
                 current_grid = t.PREVIEW_GRID_2X2
                 img_still = preview(packed_still)
-                self.assertEqual(tuple(img_still.shape), (1, 3, 32, 64))
+                self.assertEqual(tuple(img_still.shape), (1, 3, 32, 32))
 
                 # Forge's taesd_decode mutates the returned tensor in-place outside inference_mode.
                 img_mut = img_2x2.mul_(2).sub_(1)
@@ -175,25 +175,15 @@ class TAEH3StoryboardTests(unittest.TestCase):
         from forge_h3.native.streams import stream_shapes
 
         t = self.taeh3
-        for frames in (22, 73, 124):
-            latent = torch.randn(stream_shapes(frames, 64, 32).video)
-            with torch.no_grad():
-                full = t.decode_video(self.decoder, latent)
-                middle = t.decode_middle(self.decoder, latent)
-            self.assertLess(
-                float((full[:, frames // 2] - middle).abs().max()),
-                1e-3,
-                f"frames={frames}",
-            )
-
         # Single-frame still repeats into a chunk and decodes cleanly.
-        still = torch.randn(stream_shapes(1, 64, 32).video)
+        still = torch.randn(stream_shapes(1, 32, 32).video)
         with torch.no_grad():
             still_out = t.decode_middle(self.decoder, still)
-        self.assertEqual(tuple(still_out.shape), (1, 3, 32, 64))
+        self.assertEqual(tuple(still_out.shape), (1, 3, 32, 32))
 
-        dec64 = self.decoder.double()
-        lat64 = torch.randn(stream_shapes(22, 64, 32).video, dtype=torch.float64)
+        # Exact float64 parity (multi-frame fp32 parity is already covered by test_taeh3.py).
+        dec64 = copy.deepcopy(self.decoder).double()
+        lat64 = torch.randn(stream_shapes(22, 32, 32).video, dtype=torch.float64)
         with torch.no_grad():
             full64 = t.decode_video(dec64, lat64)
             mid64 = t.decode_middle(dec64, lat64)

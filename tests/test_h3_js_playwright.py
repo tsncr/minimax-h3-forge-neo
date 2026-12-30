@@ -13,10 +13,14 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import pytest
+
 try:
     from playwright.sync_api import sync_playwright
 except ImportError:
     sync_playwright = None
+
+pytestmark = pytest.mark.slow
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JS_DIR = REPO_ROOT / "javascript"

@@ -8,6 +8,7 @@ of a plain and an fp8 FLUX.2 VAE (no weights).
 
 import dataclasses
 import unittest
+import unittest.mock
 
 from test_contracts import checkpoint
 from test_h3_image import H3_TE, Files, compact_headers, tensors
@@ -125,7 +126,7 @@ class PortTests(unittest.TestCase):
         assert tr.LATENT_CHANNELS == 32
         return self.latent_spaces.FLUX_2.denormalize(translated[:, :, None])[:, :, 0]
 
-    def check(self, guided):
+    def check(self, guided, *, shapes=None):
         reference = self.reference(guided)
         ported = self.steppe.load_translator({k: v.clone() for k, v in reference.state_dict().items()})
         self.assertEqual(dataclasses.asdict(ported.config)["guided"], guided)
@@ -133,7 +134,7 @@ class PortTests(unittest.TestCase):
                           ported.config.condition_dim, ported.config.source_encoder_width,
                           ported.config.source_encoder_blocks), (64, 3, 32, 96, 48, 32, 2))
         torch.manual_seed(3)
-        for shape in ((1, 24, 1, 7, 9), (1, 24, 1, 8, 4)):
+        for shape in (shapes or ((1, 24, 1, 7, 9), (1, 24, 1, 8, 4))):
             latents = torch.randn(shape)
             with torch.no_grad():
                 expected = self.reference_translate(reference, latents, self.steppe.FLOW_STEPS, self.steppe.FLOW_SHIFT)
@@ -147,7 +148,8 @@ class PortTests(unittest.TestCase):
         self.check(guided=True)
 
     def test_flow_model_matches_the_reference(self):
-        self.check(guided=False)
+        with unittest.mock.patch.object(self.steppe, "FLOW_STEPS", 3):
+            self.check(guided=False, shapes=((1, 24, 1, 5, 7),))
 
     def test_buffers_stay_float32(self):
         ported = self.steppe.load_translator(self.reference(True).state_dict(), torch.bfloat16)

@@ -375,6 +375,23 @@ class EngineTests(unittest.TestCase):
             self.engine(torch.nn.Module(), None)
 
 
+_PH3_VAE_CACHE = None
+
+
+def _cached_ph3_vae():
+    global _PH3_VAE_CACHE
+    if _PH3_VAE_CACHE is None:
+        from forge_h3.native.ph3 import PH3ImageVAE
+
+        torch.manual_seed(0)
+        vae = PH3ImageVAE(num_layers=1, ch=32)
+        with torch.no_grad():
+            for p in vae.parameters():
+                torch.nn.init.normal_(p, std=0.02)
+        _PH3_VAE_CACHE = vae.requires_grad_(False)
+    return _PH3_VAE_CACHE
+
+
 @unittest.skipIf(torch is None, "needs torch and comfy-kitchen")
 class PH3FlowTests(unittest.TestCase):
     """A P-H3-Image still through Forge's order (see test_flow), with the real engine, VAE and DiT at toy sizes."""
@@ -401,16 +418,12 @@ class PH3FlowTests(unittest.TestCase):
         from test_native import tiny_dit
 
         from forge_h3.native.engine import MiniMaxH3Engine
-        from forge_h3.native.ph3 import PH3ImageVAE
+        vae = _cached_ph3_vae()
         torch.manual_seed(0)
-        vae = PH3ImageVAE(num_layers=1, ch=32)
-        with torch.no_grad():
-            for p in vae.parameters():
-                torch.nn.init.normal_(p, std=0.02)
         engine = object.__new__(MiniMaxH3Engine)
         engine.forge_objects = types.SimpleNamespace(
             vae=types.SimpleNamespace(patcher=None, device="cpu", vae_dtype=torch.float32,
-                                      first_stage_model=vae.requires_grad_(False)),
+                                      first_stage_model=vae),
             unet=FakeUnetPatcher(types.SimpleNamespace(
                 diffusion_model=tiny_dit(17), predictor=types.SimpleNamespace(percent_to_sigma=lambda percent: 1.0 - percent),
                 memory_required=forge_memory_estimate)),
