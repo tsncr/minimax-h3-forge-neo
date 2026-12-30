@@ -517,7 +517,7 @@ def _split_portable_parts(raw: str) -> tuple[bool, list[str]]:
 
 
 def _clip_base_stem(stem: str) -> str:
-    """Strip trailing H3 export modifiers (-upscaled, -stitched) matching forge_h3/video_save.py."""
+    """Strip trailing H3 export modifiers (-upscaled, -stitched, -loop) matching forge_h3/video_save.py."""
     cur = stem
     while True:
         lower = cur.lower()
@@ -525,6 +525,8 @@ def _clip_base_stem(stem: str) -> str:
             cur = cur[: -len("-upscaled")]
         elif lower.endswith("-stitched"):
             cur = cur[: -len("-stitched")]
+        elif lower.endswith("-loop"):
+            cur = cur[: -len("-loop")]
         else:
             return cur
 
@@ -614,9 +616,12 @@ def resolve_companion_mp4(
     for variant in (
         base_stem,
         f"{base_stem}-stitched",
+        f"{base_stem}-loop",
         f"{base_stem}-upscaled",
         f"{base_stem}-stitched-upscaled",
         f"{base_stem}-upscaled-stitched",
+        f"{base_stem}-loop-upscaled",
+        f"{base_stem}-upscaled-loop",
     ):
         if variant and variant not in candidate_stems:
             candidate_stems.append(variant)
@@ -773,9 +778,12 @@ def _resolve_sidecar_companion_with_priority(
     for variant in (
         base_stem,
         f"{base_stem}-stitched",
+        f"{base_stem}-loop",
         f"{base_stem}-upscaled",
         f"{base_stem}-stitched-upscaled",
         f"{base_stem}-upscaled-stitched",
+        f"{base_stem}-loop-upscaled",
+        f"{base_stem}-upscaled-loop",
     ):
         if not variant or variant == stem:
             continue

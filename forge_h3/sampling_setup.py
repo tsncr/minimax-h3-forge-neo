@@ -123,6 +123,20 @@ def _apply_bridge_bg_lock(p, engine, job, continuation) -> None:
     p.extra_generation_params[spot_repair.INFOTEXT] = spot_repair.job_summary(job)
 
 
+def select_end_overlap_pin_guides(continuation, guides):
+    """Return `(start_guide, end_guide, remaining_guides)` for end-overlap pinning (loop, backward, bridge)."""
+    if continuation is None or guides is None:
+        return None, None, guides
+    is_latent_loop = bool(getattr(continuation, "is_loop", False) and getattr(continuation, "continue_from", ""))
+    if is_latent_loop and isinstance(guides, list) and len(guides) == 2:
+        return guides[0], guides[1], None
+    if getattr(continuation, "is_backward", False) and isinstance(guides, dict):
+        return None, guides, None
+    if getattr(continuation, "is_bridge", False) and isinstance(guides, list) and len(guides) == 2:
+        return None, guides[1], [guides[0]]
+    return None, None, guides
+
+
 def apply_end_overlap_pin(p, engine, continuation, end_guide, *, start_guide=None) -> bool:
     """Pin an End latent's overlap into [-ov_lat:] (and optional Start overlap into [:ov_lat]).
 

@@ -197,6 +197,29 @@ def build_feathered_prefix_mask(video_latent: torch.Tensor, pin_prefix: int) -> 
     return mask
 
 
+def build_refine_pin_mask(
+    video_latent: torch.Tensor,
+    pinned_prefix_lat: int = 0,
+    pinned_suffix_lat: int = 0,
+) -> torch.Tensor | None:
+    """Build a `[1, 1, T, H, W]` float32 mask pinning prefix (feathered) and/or suffix (hard) latent frames."""
+    lat_t = int(video_latent.shape[2])
+    pre = max(0, int(pinned_prefix_lat or 0))
+    suf = max(0, int(pinned_suffix_lat or 0))
+    if pre >= lat_t or suf >= lat_t or pre + suf >= lat_t:
+        return None
+    if pre <= 0 and suf <= 0:
+        return None
+    mask = build_feathered_prefix_mask(video_latent, pre) if pre > 0 else torch.ones_like(
+        video_latent[:, :1], dtype=torch.float32
+    )
+    if mask is None:
+        mask = torch.ones_like(video_latent[:, :1], dtype=torch.float32)
+    if suf > 0:
+        mask[:, :, -suf:] = 0.0
+    return mask
+
+
 def _run_single_stage2_refine(
     p,
     engine,
@@ -224,6 +247,7 @@ def _run_single_stage2_refine(
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
     pinned_prefix_lat: int = 0,
+    pinned_suffix_lat: int = 0,
     init_noise_video: torch.Tensor | None = None,
 ):
     """Run one Stage-2 Euler refine pass on an upscaled video latent (shared by 2-Stage & From latent)."""
@@ -253,7 +277,8 @@ def _run_single_stage2_refine(
 
         audio_scaled = _prepare_refine_audio(engine, win_audio, upscaled_video.dtype, settings.keep_audio)
         pin_prefix = int(pinned_prefix_lat or 0)
-        video_mask = build_feathered_prefix_mask(upscaled_video, pin_prefix)
+        pin_suffix = int(pinned_suffix_lat or 0)
+        video_mask = build_refine_pin_mask(upscaled_video, pin_prefix, pin_suffix)
 
         pdd_heads = engine.pdd_heads() if hasattr(engine, "pdd_heads") else 1
         sigmas = build_stage2_sigmas(
@@ -271,7 +296,12 @@ def _run_single_stage2_refine(
         else:
             prefix = "[MiniMax H3] 2-Stage refine:"
         audio_tag = " (audio pinned)" if (settings.keep_audio and getattr(engine.generation, "pinned_audio", None) is not None) else ""
-        pin_tag = f" (prefix {pin_prefix} lat pinned)" if video_mask is not None else ""
+        pin_parts = []
+        if pin_prefix > 0:
+            pin_parts.append(f"prefix {pin_prefix} lat")
+        if pin_suffix > 0:
+            pin_parts.append(f"suffix {pin_suffix} lat")
+        pin_tag = f" ({' + '.join(pin_parts)} pinned)" if (video_mask is not None and pin_parts) else ""
         log_line = (
             f"{prefix} {s2_steps} Euler steps at {final_w}x{final_h}, "
             f"sigmas {', '.join(f'{s:.4g}' for s in sigmas)}{audio_tag}{pin_tag}"
@@ -345,6 +375,7 @@ def _refine_video_chunked(
     evict_lora_on_end: bool = True,
     unet_holder: list | None = None,
     pinned_prefix_lat: int = 0,
+    pinned_suffix_lat: int = 0,
     init_noise_video: torch.Tensor | None = None,
 ):
     """Run `_run_single_stage2_refine`, auto-chunking when a dilated clip exceeds MAX_REFINE_VIDEO_TOKENS."""
@@ -372,6 +403,7 @@ def _refine_video_chunked(
             evict_lora_on_end=evict_lora_on_end,
             unet_holder=unet_holder,
             pinned_prefix_lat=pinned_prefix_lat,
+            pinned_suffix_lat=pinned_suffix_lat,
             init_noise_video=init_noise_video,
         )
     chunks = _chunk_latent_span(0, lat_t, max_lat, extend.DEFAULT_OVERLAP_FRAMES, seed=seed)
@@ -410,6 +442,11 @@ def _refine_video_chunked(
                     sv = sv.clone()
                     sv[:, :, :ch_ov_lat] = acc_v[:, :, -ch_ov_lat:].to(device=sv.device, dtype=sv.dtype)
                     ch_pin = ch_ov_lat
+            ch_suf = (
+                int(pinned_suffix_lat or 0)
+                if (idx == len(chunks) - 1 and 0 < int(pinned_suffix_lat or 0) < int(sv.shape[2]) - ch_pin)
+                else 0
+            )
             engine.guide_latents = saved_guide if (idx == 0 and ch_pin == 0) else None
             sa = slice_source_audio_latent(win_audio, ch.start_lat, ch.frames) if win_audio is not None else None
             chunk_holder: list = []
@@ -428,6 +465,7 @@ def _refine_video_chunked(
                 evict_lora_on_end=(evict_lora_on_end if idx == len(chunks) - 1 else False),
                 unet_holder=chunk_holder,
                 pinned_prefix_lat=ch_pin,
+                pinned_suffix_lat=ch_suf,
                 init_noise_video=ch_noise,
             )
             if chunk_holder and cur_patched is not None:
@@ -616,9 +654,57 @@ def make_stage2_hook(
             else orig_draft_audio
         )
         saved_guide = engine.guide_latents
+        stage2_prefix_lat = 0
+        stage2_suffix_lat = 0
+        stage2_guide = saved_guide
+        continuation = state.continuation.settings if state is not None else None
+        if (
+            holds is None
+            and continuation is not None
+            and (
+                getattr(continuation, "pin_end_overlap", False)
+                or (getattr(continuation, "is_loop", False) and getattr(continuation, "continue_from", ""))
+            )
+            and saved_state.get("guide_latents") is not None
+        ):
+            from .sampling_setup import select_end_overlap_pin_guides
+
+            s_guide, e_guide, rem_guides = select_end_overlap_pin_guides(continuation, saved_state["guide_latents"])
+            e_v = e_guide.get("latent") if isinstance(e_guide, dict) else None
+            s_v = s_guide.get("latent") if isinstance(s_guide, dict) else None
+            tgt_t = int(upscaled_video.shape[2])
+            s_ov = int(s_v.shape[2]) if (s_v is not None and s_v.shape[3:] == upscaled_video.shape[3:]) else 0
+            e_ov = int(e_v.shape[2]) if (e_v is not None and e_v.shape[3:] == upscaled_video.shape[3:]) else 0
+            if e_ov > 0 and s_ov + e_ov < tgt_t:
+                upscaled_video = upscaled_video.clone()
+                upscaled_video[:, :, -e_ov:] = e_v.to(device=upscaled_video.device, dtype=upscaled_video.dtype)
+                stage2_suffix_lat = e_ov
+                if s_ov > 0 and s_v is not None:
+                    upscaled_video[:, :, :s_ov] = s_v.to(device=upscaled_video.device, dtype=upscaled_video.dtype)
+                    stage2_prefix_lat = s_ov
+                stage2_guide = rem_guides
+                if refine_audio is not None and refine_audio.numel():
+                    e_a = e_guide.get("audio_latent") if isinstance(e_guide, dict) else None
+                    s_a = s_guide.get("audio_latent") if isinstance(s_guide, dict) else None
+                    total_a = int(refine_audio.shape[-1])
+                    end_at = 0
+                    if e_a is not None or s_a is not None:
+                        refine_audio = refine_audio.clone()
+                        if e_a is not None:
+                            end_at = min(int(e_a.shape[-1]), max(0, total_a - 1))
+                            if end_at > 0:
+                                refine_audio[..., -end_at:] = e_a[..., :end_at].to(
+                                    device=refine_audio.device, dtype=refine_audio.dtype
+                                )
+                        if s_a is not None:
+                            max_start_at = max(0, total_a - end_at - 1)
+                            start_at = min(int(s_a.shape[-1]), max_start_at)
+                            if start_at > 0:
+                                refine_audio[..., :start_at] = s_a[..., -start_at:].to(
+                                    device=refine_audio.device, dtype=refine_audio.dtype
+                                )
         try:
-            if holds is not None:
-                engine.guide_latents = None
+            engine.guide_latents = None if holds is not None else stage2_guide
             with h3_progress.stage(refine_label):
                 refined = _refine_video_chunked(
                     p, engine, settings,
@@ -631,6 +717,8 @@ def make_stage2_hook(
                     reserve_low_rank_fn=reserve_low_rank_fn,
                     init_dev=stage1_samples.device, init_dtype=stage1_samples.dtype,
                     prepare_engine=True,
+                    pinned_prefix_lat=stage2_prefix_lat,
+                    pinned_suffix_lat=stage2_suffix_lat,
                 )
         finally:
             engine.guide_latents = saved_guide

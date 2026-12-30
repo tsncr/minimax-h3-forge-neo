@@ -678,7 +678,7 @@ def run_continuation_windows(
                 engine.last_frame = deferred_last if is_last else None
             vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
             vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
-            if (continuation.pin_end_overlap or continuation.is_loop) and vh_draft is None:
+            if continuation.pin_end_overlap or continuation.is_loop:
                 if is_backward:
                     win_pin_end_guide = guide_latents
                     guide_latents = None
@@ -704,6 +704,11 @@ def run_continuation_windows(
             if vh is not None and vh_draft is not None:
                 draft_w, draft_h = vh_draft
                 win_saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
+                if win_pin_end_guide is not None:
+                    if is_backward:
+                        win_saved_vh["guide_latents"] = win_pin_end_guide
+                    elif guide_latents:
+                        win_saved_vh["guide_latents"] = [guide_latents[0], win_pin_end_guide]
                 shape = engine.prepare(request.frames, draft_w, draft_h, win_seed)
                 upscaler_path, regen_lora = ensure_run_state(p).video_hires.files
                 engine.stage2_hook = video_hires.make_stage2_hook(
@@ -721,7 +726,12 @@ def run_continuation_windows(
                 shape = engine.prepare(request.frames, request.width, request.height, win_seed)
             win_end_pinned = False
             if win_pin_end_guide is not None:
-                win_end_pinned = sampling_setup.apply_end_overlap_pin(p, engine, continuation, win_pin_end_guide)
+                stage1_end_guide = (
+                    video_hires.downsample_guide_latents(win_pin_end_guide, vh_draft[1] // 16, vh_draft[0] // 16)
+                    if (vh is not None and vh_draft is not None)
+                    else win_pin_end_guide
+                )
+                win_end_pinned = sampling_setup.apply_end_overlap_pin(p, engine, continuation, stage1_end_guide)
             # prepare() creates a fresh Generation object, so re-apply attention and VRAM reserve per window.
             set_sparse_attention(p)
             if reserve_video is not None:
@@ -1225,6 +1235,27 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                 if audio.shape[1] <= overlap_samples:
                     raise H3Error("Loop audio is too short to trim the trailing overlap.")
                 export_audio = audio[:, :-overlap_samples]
+            if blend > 0:
+                import numpy as np
+
+                b_v = min(blend_v, overlap_v, len(frames) - overlap_v)
+                if b_v > 0:
+                    export_frames = np.array(frames[:-overlap_v], copy=True)
+                    tail_start = len(frames) - overlap_v
+                    extend._mix_video_seam(
+                        frames[tail_start : tail_start + b_v],
+                        frames[:b_v],
+                        out=export_frames[:b_v],
+                    )
+                if audio is not None:
+                    b_samples = min(blend_samples, overlap_samples, audio.shape[1] - overlap_samples)
+                    if b_samples > 0:
+                        export_audio = np.array(audio[:, :-overlap_samples], dtype=np.float32, copy=True)
+                        tail_a_start = audio.shape[1] - overlap_samples
+                        export_audio[:, :b_samples] = extend._mix_audio_seam(
+                            audio[:, tail_a_start : tail_a_start + b_samples].astype(np.float32, copy=False),
+                            audio[:, :b_samples].astype(np.float32, copy=False),
+                        )
             output_path = export_video_fn(
                 export_frames, export_audio, output, ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw
             )
@@ -1240,28 +1271,52 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
         total_frames = export_base_frames
         stitched_prev = ""
         if continuation.stitch_previous and prev_video_path:
+            from . import media as _media
+
             loop_target = Path(output_path).with_name(Path(output_path).stem + "-loop.mp4")
             b = blend if _can_xfade(prev_total_frames, export_base_frames, blend) else 0
             if b > 0:
                 b_v = b * mult
                 b_samples = round(b / FPS * SAMPLE_RATE)
-                blend_frames = frames[overlap_v - b_v : len(frames) - overlap_v]
+                use_dual_loop_stitch = (
+                    stitch_videos_fn is _media.stitch_videos
+                    and prev_total_frames > 2 * b
+                    and export_base_frames > b
+                    and len(frames) >= len(frames) - overlap_v + b_v
+                )
+                blend_end = (len(frames) - overlap_v + b_v) if use_dual_loop_stitch else (len(frames) - overlap_v)
+                blend_frames = frames[overlap_v - b_v : blend_end]
                 blend_audio = None
                 if audio is not None:
-                    if audio.shape[1] <= overlap_samples - b_samples + overlap_samples:
+                    a_tail_trim = overlap_samples - b_samples if use_dual_loop_stitch else overlap_samples
+                    if audio.shape[1] <= overlap_samples - b_samples + a_tail_trim:
                         raise H3Error("Loop audio is too short to crossfade across the overlap seam.")
-                    blend_audio = audio[:, overlap_samples - b_samples : audio.shape[1] - overlap_samples]
+                    blend_audio = audio[:, overlap_samples - b_samples : audio.shape[1] - a_tail_trim]
                 blend_tmp = _temp_sibling(output_path, "blend")
                 try:
                     export_video_fn(
                         blend_frames, blend_audio, blend_tmp,
                         ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
                     )
-                    final_video_path = stitch_videos_fn(
-                        prev_video_path, blend_tmp, loop_target,
-                        crossfade_frames=b, first_frames=prev_total_frames,
-                        ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
-                    )
+                    if use_dual_loop_stitch:
+                        final_video_path = _media.stitch_loop_videos(
+                            prev_video_path,
+                            blend_tmp,
+                            loop_target,
+                            crossfade_frames=b,
+                            first_frames=prev_total_frames,
+                            bridge_frames=export_base_frames,
+                            ffmpeg=ffmpeg,
+                            infotext=info_text,
+                            cancelled=cancelled,
+                            **fps_kw,
+                        )
+                    else:
+                        final_video_path = stitch_videos_fn(
+                            prev_video_path, blend_tmp, loop_target,
+                            crossfade_frames=b, first_frames=prev_total_frames,
+                            ffmpeg=ffmpeg, infotext=info_text, cancelled=cancelled, **fps_kw,
+                        )
                 finally:
                     unlink_quiet(blend_tmp)
             else:

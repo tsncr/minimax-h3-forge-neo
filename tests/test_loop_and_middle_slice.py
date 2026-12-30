@@ -569,5 +569,420 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
                 self.assertEqual(loop_res[3]["value"], extend.ANCHOR_LOOP)
 
 
+class LoopFixesRegressionTests(unittest.TestCase):
+    def test_video_save_matches_loop_and_loop_upscaled_sidecars(self):
+        import sys
+
+        import forge_stubs
+
+        from forge_h3 import video_save
+
+        self.assertEqual(video_save._clip_base_stem(Path("00001-7-clip-loop.mp4")), "00001-7-clip")
+        self.assertEqual(video_save._clip_base_stem(Path("00001-7-clip-loop-upscaled.mp4")), "00001-7-clip")
+        self.assertEqual(video_save._clip_base_stem(Path("00001-7-clip-upscaled-loop.mp4")), "00001-7-clip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            t2i_dir = root / "txt2img-videos"
+            manual_dir = root / "videos"
+            t2i_dir.mkdir(parents=True)
+
+            for variant in ("00001-7-clip-loop.mp4", "00002-7-clip-loop-upscaled.mp4"):
+                base = variant.split("-loop")[0]
+                mp4 = t2i_dir / variant
+                mp4.write_bytes(b"mp4-bytes")
+                sidecar = t2i_dir / f"{base}.json"
+                sidecar.write_text("{}", encoding="utf-8")
+                cont_ckpt = t2i_dir / f"{base}{extend.SUFFIX}"
+                full_ckpt = t2i_dir / f"{base}{extend.FULL_SUFFIX}"
+                extend.save_checkpoint(
+                    cont_ckpt,
+                    torch.zeros(1, 24, 7, 4, 4),
+                    None,
+                    frames=22,
+                    width=64,
+                    height=64,
+                    seed=7,
+                    previous_video=variant,
+                    direction=extend.DIRECTION_LOOP,
+                )
+                extend.save_checkpoint(
+                    full_ckpt,
+                    torch.zeros(1, 24, 12, 4, 4),
+                    None,
+                    frames=39,
+                    width=64,
+                    height=64,
+                    seed=7,
+                    previous_video=variant,
+                    is_full=True,
+                )
+                opts = types.SimpleNamespace(
+                    outdir_samples="",
+                    outdir_videos=str(manual_dir),
+                    use_save_to_dirs_for_ui=False,
+                    directories_filename_pattern="[date]",
+                    h3_relative_paths=True,
+                )
+                fake_gr = forge_stubs.module("gradio", update=lambda **kw: {"__update__": True, **kw})
+                shared = forge_stubs.module("modules.shared", opts=opts)
+                ui_common = forge_stubs.module("modules.ui_common", plaintext_to_html=lambda t: t)
+                modules = forge_stubs.module("modules", shared=shared, ui_common=ui_common)
+                with patch.dict(
+                    sys.modules,
+                    {"gradio": fake_gr, "modules": modules, "modules.shared": shared, "modules.ui_common": ui_common},
+                ):
+                    upd, _ = video_save.save_h3_video_files(
+                        {
+                            "h3_video_path": str(mp4),
+                            "h3_saved_files": [str(mp4), str(sidecar), str(cont_ckpt), str(full_ckpt)],
+                        }
+                    )
+                saved_names = sorted(Path(p).name for p in upd["value"])
+                stem = Path(variant).stem
+                self.assertEqual(
+                    saved_names,
+                    sorted(
+                        [
+                            f"{stem}.mp4",
+                            f"{stem}.json",
+                            f"{stem}{extend.SUFFIX}",
+                            f"{stem}{extend.FULL_SUFFIX}",
+                        ]
+                    ),
+                )
+
+    def test_orphan_reaper_recognizes_loop_variants(self):
+        import importlib.util
+        import sys
+
+        reaper_path = Path(__file__).resolve().parents[1] / "tools" / "h3_orphan_reaper.py"
+        spec = importlib.util.spec_from_file_location("_test_h3_orphan_reaper", reaper_path)
+        reaper = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules[spec.name] = reaper
+        try:
+            spec.loader.exec_module(reaper)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        self.assertEqual(reaper._clip_base_stem("00001-7-clip-loop"), "00001-7-clip")
+        self.assertEqual(reaper._clip_base_stem("00001-7-clip-loop-upscaled"), "00001-7-clip")
+        self.assertEqual(reaper._clip_base_stem("00001-7-clip-upscaled-loop"), "00001-7-clip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp).resolve()
+            ckpt = out_dir / f"00001-7-clip{extend.SUFFIX}"
+            ckpt.write_bytes(b"ckpt")
+            for name in ("00001-7-clip-loop.mp4", "00001-7-clip-loop-upscaled.mp4"):
+                mp4 = out_dir / name
+                mp4.write_bytes(b"mp4")
+                found = reaper.resolve_companion_mp4(ckpt, "", [out_dir])
+                self.assertEqual(found, mp4)
+                found2, prio = reaper._resolve_sidecar_companion_with_priority(ckpt, "", "", [out_dir])
+                self.assertEqual(found2, mp4)
+                self.assertEqual(prio, 2)
+                mp4.unlink()
+
+    def test_short_slice_loop_wrap_around_crossfade(self):
+        n_total = 90
+        ov = 22
+        blend = 6
+        frames = np.full((n_total, 8, 8, 3), 100, dtype=np.uint8)
+        frames[:blend] = 200  # head
+        frames[n_total - ov : n_total - ov + blend] = 50  # trailing overlap head
+        n_samp = round(n_total / FPS * SAMPLE_RATE)
+        audio = np.full((2, n_samp), 0.25, dtype=np.float32)
+        ov_samp = extend.overlap_audio_samples(ov)
+        b_samp = round(blend / FPS * SAMPLE_RATE)
+        audio[:, :b_samp] = 0.8
+        audio[:, n_samp - ov_samp : n_samp - ov_samp + b_samp] = -0.4
+
+        def _fake_export(f, a, dst, **_kw):
+            return str(dst)
+
+        # With crossfade=6: tail overlap head (50) blends into head (200) -> monotonic ramp in [50, 200]
+        cont_fade = extend.ContinuationSettings(
+            direction=extend.DIRECTION_LOOP,
+            continue_from="slice.h3cont.safetensors",
+            overlap_frames=ov,
+            crossfade_frames=blend,
+            stitch_previous=True,
+        )
+        proc = types.SimpleNamespace(comments="")
+        _, _, exp_f, exp_a, total_f, _ = continuation_runner.export_and_stitch_continuation(
+            Path("/tmp/loop.mp4"),
+            frames,
+            audio,
+            cont_fade,
+            "",
+            ov,
+            "",
+            lambda: False,
+            proc,
+            bridge_completed=True,
+            ffmpeg="ffmpeg",
+            export_video_fn=_fake_export,
+            stitch_videos_fn=lambda *_a, **_kw: "bad.mp4",
+            source_frames=ov,
+        )
+        self.assertEqual(total_f, n_total - ov)
+        self.assertEqual(len(exp_f), n_total - ov)
+        self.assertEqual(exp_a.shape[1], n_samp - ov_samp)
+        head_means = [float(exp_f[i].mean()) for i in range(blend)]
+        self.assertTrue(all(50.0 < m < 200.0 for m in head_means))
+        self.assertEqual(head_means, sorted(head_means))
+        self.assertAlmostEqual(float(exp_f[blend].mean()), 100.0)
+        # Audio equal-power crossfade moves smoothly from -0.4 toward +0.8
+        self.assertLess(float(exp_a[:, 0].mean()), float(exp_a[:, b_samp - 1].mean()))
+        self.assertAlmostEqual(float(exp_a[:, b_samp].mean()), 0.25, places=4)
+
+        # With crossfade=0: hard cut preserved
+        cont_hard = extend.ContinuationSettings(
+            direction=extend.DIRECTION_LOOP,
+            continue_from="slice.h3cont.safetensors",
+            overlap_frames=ov,
+            crossfade_frames=0,
+            stitch_previous=True,
+        )
+        _, _, hard_f, hard_a, hard_total, _ = continuation_runner.export_and_stitch_continuation(
+            Path("/tmp/loop_hard.mp4"),
+            frames,
+            audio,
+            cont_hard,
+            "",
+            ov,
+            "",
+            lambda: False,
+            types.SimpleNamespace(comments=""),
+            bridge_completed=True,
+            ffmpeg="ffmpeg",
+            export_video_fn=_fake_export,
+            stitch_videos_fn=lambda *_a, **_kw: "bad.mp4",
+            source_frames=ov,
+        )
+        self.assertEqual(hard_total, n_total - ov)
+        self.assertAlmostEqual(float(hard_f[0].mean()), 200.0)
+        self.assertAlmostEqual(float(hard_a[:, 0].mean()), 0.8, places=4)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
+    def test_stitch_loop_videos_real_ffmpeg_audio_and_silent(self):
+        import json
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_frames, m_frames, b = 90, 46, 6
+            s_frames = np.full((p_frames, 64, 64, 3), 200, dtype=np.uint8)
+            b_frames = np.full((b + m_frames + b, 64, 64, 3), 50, dtype=np.uint8)
+            s_audio = np.full((2, round(p_frames / FPS * SAMPLE_RATE)), 0.1, dtype=np.float32)
+            b_audio = np.full((2, round((b + m_frames + b) / FPS * SAMPLE_RATE)), 0.5, dtype=np.float32)
+
+            s_path = root / "s.mp4"
+            b_path = root / "b.mp4"
+            out_path = root / "loop.mp4"
+            media.export_video(s_frames, s_audio, s_path, fps=FPS)
+            media.export_video(b_frames, b_audio, b_path, fps=FPS)
+            media.stitch_loop_videos(
+                s_path, b_path, out_path, crossfade_frames=b, first_frames=p_frames, bridge_frames=m_frames, fps=FPS
+            )
+            info = json.loads(
+                subprocess.check_output(
+                    [shutil.which("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(out_path)]
+                )
+            )
+            v_stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+            a_stream = next(s for s in info["streams"] if s["codec_type"] == "audio")
+            self.assertEqual(int(v_stream["nb_read_frames"]), p_frames + m_frames)
+            self.assertAlmostEqual(float(a_stream["duration"]), float(v_stream["duration"]), delta=0.05)
+
+            raw = subprocess.check_output(
+                [shutil.which("ffmpeg"), "-v", "error", "-i", str(out_path), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+            )
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 64, 64, 3)
+            self.assertEqual(len(arr), p_frames + m_frames)
+            # Wrap-around seam at frames 0..b-1 blends bridge tail (50) -> source head (200)
+            wrap_means = [float(arr[i].mean()) for i in range(b)]
+            self.assertEqual(wrap_means, sorted(wrap_means))
+            self.assertTrue(50.0 < wrap_means[0] < wrap_means[-1] < 200.0)
+            # Seam 1 at frames P-b..P-1 blends source tail (200) -> bridge head (50) (FFmpeg xfade starts at t=0 -> 200)
+            seam1_means = [float(arr[p_frames - b + i].mean()) for i in range(b)]
+            self.assertEqual(seam1_means, sorted(seam1_means, reverse=True))
+            self.assertTrue(50.0 < seam1_means[-1] < seam1_means[0] <= 200.0)
+            self.assertAlmostEqual(float(arr[p_frames].mean()), 50.0, delta=2.0)
+
+            # Silent variant
+            s_sil = root / "s_sil.mp4"
+            b_sil = root / "b_sil.mp4"
+            out_sil = root / "loop_sil.mp4"
+            media.export_video(s_frames, None, s_sil, fps=FPS)
+            media.export_video(b_frames, None, b_sil, fps=FPS)
+            media.stitch_loop_videos(
+                s_sil, b_sil, out_sil, crossfade_frames=b, first_frames=p_frames, bridge_frames=m_frames, fps=FPS
+            )
+            info_sil = json.loads(
+                subprocess.check_output(
+                    [shutil.which("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(out_sil)]
+                )
+            )
+            self.assertEqual(len(info_sil["streams"]), 1)
+            self.assertEqual(int(info_sil["streams"][0]["nb_read_frames"]), p_frames + m_frames)
+
+    def test_two_stage_loop_pins_stage1_and_stage2(self):
+        import sys
+
+        from forge_h3 import integration, video_hires, video_hires_refine
+        from forge_h3.contracts import GenerationRequest
+
+        # 1. build_refine_pin_mask pins prefix (feathered) and suffix (hard)
+        lat = torch.zeros(1, 24, 27, 4, 4)
+        mask = video_hires_refine.build_refine_pin_mask(lat, pinned_prefix_lat=7, pinned_suffix_lat=7)
+        self.assertIsNotNone(mask)
+        self.assertEqual(float(mask[:, :, :4].abs().max()), 0.0)
+        self.assertTrue(0.0 < float(mask[:, :, 4].mean()) < 1.0)
+        self.assertEqual(float(mask[:, :, 7:-7].min()), 1.0)
+        self.assertEqual(float(mask[:, :, -7:].abs().max()), 0.0)
+        self.assertIsNone(video_hires_refine.build_refine_pin_mask(lat, 0, 0))
+        self.assertIsNone(video_hires_refine.build_refine_pin_mask(lat, 15, 15))
+
+        # 2. integration.before_sampling pins draft start+end overlaps for 2-Stage Loop
+        cont = extend.ContinuationSettings(
+            direction=extend.DIRECTION_LOOP, continue_from="loop.h3cont.safetensors", overlap_frames=22
+        )
+        start_g = {"resolved_frame_index": 0, "latent": torch.full((1, 24, 7, 8, 8), 2.0)}
+        end_g = {"resolved_frame_index": 68, "latent": torch.full((1, 24, 7, 8, 8), -3.0)}
+        vh = video_hires.VideoHiresSettings(scale=video_hires.SCALE_HALF, steps=2, strength=0.5)
+        state = H3RunState()
+        req = GenerationRequest(width=128, height=128, frames=90, mode="fl2va", include_audio=False)
+        state.request = req
+        state.continuation.settings = cont
+        state.continuation.tail = [start_g, end_g]
+        state.video_hires.settings = vh
+        state.video_hires.draft_size = (64, 64)
+        state.video_hires.files = ("upscaler.safetensors", None)
+
+        class _FakeShapes:
+            def __init__(self, video, audio):
+                self.video = video
+                self.audio = audio
+
+            def unpack(self, packed):
+                return packed.reshape(self.video), torch.zeros(self.audio, dtype=packed.dtype)
+
+            def pack(self, v, _a):
+                return v.reshape(1, 1, -1)
+
+        class _FakeGen:
+            def __init__(self, frames, width, height):
+                self.shapes = _FakeShapes(
+                    video=(1, 24, 27, height // 16, width // 16),
+                    audio=(1, 32, 2, 0),
+                )
+                self.pinned_video = None
+                self.video_denoise_mask = None
+                self.pinned_audio = None
+                self.audio_denoise_mask = None
+                self.audio_scale = 1.0
+
+        class _FakeEngine:
+            def __init__(self):
+                self.first_frame = None
+                self.last_frame = None
+                self.references = []
+                self.guide_latents = [start_g, end_g]
+                self.generation = None
+                self.stage2_hook = None
+                self.forge_objects = types.SimpleNamespace(unet=object())
+
+            def set_guide_latents(self, g):
+                self.guide_latents = g
+
+            def set_output_size(self, _size):
+                pass
+
+            def prepare(self, frames, width, height, _seed):
+                self.generation = _FakeGen(frames, width, height)
+                return (1, 1, 27 * 24 * (height // 16) * (width // 16))
+
+        class _FakeRNG:
+            def __init__(self, shape, *_a, **_kw):
+                self.shape = shape
+
+            def next(self):
+                return torch.zeros(self.shape)
+
+        engine = _FakeEngine()
+        p = types.SimpleNamespace(
+            sd_model=engine,
+            seeds=[7],
+            subseeds=[0],
+            subseed_strength=0.0,
+            seed_resize_from_h=-1,
+            seed_resize_from_w=-1,
+            width=128,
+            height=128,
+            h3_state=state,
+            sampler=None,
+        )
+        fake_rng = types.SimpleNamespace(ImageRNG=_FakeRNG)
+        fake_modules = types.SimpleNamespace(rng=fake_rng)
+        fake_patches = types.SimpleNamespace(begin_sampling=lambda: None)
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "modules": fake_modules,
+                    "modules.rng": fake_rng,
+                    "forge_h3.native.patches": fake_patches,
+                },
+            ),
+            patch.object(integration.spot_repair, "courtesy_offload_sam3", lambda: None),
+            patch.object(integration, "_set_sparse_attention", lambda _p: None),
+            patch.object(integration, "_add_control", lambda _p: None),
+            patch.object(integration, "_reserve_low_rank", lambda _p: None),
+            patch.object(integration, "_reserve_video", lambda _p: None),
+            patch.object(integration, "_use_pdmd", lambda _p, _r: None),
+            patch.object(integration, "_use_pi_h3", lambda _p, _r: None),
+            patch.object(integration, "_use_better_sound", lambda _p, _r: None),
+            patch.object(integration, "_note_pdd", lambda _p: None),
+            patch.object(integration, "_is_from_latent_decoupled_eligible", lambda *_a: False),
+            patch.object(integration, "_configure_run_progress", lambda *_a: None),
+            patch.object(integration, "_capture_continuation_sample", lambda _p: None),
+        ):
+            integration.before_sampling(p, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
+
+        self.assertTrue(state.continuation.end_overlap_pinned)
+        self.assertIsNone(engine.guide_latents)
+        self.assertIsNotNone(engine.generation.pinned_video)
+        self.assertEqual(tuple(engine.generation.pinned_video.shape), (1, 24, 27, 4, 4))
+        self.assertTrue(torch.allclose(engine.generation.pinned_video[:, :, :7], torch.full((1, 24, 7, 4, 4), 2.0)))
+        self.assertTrue(torch.allclose(engine.generation.pinned_video[:, :, -7:], torch.full((1, 24, 7, 4, 4), -3.0)))
+        self.assertEqual(float(engine.generation.video_denoise_mask[:, :, :7].abs().max()), 0.0)
+        self.assertEqual(float(engine.generation.video_denoise_mask[:, :, -7:].abs().max()), 0.0)
+        self.assertIsNotNone(engine.stage2_hook)
+
+        # 3. Stage 2 hook stamps full-res start+end overlap latents and passes prefix/suffix pin lengths
+        seen_refine = {}
+
+        def _fake_refine(*_a, **kw):
+            seen_refine.update(kw)
+            return torch.zeros((1, 1, 27 * 24 * 8 * 8))
+
+        state.captured_sample_call = {"args": (), "kwargs": {"cond": None, "uncond": None, "image_conditioning": None}}
+        with (
+            patch.object(continuation_runner, "is_interrupted", lambda: False),
+            patch.object(video_hires_refine, "_upscale_or_copy", lambda x, *_a: torch.zeros(1, 24, x.shape[2], 8, 8)),
+            patch.object(video_hires_refine, "_refine_video_chunked", side_effect=_fake_refine),
+            patch.object(video_hires_refine, "_apply_desmear_if_active", lambda v, *_a, **_kw: (v, None)),
+        ):
+            engine.stage2_hook(engine, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
+
+        self.assertEqual(seen_refine["pinned_prefix_lat"], 7)
+        self.assertEqual(seen_refine["pinned_suffix_lat"], 7)
+        self.assertTrue(torch.allclose(seen_refine["upscaled_video"][:, :, :7], start_g["latent"]))
+        self.assertTrue(torch.allclose(seen_refine["upscaled_video"][:, :, -7:], end_g["latent"]))
+        self.assertEqual(float(seen_refine["upscaled_video"][:, :, 7:-7].abs().max()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -919,6 +919,108 @@ def stitch_three_videos(
     return str(target)
 
 
+def stitch_loop_videos(
+    first_path,
+    second_path,
+    output,
+    *,
+    crossfade_frames: int = 0,
+    first_frames: int | None = None,
+    bridge_frames: int | None = None,
+    ffmpeg: str = "",
+    infotext: str = "",
+    cancelled=lambda: False,
+    fps: int = FPS,
+) -> str:
+    """Stitch a source clip (`P` frames) and extended bridge (`b + M + b` frames) with dual-seam crossfade."""
+    out_fps = max(1, int(fps or FPS))
+    mult = max(1, out_fps // FPS)
+    b = max(0, int(crossfade_frames))
+    first = Path(first_path).resolve()
+    second = Path(second_path).resolve()
+    if not first.is_file() or not second.is_file():
+        raise H3Error("Both video segments must exist to stitch a loop video.")
+    executable = find_ffmpeg(ffmpeg)
+    first_info = probe_video(first, executable)
+    second_info = probe_video(second, executable)
+    if first_info.has_audio != second_info.has_audio:
+        raise H3Error("Cannot stitch a video with audio to a silent video segment.")
+    both_audio = first_info.has_audio and second_info.has_audio
+
+    p_frames = int(first_frames) if (first_frames and first_frames > 0) else round(first_info.seconds * FPS)
+    m_frames = (
+        int(bridge_frames)
+        if (bridge_frames and bridge_frames > 0)
+        else max(0, round(second_info.seconds * FPS) - 2 * b)
+    )
+    if b <= 0 or p_frames <= 2 * b or m_frames <= b:
+        return stitch_videos(
+            first_path,
+            second_path,
+            output,
+            crossfade_frames=0,
+            first_frames=first_frames,
+            ffmpeg=ffmpeg,
+            infotext=infotext,
+            cancelled=cancelled,
+            fps=out_fps,
+        )
+
+    target = Path(output).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    max_w = max(first_info.width, second_info.width)
+    max_h = max(first_info.height, second_info.height)
+    encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
+
+    b_out = b * mult
+    p_out = p_frames * mult
+    m_out = m_frames * mult
+    fade = b / float(FPS)
+    s_dur = p_frames / float(FPS)
+    b_main_end = (b + m_frames) / float(FPS)
+    offset1 = max(0.0, s_dur - fade)
+
+    v_graph = (
+        f"[0:v]fps={out_fps},settb=AVTB,trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS[s_head];"
+        f"[1:v]fps={out_fps},settb=AVTB,trim=start_frame={b_out}:end_frame={p_out},setpts=PTS-STARTPTS[s_rest];"
+        f"[2:v]fps={out_fps},settb=AVTB,trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS[b_main];"
+        f"[3:v]fps={out_fps},settb=AVTB,trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS[b_tail];"
+        f"[b_tail][s_head]blend=all_expr='A*(1-min(max((T*{out_fps}+1)/{b_out + 1},0),1))+B*min(max((T*{out_fps}+1)/{b_out + 1},0),1)'[loop_head];"
+        f"[loop_head][s_rest]concat=n=2:v=1:a=0,settb=AVTB[s_wrap];"
+        f"[s_wrap][b_main]xfade=transition=fade:duration={fade:.6f}:offset={offset1:.6f}[v]"
+    )
+    if both_audio:
+        a_graph = (
+            f"[0:a]atrim=start=0:end={fade:.6f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade:.6f}[a_head_f];"
+            f"[1:a]atrim=start={fade:.6f}:end={s_dur:.6f},asetpts=PTS-STARTPTS[a_rest];"
+            f"[2:a]atrim=start=0:end={b_main_end:.6f},asetpts=PTS-STARTPTS[ab_main];"
+            f"[3:a]atrim=start={b_main_end:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={fade:.6f}[ab_tail_f];"
+            f"[a_head_f][ab_tail_f]amix=inputs=2:duration=first:normalize=0[a_loop_head];"
+            f"[a_loop_head][a_rest]concat=n=2:v=0:a=1[a_wrap];"
+            f"[a_wrap][ab_main]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
+        )
+        filter_graph = f"{v_graph};{a_graph}"
+        maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        filter_graph = v_graph
+        maps = ["-map", "[v]", "-an"]
+
+    with _scratch_folder(target.parent, ".h3-stitch-") as scratch:
+        encoded = scratch / "stitched.mp4"
+        command = [
+            executable, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(first), "-i", str(first), "-i", str(second), "-i", str(second),
+            "-filter_complex", filter_graph, *maps,
+            *encoder_args, "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-metadata", "comment=" + infotext, str(encoded),
+        ]
+        _run_stitch_command(command, encoded, cancelled=cancelled)
+        if cancelled():
+            raise GenerationCancelled("H3 stitch cancelled.")
+        os.replace(encoded, target)
+    return str(target)
+
+
 def trim_video(src_path, dst_path, keep_frames: int, *, ffmpeg: str = "") -> Path:
     """Trim an MP4 cleanly to the first `keep_frames` (on the 24 fps H3 grid, scaled for 48 fps sources)."""
     keep = int(keep_frames)

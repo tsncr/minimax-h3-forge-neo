@@ -960,7 +960,25 @@ def before_sampling(p, noise):
     elif vh is not None and vh_draft is not None and request.output == "Video":
         draft_w, draft_h = vh_draft
         saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
+        is_latent_loop = bool(continuation is not None and continuation.is_loop and continuation.continue_from)
+        pin_end_active = bool(
+            continuation is not None
+            and (getattr(continuation, "pin_end_overlap", False) or is_latent_loop)
+            and request.output == "Video"
+        )
+        pin_start_guide = None
+        pin_end_guide = None
+        if pin_end_active:
+            from .sampling_setup import select_end_overlap_pin_guides
+
+            pin_start_guide, pin_end_guide, rem_guides = select_end_overlap_pin_guides(
+                continuation, getattr(engine, "guide_latents", None)
+            )
+            if pin_end_guide is not None and hasattr(engine, "set_guide_latents"):
+                engine.set_guide_latents(rem_guides)
         shape = engine.prepare(request.frames, draft_w, draft_h, int(p.seeds[0]))
+        if pin_end_guide is not None:
+            apply_end_overlap_pin(p, engine, continuation, pin_end_guide, start_guide=pin_start_guide)
         _capture_continuation_sample(p)
         upscaler_path, regen_lora = ensure_run_state(p).video_hires.files
         engine.stage2_hook = video_hires.make_stage2_hook(
@@ -993,20 +1011,12 @@ def before_sampling(p, noise):
             and not bridge_bg_will_run
         )
         if pin_end_active:
+            from .sampling_setup import select_end_overlap_pin_guides
+
             cont_tail = ensure_run_state(p).continuation.tail
-            if is_latent_loop and isinstance(cont_tail, list) and len(cont_tail) == 2:
-                pin_start_guide = cont_tail[0]
-                pin_end_guide = cont_tail[1]
-                if hasattr(engine, "set_guide_latents"):
-                    engine.set_guide_latents(None)
-            elif continuation.is_backward and isinstance(cont_tail, dict):
-                pin_end_guide = cont_tail
-                if hasattr(engine, "set_guide_latents"):
-                    engine.set_guide_latents(None)
-            elif continuation.is_bridge and isinstance(cont_tail, list) and len(cont_tail) == 2:
-                pin_end_guide = cont_tail[1]
-                if hasattr(engine, "set_guide_latents"):
-                    engine.set_guide_latents([cont_tail[0]])
+            pin_start_guide, pin_end_guide, rem_guides = select_end_overlap_pin_guides(continuation, cont_tail)
+            if pin_end_guide is not None and hasattr(engine, "set_guide_latents"):
+                engine.set_guide_latents(rem_guides)
         shape = engine.prepare(request.frames, width, height, int(p.seeds[0]))
         if pin_end_guide is not None and not ensure_run_state(p).spot_repair.bridge_bg_pinned:
             apply_end_overlap_pin(p, engine, continuation, pin_end_guide, start_guide=pin_start_guide)

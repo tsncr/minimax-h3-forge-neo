@@ -93,6 +93,8 @@ def _clip_base_stem(path: Path) -> str:
             stem = stem[: -len("-upscaled")]
         elif lower.endswith("-stitched"):
             stem = stem[: -len("-stitched")]
+        elif lower.endswith("-loop"):
+            stem = stem[: -len("-loop")]
         else:
             return stem
 
