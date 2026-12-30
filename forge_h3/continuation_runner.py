@@ -684,7 +684,7 @@ def run_continuation_windows(
                 engine.last_frame = deferred_last if is_last else None
             vh = (_st.video_hires.settings if (_st := get_run_state(p)) is not None else None)
             vh_draft = (_st.video_hires.draft_size if (_st := get_run_state(p)) is not None else None)
-            if continuation.pin_end_overlap or continuation.is_loop:
+            if continuation.pin_end_overlap:
                 if is_backward:
                     win_pin_end_guide = guide_latents
                     guide_latents = None

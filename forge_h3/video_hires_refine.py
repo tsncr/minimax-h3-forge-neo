@@ -348,6 +348,28 @@ def _run_single_stage2_refine(
         # Keep pinned_audio on engine.generation until decode_first_stage finishes reading it.
 
 
+def _chunk_guide_latents(saved_guide, idx: int, num_chunks: int, chunk_frames: int, ch_pin: int, ch_suf: int):
+    """Route start/end cond guides onto the matching chunk of a temporally chunked Stage 2 refine."""
+    if saved_guide is None:
+        return None
+    items = [saved_guide] if isinstance(saved_guide, dict) else list(saved_guide)
+    routed = []
+    for g in items:
+        if not isinstance(g, dict) or g.get("latent") is None:
+            continue
+        anchor = int(g.get("resolved_frame_index", 0) or 0)
+        ov_frames = extend.pixel_frames(int(g["latent"].shape[2]))
+        if anchor == 0:
+            if idx == 0 and ch_pin == 0 and chunk_frames > ov_frames:
+                routed.append(g)
+        else:
+            if idx == num_chunks - 1 and ch_suf == 0 and chunk_frames > ov_frames:
+                routed.append({**g, "resolved_frame_index": chunk_frames - ov_frames})
+    if not routed:
+        return None
+    return routed[0] if isinstance(saved_guide, dict) and len(routed) == 1 else routed
+
+
 def _refine_video_chunked(
     p,
     engine,
@@ -447,7 +469,7 @@ def _refine_video_chunked(
                 if (idx == len(chunks) - 1 and 0 < int(pinned_suffix_lat or 0) < int(sv.shape[2]) - ch_pin)
                 else 0
             )
-            engine.guide_latents = saved_guide if (idx == 0 and ch_pin == 0) else None
+            engine.guide_latents = _chunk_guide_latents(saved_guide, idx, len(chunks), ch.frames, ch_pin, ch_suf)
             sa = slice_source_audio_latent(win_audio, ch.start_lat, ch.frames) if win_audio is not None else None
             chunk_holder: list = []
             ref = _run_single_stage2_refine(
@@ -661,10 +683,7 @@ def make_stage2_hook(
         if (
             holds is None
             and continuation is not None
-            and (
-                getattr(continuation, "pin_end_overlap", False)
-                or (getattr(continuation, "is_loop", False) and getattr(continuation, "continue_from", ""))
-            )
+            and getattr(continuation, "pin_end_overlap", False)
             and saved_state.get("guide_latents") is not None
         ):
             from .sampling_setup import select_end_overlap_pin_guides

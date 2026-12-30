@@ -1865,14 +1865,15 @@ def format_plan(base_frames: int, settings: ContinuationSettings) -> str:
         if base_frames <= 2 * settings.overlap_frames:
             return (f"Frames ({base_frames}) must be greater than twice the overlap "
                     f"({2 * settings.overlap_frames}) for Loop.")
+        end_note = "pinned end" if settings.pin_end_overlap else "overlap both ends"
         if settings.windows > 1:
             added = settings.windows * (base_frames - settings.overlap_frames) - settings.overlap_frames
             return (f"loop +{added} frames (+{added / FPS:.2f} s) across {settings.windows} windows, "
-                    f"{settings.overlap_frames}f pinned both ends{fade_note}")
+                    f"{settings.overlap_frames}f {end_note}{fade_note}")
         body = base_frames - settings.overlap_frames
         added = base_frames - 2 * settings.overlap_frames
         return (f"loop closing +{added}f (standalone {body}f / {body / FPS:.2f} s, "
-                f"{settings.overlap_frames}f pinned both ends{fade_note})")
+                f"{settings.overlap_frames}f {end_note}{fade_note})")
     if settings.is_bridge:
         if not settings.continue_from or not settings.continue_to:
             return "load both Start and End .h3cont.safetensors files to bridge"

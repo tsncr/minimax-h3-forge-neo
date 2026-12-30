@@ -276,8 +276,22 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
             self.assertIn("standalone 68f", plan_str)
 
     def test_apply_end_overlap_pin_pins_both_ends_for_loop(self):
-        settings = extend.ContinuationSettings(
+        start_v = torch.full((1, 24, 7, 4, 4), 1.5)
+        end_v = torch.full((1, 24, 7, 4, 4), -2.5)
+        start_a = torch.full((1, 32, 2, 37), 0.75)
+        end_a = torch.full((1, 32, 2, 37), -0.5)
+        guides = [
+            {"resolved_frame_index": 0, "latent": start_v, "audio_latent": start_a},
+            {"resolved_frame_index": 68, "latent": end_v, "audio_latent": end_a},
+        ]
+
+        # Default (pin_end_overlap=False): Loop uses native cond guides, no in-place pinning.
+        default_settings = extend.ContinuationSettings(
             direction=extend.DIRECTION_LOOP, continue_from="s.safetensors", overlap_frames=22, pin_end_overlap=False
+        )
+        self.assertEqual(
+            sampling_setup.select_end_overlap_pin_guides(default_settings, guides),
+            (None, None, guides),
         )
         gen = types.SimpleNamespace(
             shapes=types.SimpleNamespace(video=(1, 24, 27, 4, 4), audio=(1, 32, 2, 150)),
@@ -288,17 +302,29 @@ class MiddleSliceAndLoopTests(unittest.TestCase):
         )
         engine = types.SimpleNamespace(generation=gen)
         p = types.SimpleNamespace(h3_state=H3RunState())
-        start_v = torch.full((1, 24, 7, 4, 4), 1.5)
-        end_v = torch.full((1, 24, 7, 4, 4), -2.5)
-        start_a = torch.full((1, 32, 2, 37), 0.75)
-        end_a = torch.full((1, 32, 2, 37), -0.5)
+        ok_default = sampling_setup.apply_end_overlap_pin(
+            p, engine, default_settings, guides[1], start_guide=guides[0]
+        )
+        self.assertFalse(ok_default)
+        self.assertFalse(p.h3_state.continuation.end_overlap_pinned)
+        self.assertIsNone(gen.pinned_video)
 
+        # Opt-in (pin_end_overlap=True): keeps start_tail as native cond guide, pins end_head in-place.
+        opt_in_settings = extend.ContinuationSettings(
+            direction=extend.DIRECTION_LOOP, continue_from="s.safetensors", overlap_frames=22, pin_end_overlap=True
+        )
+        s_pin, e_pin, rem = sampling_setup.select_end_overlap_pin_guides(opt_in_settings, guides)
+        self.assertIsNone(s_pin)
+        self.assertIs(e_pin, guides[1])
+        self.assertEqual(rem, [guides[0]])
+
+        # Explicit start_guide API compatibility on apply_end_overlap_pin when pin_end_overlap=True.
         ok = sampling_setup.apply_end_overlap_pin(
             p,
             engine,
-            settings,
-            {"latent": end_v, "audio_latent": end_a},
-            start_guide={"latent": start_v, "audio_latent": start_a},
+            opt_in_settings,
+            guides[1],
+            start_guide=guides[0],
         )
         self.assertTrue(ok)
         self.assertTrue(p.h3_state.continuation.end_overlap_pinned)
@@ -845,22 +871,6 @@ class LoopFixesRegressionTests(unittest.TestCase):
         self.assertIsNone(video_hires_refine.build_refine_pin_mask(lat, 0, 0))
         self.assertIsNone(video_hires_refine.build_refine_pin_mask(lat, 15, 15))
 
-        # 2. integration.before_sampling pins draft start+end overlaps for 2-Stage Loop
-        cont = extend.ContinuationSettings(
-            direction=extend.DIRECTION_LOOP, continue_from="loop.h3cont.safetensors", overlap_frames=22
-        )
-        start_g = {"resolved_frame_index": 0, "latent": torch.full((1, 24, 7, 8, 8), 2.0)}
-        end_g = {"resolved_frame_index": 68, "latent": torch.full((1, 24, 7, 8, 8), -3.0)}
-        vh = video_hires.VideoHiresSettings(scale=video_hires.SCALE_HALF, steps=2, strength=0.5)
-        state = H3RunState()
-        req = GenerationRequest(width=128, height=128, frames=90, mode="fl2va", include_audio=False)
-        state.request = req
-        state.continuation.settings = cont
-        state.continuation.tail = [start_g, end_g]
-        state.video_hires.settings = vh
-        state.video_hires.draft_size = (64, 64)
-        state.video_hires.files = ("upscaler.safetensors", None)
-
         class _FakeShapes:
             def __init__(self, video, audio):
                 self.video = video
@@ -885,11 +895,11 @@ class LoopFixesRegressionTests(unittest.TestCase):
                 self.audio_scale = 1.0
 
         class _FakeEngine:
-            def __init__(self):
+            def __init__(self, guides):
                 self.first_frame = None
                 self.last_frame = None
                 self.references = []
-                self.guide_latents = [start_g, end_g]
+                self.guide_latents = list(guides)
                 self.generation = None
                 self.stage2_hook = None
                 self.forge_objects = types.SimpleNamespace(unet=object())
@@ -911,80 +921,159 @@ class LoopFixesRegressionTests(unittest.TestCase):
             def next(self):
                 return torch.zeros(self.shape)
 
-        engine = _FakeEngine()
-        p = types.SimpleNamespace(
-            sd_model=engine,
-            seeds=[7],
-            subseeds=[0],
-            subseed_strength=0.0,
-            seed_resize_from_h=-1,
-            seed_resize_from_w=-1,
-            width=128,
-            height=128,
-            h3_state=state,
-            sampler=None,
-        )
         import forge_h3.native as _native_mod
 
         fake_rng = types.SimpleNamespace(ImageRNG=_FakeRNG)
         fake_modules = types.SimpleNamespace(rng=fake_rng)
         fake_patches = types.SimpleNamespace(begin_sampling=lambda: None)
-        with (
-            patch.dict(
-                sys.modules,
-                {
-                    "modules": fake_modules,
-                    "modules.rng": fake_rng,
-                    "forge_h3.native.patches": fake_patches,
-                },
-            ),
-            patch.object(_native_mod, "patches", fake_patches, create=True),
-            patch.object(integration.spot_repair, "courtesy_offload_sam3", lambda: None),
-            patch.object(integration, "_set_sparse_attention", lambda _p: None),
-            patch.object(integration, "_add_control", lambda _p: None),
-            patch.object(integration, "_reserve_low_rank", lambda _p: None),
-            patch.object(integration, "_reserve_video", lambda _p: None),
-            patch.object(integration, "_use_pdmd", lambda _p, _r: None),
-            patch.object(integration, "_use_pi_h3", lambda _p, _r: None),
-            patch.object(integration, "_use_better_sound", lambda _p, _r: None),
-            patch.object(integration, "_note_pdd", lambda _p: None),
-            patch.object(integration, "_is_from_latent_decoupled_eligible", lambda *_a: False),
-            patch.object(integration, "_configure_run_progress", lambda *_a: None),
-            patch.object(integration, "_capture_continuation_sample", lambda _p: None),
-        ):
-            integration.before_sampling(p, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
 
-        self.assertTrue(state.continuation.end_overlap_pinned)
-        self.assertIsNone(engine.guide_latents)
-        self.assertIsNotNone(engine.generation.pinned_video)
-        self.assertEqual(tuple(engine.generation.pinned_video.shape), (1, 24, 27, 4, 4))
-        self.assertTrue(torch.allclose(engine.generation.pinned_video[:, :, :7], torch.full((1, 24, 7, 4, 4), 2.0)))
-        self.assertTrue(torch.allclose(engine.generation.pinned_video[:, :, -7:], torch.full((1, 24, 7, 4, 4), -3.0)))
-        self.assertEqual(float(engine.generation.video_denoise_mask[:, :, :7].abs().max()), 0.0)
-        self.assertEqual(float(engine.generation.video_denoise_mask[:, :, -7:].abs().max()), 0.0)
-        self.assertIsNotNone(engine.stage2_hook)
+        def _run_two_stage(pin_end_overlap: bool):
+            cont = extend.ContinuationSettings(
+                direction=extend.DIRECTION_LOOP,
+                continue_from="loop.h3cont.safetensors",
+                overlap_frames=22,
+                pin_end_overlap=pin_end_overlap,
+            )
+            start_g = {"resolved_frame_index": 0, "latent": torch.full((1, 24, 7, 8, 8), 2.0)}
+            end_g = {"resolved_frame_index": 68, "latent": torch.full((1, 24, 7, 8, 8), -3.0)}
+            vh = video_hires.VideoHiresSettings(scale=video_hires.SCALE_HALF, steps=2, strength=0.5)
+            state = H3RunState()
+            req = GenerationRequest(width=128, height=128, frames=90, mode="fl2va", include_audio=False)
+            state.request = req
+            state.continuation.settings = cont
+            state.continuation.tail = [start_g, end_g]
+            state.video_hires.settings = vh
+            state.video_hires.draft_size = (64, 64)
+            state.video_hires.files = ("upscaler.safetensors", None)
+            engine = _FakeEngine([start_g, end_g])
+            p = types.SimpleNamespace(
+                sd_model=engine,
+                seeds=[7],
+                subseeds=[0],
+                subseed_strength=0.0,
+                seed_resize_from_h=-1,
+                seed_resize_from_w=-1,
+                width=128,
+                height=128,
+                h3_state=state,
+                sampler=None,
+            )
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "modules": fake_modules,
+                        "modules.rng": fake_rng,
+                        "forge_h3.native.patches": fake_patches,
+                    },
+                ),
+                patch.object(_native_mod, "patches", fake_patches, create=True),
+                patch.object(integration.spot_repair, "courtesy_offload_sam3", lambda: None),
+                patch.object(integration, "_set_sparse_attention", lambda _p: None),
+                patch.object(integration, "_add_control", lambda _p: None),
+                patch.object(integration, "_reserve_low_rank", lambda _p: None),
+                patch.object(integration, "_reserve_video", lambda _p: None),
+                patch.object(integration, "_use_pdmd", lambda _p, _r: None),
+                patch.object(integration, "_use_pi_h3", lambda _p, _r: None),
+                patch.object(integration, "_use_better_sound", lambda _p, _r: None),
+                patch.object(integration, "_note_pdd", lambda _p: None),
+                patch.object(integration, "_is_from_latent_decoupled_eligible", lambda *_a: False),
+                patch.object(integration, "_configure_run_progress", lambda *_a: None),
+                patch.object(integration, "_capture_continuation_sample", lambda _p: None),
+            ):
+                integration.before_sampling(p, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
+            stage1_guides = engine.guide_latents
+            stage1_pinned = state.continuation.end_overlap_pinned
+            stage1_pinned_video = engine.generation.pinned_video
+            stage1_mask = engine.generation.video_denoise_mask
 
-        # 3. Stage 2 hook stamps full-res start+end overlap latents and passes prefix/suffix pin lengths
-        seen_refine = {}
+            seen_refine = {}
 
-        def _fake_refine(*_a, **kw):
-            seen_refine.update(kw)
-            return torch.zeros((1, 1, 27 * 24 * 8 * 8))
+            def _fake_refine(*_a, **kw):
+                seen_refine["guides"] = engine.guide_latents
+                seen_refine.update(kw)
+                return torch.zeros((1, 1, 27 * 24 * 8 * 8))
 
-        state.captured_sample_call = {"args": (), "kwargs": {"cond": None, "uncond": None, "image_conditioning": None}}
-        with (
-            patch.object(continuation_runner, "is_interrupted", lambda: False),
-            patch.object(video_hires_refine, "_upscale_or_copy", lambda x, *_a: torch.zeros(1, 24, x.shape[2], 8, 8)),
-            patch.object(video_hires_refine, "_refine_video_chunked", side_effect=_fake_refine),
-            patch.object(video_hires_refine, "_apply_desmear_if_active", lambda v, *_a, **_kw: (v, None)),
-        ):
-            engine.stage2_hook(engine, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
+            state.captured_sample_call = {"args": (), "kwargs": {"cond": None, "uncond": None, "image_conditioning": None}}
+            with (
+                patch.object(continuation_runner, "is_interrupted", lambda: False),
+                patch.object(video_hires_refine, "_upscale_or_copy", lambda x, *_a: torch.zeros(1, 24, x.shape[2], 8, 8)),
+                patch.object(video_hires_refine, "_refine_video_chunked", side_effect=_fake_refine),
+                patch.object(video_hires_refine, "_apply_desmear_if_active", lambda v, *_a, **_kw: (v, None)),
+            ):
+                engine.stage2_hook(engine, torch.zeros((1, 1, 27 * 24 * 4 * 4)))
+            return start_g, end_g, stage1_guides, stage1_pinned, stage1_pinned_video, stage1_mask, seen_refine
 
-        self.assertEqual(seen_refine["pinned_prefix_lat"], 7)
-        self.assertEqual(seen_refine["pinned_suffix_lat"], 7)
-        self.assertTrue(torch.allclose(seen_refine["upscaled_video"][:, :, :7], start_g["latent"]))
-        self.assertTrue(torch.allclose(seen_refine["upscaled_video"][:, :, -7:], end_g["latent"]))
-        self.assertEqual(float(seen_refine["upscaled_video"][:, :, 7:-7].abs().max()), 0.0)
+        # 2. Default (pin_end_overlap=False): BOTH Stage 1 and Stage 2 keep native dual cond guides.
+        s0, e0, s1_g0, s1_pin0, s1_pv0, _s1_m0, ref0 = _run_two_stage(False)
+        self.assertFalse(s1_pin0)
+        self.assertIsNone(s1_pv0)
+        self.assertIsInstance(s1_g0, list)
+        self.assertEqual(len(s1_g0), 2)
+        self.assertEqual(tuple(s1_g0[0]["latent"].shape), (1, 24, 7, 4, 4))
+        self.assertEqual(tuple(s1_g0[1]["latent"].shape), (1, 24, 7, 4, 4))
+        self.assertEqual(ref0["pinned_prefix_lat"], 0)
+        self.assertEqual(ref0["pinned_suffix_lat"], 0)
+        self.assertIsInstance(ref0["guides"], list)
+        self.assertEqual(len(ref0["guides"]), 2)
+        self.assertTrue(torch.allclose(ref0["guides"][0]["latent"], s0["latent"]))
+        self.assertTrue(torch.allclose(ref0["guides"][1]["latent"], e0["latent"]))
+
+        # 3. Opt-in (pin_end_overlap=True): keeps start_tail as cond guide, pins end_head in-place.
+        s1, e1, s1_g1, s1_pin1, s1_pv1, s1_m1, ref1 = _run_two_stage(True)
+        self.assertTrue(s1_pin1)
+        self.assertIsInstance(s1_g1, list)
+        self.assertEqual(len(s1_g1), 1)
+        self.assertEqual(tuple(s1_g1[0]["latent"].shape), (1, 24, 7, 4, 4))
+        self.assertIsNotNone(s1_pv1)
+        self.assertEqual(tuple(s1_pv1.shape), (1, 24, 27, 4, 4))
+        self.assertEqual(float(s1_pv1[:, :, :7].abs().max()), 0.0)
+        self.assertTrue(torch.allclose(s1_pv1[:, :, -7:], torch.full((1, 24, 7, 4, 4), -3.0)))
+        self.assertEqual(float(s1_m1[:, :, :7].min()), 1.0)
+        self.assertEqual(float(s1_m1[:, :, -7:].abs().max()), 0.0)
+        self.assertEqual(ref1["pinned_prefix_lat"], 0)
+        self.assertEqual(ref1["pinned_suffix_lat"], 7)
+        self.assertIsInstance(ref1["guides"], list)
+        self.assertEqual(len(ref1["guides"]), 1)
+        self.assertTrue(torch.allclose(ref1["guides"][0]["latent"], s1["latent"]))
+        self.assertTrue(torch.allclose(ref1["upscaled_video"][:, :, -7:], e1["latent"]))
+        self.assertEqual(float(ref1["upscaled_video"][:, :, :-7].abs().max()), 0.0)
+
+    def test_loop_dual_cond_veda_layout_and_stage2_chunk_routing(self):
+        from forge_h3 import video_hires_refine
+        from forge_h3.native.layout import PackedLayout
+        from forge_h3.native.veda.core import h3_layout
+
+        shapes = types.SimpleNamespace(video=(1, 24, 27, 48, 80), audio=(1, 32, 2, 150))
+        sv = torch.randn(1, 24, 27, 48, 80)
+        sa = torch.randn(1, 32, 2, 150)
+        start_tail = extend.slice_tail(sv, sa, 22)
+        end_head = extend.slice_head(sv, sa, 22, 90)
+        packed = extend.pack_guide_latents_list([start_tail, end_head], shapes)
+        layout = PackedLayout(64, shapes.video[2], shapes.video[3], shapes.video[4], shapes.audio[-1], keyframes=packed)
+        spec = h3_layout.describe(layout)
+        self.assertEqual(len(spec.references), 2)
+        self.assertEqual(spec.skipped, ())
+        self.assertEqual(spec.references[0].kind, "cond")
+        self.assertEqual(spec.references[1].kind, "cond")
+
+        vid_a, vid_b, _ = next(s for s in layout.segments if s[2] == "video")
+        conds = [(a, b) for a, b, k in layout.segments if k == "cond"]
+        vid_pos = layout.position_ids[vid_a:vid_b]
+        f_tokens = (shapes.video[3] // 2) * (shapes.video[4] // 2)
+        self.assertLess(float((layout.position_ids[conds[0][0]:conds[0][1]] - vid_pos[:7 * f_tokens]).abs().max()), 1e-12)
+        self.assertLess(float((layout.position_ids[conds[1][0]:conds[1][1]] - vid_pos[-7 * f_tokens:]).abs().max()), 1e-12)
+
+        # Stage 2 chunk routing: start_tail -> chunk 0, end_head -> final chunk re-anchored to chunk_frames - overlap
+        guides = [start_tail, end_head]
+        c0 = video_hires_refine._chunk_guide_latents(guides, idx=0, num_chunks=3, chunk_frames=73, ch_pin=0, ch_suf=0)
+        self.assertEqual(len(c0), 1)
+        self.assertEqual(c0[0]["resolved_frame_index"], 0)
+        c1 = video_hires_refine._chunk_guide_latents(guides, idx=1, num_chunks=3, chunk_frames=73, ch_pin=7, ch_suf=0)
+        self.assertIsNone(c1)
+        c2 = video_hires_refine._chunk_guide_latents(guides, idx=2, num_chunks=3, chunk_frames=56, ch_pin=7, ch_suf=0)
+        self.assertEqual(len(c2), 1)
+        self.assertEqual(c2[0]["resolved_frame_index"], 56 - 22)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
     def test_stitch_loop_videos_normalizes_mismatch_and_resets_concat_fps(self):
@@ -1016,12 +1105,65 @@ class LoopFixesRegressionTests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), 1)
             fg_idx = seen_cmds[0].index("-filter_complex") + 1
             fg = seen_cmds[0][fg_idx]
-            self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS},settb=AVTB", fg)
+            self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS}", fg)
+            self.assertNotIn("settb=AVTB", fg)
             self.assertIn(f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo", fg)
             self.assertIn("scale=128:128:flags=lanczos", fg)
             info = media.probe_video(out_path)
             self.assertEqual((info.width, info.height), (128, 128))
             self.assertTrue(info.has_audio)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
+    def test_exact_or_probed_seconds_and_stitch_videos_precision(self):
+        self.assertEqual(media._exact_or_probed_seconds(56, 2.33), 56 / float(FPS))
+        self.assertEqual(media._exact_or_probed_seconds(175, 7.29), 175 / float(FPS))
+        self.assertEqual(media._exact_or_probed_seconds(175, 5.0), 5.0)
+        self.assertEqual(media._exact_or_probed_seconds(None, 3.14), 3.14)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_frames, c2_frames, b = 56, 74, 6
+            w, h = 256, 64
+
+            def _make_bar(indices):
+                arr = np.zeros((len(indices), h, w, 3), dtype=np.uint8)
+                for k, fi in enumerate(indices):
+                    x = (fi * 2) % (w - 8)
+                    arr[k, :, x:x + 4, :] = 255
+                return arr
+
+            p1 = root / "p1.mp4"
+            p2 = root / "p2.mp4"
+            out = root / "stitched.mp4"
+            a1 = np.zeros((2, round(p_frames / FPS * SAMPLE_RATE)), dtype=np.float32)
+            a2 = np.zeros((2, round(c2_frames / FPS * SAMPLE_RATE)), dtype=np.float32)
+            media.export_video(_make_bar(range(0, p_frames)), a1, p1, fps=FPS)
+            media.export_video(_make_bar(range(p_frames - b, p_frames - b + c2_frames)), a2, p2, fps=FPS)
+
+            seen_cmds = []
+            orig_run = media._run_stitch_command
+
+            def _spy_run(cmd, encoded, *, cancelled):
+                seen_cmds.append(list(cmd))
+                return orig_run(cmd, encoded, cancelled=cancelled)
+
+            with patch.object(media, "_run_stitch_command", side_effect=_spy_run):
+                media.stitch_videos(p1, p2, out, crossfade_frames=b, first_frames=p_frames, fps=FPS)
+
+            self.assertEqual(len(seen_cmds), 1)
+            fg = seen_cmds[0][seen_cmds[0].index("-filter_complex") + 1]
+            self.assertIn(f"[0:v]fps={FPS},setpts=PTS-STARTPTS[v0]", fg)
+            self.assertIn(f"[1:v]fps={FPS},setpts=PTS-STARTPTS[v1]", fg)
+            self.assertNotIn("settb=AVTB", fg)
+
+            dec = media.read_video(out, w, h, 200)
+            self.assertEqual(len(dec), p_frames + c2_frames - b)
+            row = dec[:, h // 2, :, 0].astype(float)
+            widths = [int((row[t] > 40).sum()) for t in range(p_frames - b - 1, p_frames + 2)]
+            peaks = [int(row[t].argmax()) for t in range(p_frames - b - 1, p_frames + 2)]
+            deltas = [peaks[i + 1] - peaks[i] for i in range(len(peaks) - 1)]
+            self.assertTrue(all(width <= 5 for width in widths), f"ghosting widths: {widths}")
+            self.assertEqual(deltas, [2] * len(deltas), f"seam step deltas: {deltas}")
 
     def test_loop_stitch_fallback_chain_and_cancellation(self):
         from forge_h3.contracts import GenerationCancelled, H3Error

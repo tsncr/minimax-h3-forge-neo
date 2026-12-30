@@ -730,6 +730,16 @@ def _run_stitch_command(command: list[str], encoded: Path, *, cancelled) -> None
         raise H3Error("H3 video stitch failed: " + detail)
 
 
+def _exact_or_probed_seconds(expected_frames: int | None, probed_seconds: float) -> float:
+    """Use exact frame-grid duration when probe_video's 0.01s display rounding is the only difference."""
+    if expected_frames and expected_frames > 0:
+        exact = expected_frames / float(FPS)
+        if probed_seconds <= 0 or abs(exact - probed_seconds) <= 0.05:
+            return exact
+        return min(exact, probed_seconds)
+    return probed_seconds
+
+
 def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
                   ffmpeg: str = "", infotext: str = "", cancelled=lambda: False, fps: int = FPS):
     """Concatenate two same-size H3 MP4 segments, optionally crossfading across their boundary."""
@@ -746,8 +756,7 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
     both_audio = first_info.has_audio and second_info.has_audio
     one_sided_audio = first_info.has_audio != second_info.has_audio
     fade = max(0, int(crossfade_frames)) / FPS
-    first_dur = (min(first_frames / FPS, first_info.seconds)
-                 if first_frames and first_frames > 0 else first_info.seconds)
+    first_dur = _exact_or_probed_seconds(first_frames, first_info.seconds)
     use_xfade = crossfade_frames > 0 and first_dur > fade and second_info.seconds > fade
     if crossfade_frames > 0 and not use_xfade:
         raise H3Error(
@@ -764,8 +773,8 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             offset = max(0.0, first_dur - fade)
             v_graph = (
-                f"[0:v]fps={out_fps},settb=AVTB[v0];"
-                f"[1:v]fps={out_fps},settb=AVTB[v1];"
+                f"[0:v]fps={out_fps},setpts=PTS-STARTPTS[v0];"
+                f"[1:v]fps={out_fps},setpts=PTS-STARTPTS[v1];"
                 f"[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
             )
             if both_audio:
@@ -841,8 +850,8 @@ def stitch_three_videos(
 
     fade1 = max(0, int(crossfade_first)) / FPS
     fade2 = max(0, int(crossfade_second)) / FPS
-    d0 = min(first_frames / FPS, first_info.seconds) if first_frames and first_frames > 0 else first_info.seconds
-    d1 = min(middle_frames / FPS, middle_info.seconds) if middle_frames and middle_frames > 0 else middle_info.seconds
+    d0 = _exact_or_probed_seconds(first_frames, first_info.seconds)
+    d1 = _exact_or_probed_seconds(middle_frames, middle_info.seconds)
     d2 = third_info.seconds
 
     use_xfade1 = crossfade_first > 0 and d0 > fade1 and d1 > fade1
@@ -877,15 +886,15 @@ def stitch_three_videos(
         else:
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
             parts: list[str] = [
-                f"[0:v]fps={out_fps},settb=AVTB[v0]",
-                f"[1:v]fps={out_fps},settb=AVTB[v1]",
-                f"[2:v]fps={out_fps},settb=AVTB[v2]",
+                f"[0:v]fps={out_fps},setpts=PTS-STARTPTS[v0]",
+                f"[1:v]fps={out_fps},setpts=PTS-STARTPTS[v1]",
+                f"[2:v]fps={out_fps},setpts=PTS-STARTPTS[v2]",
             ]
             if use_xfade1:
                 offset1 = max(0.0, d0 - fade1)
                 parts.append(f"[v0][v1]xfade=transition=fade:duration={fade1:.6f}:offset={offset1:.6f}[v01]")
             else:
-                parts.append(f"[v0][v1]concat=n=2:v=1:a=0,fps={out_fps},settb=AVTB[v01]")
+                parts.append(f"[v0][v1]concat=n=2:v=1:a=0,fps={out_fps}[v01]")
             if use_xfade2:
                 offset2 = max(0.0, d01 - fade2)
                 parts.append(f"[v01][v2]xfade=transition=fade:duration={fade2:.6f}:offset={offset2:.6f}[v]")
@@ -987,8 +996,8 @@ def stitch_loop_videos(
 
     scale0 = f"scale={max_w}:{max_h}:flags=lanczos," if (first_info.width, first_info.height) != (max_w, max_h) else ""
     scale1 = f"scale={max_w}:{max_h}:flags=lanczos," if (second_info.width, second_info.height) != (max_w, max_h) else ""
-    norm0 = f"{scale0}format=yuv420p,setsar=1,fps={out_fps},settb=AVTB"
-    norm1 = f"{scale1}format=yuv420p,setsar=1,fps={out_fps},settb=AVTB"
+    norm0 = f"{scale0}format=yuv420p,setsar=1,fps={out_fps}"
+    norm1 = f"{scale1}format=yuv420p,setsar=1,fps={out_fps}"
 
     v_graph = (
         f"[0:v]{norm0},trim=start_frame=0:end_frame={b_out},setpts=PTS-STARTPTS[s_head];"
@@ -996,7 +1005,7 @@ def stitch_loop_videos(
         f"[2:v]{norm1},trim=start_frame=0:end_frame={b_out + m_out},setpts=PTS-STARTPTS[b_main];"
         f"[3:v]{norm1},trim=start_frame={b_out + m_out}:end_frame={b_out + m_out + b_out},setpts=PTS-STARTPTS[b_tail];"
         f"[b_tail][s_head]blend=all_expr='A*(1-min(max((T*{out_fps}+1)/{b_out + 1},0),1))+B*min(max((T*{out_fps}+1)/{b_out + 1},0),1)'[loop_head];"
-        f"[loop_head][s_rest]concat=n=2:v=1:a=0,fps={out_fps},settb=AVTB[s_wrap];"
+        f"[loop_head][s_rest]concat=n=2:v=1:a=0,fps={out_fps}[s_wrap];"
         f"[s_wrap][b_main]xfade=transition=fade:duration={fade:.6f}:offset={offset1:.6f}[v]"
     )
     if both_audio:

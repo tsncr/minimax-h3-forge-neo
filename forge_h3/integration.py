@@ -968,10 +968,9 @@ def before_sampling(p, noise):
     elif vh is not None and vh_draft is not None and request.output == "Video":
         draft_w, draft_h = vh_draft
         saved_vh = video_hires.prepare_stage1_state(engine, p, draft_w, draft_h)
-        is_latent_loop = bool(continuation is not None and continuation.is_loop and continuation.continue_from)
         pin_end_active = bool(
             continuation is not None
-            and (getattr(continuation, "pin_end_overlap", False) or is_latent_loop)
+            and getattr(continuation, "pin_end_overlap", False)
             and request.output == "Video"
         )
         pin_start_guide = None
@@ -1011,10 +1010,9 @@ def before_sampling(p, noise):
             and continuation.is_bridge
         )
         pin_start_guide = None
-        is_latent_loop = bool(continuation is not None and continuation.is_loop and continuation.continue_from)
         pin_end_active = bool(
             continuation is not None
-            and (getattr(continuation, "pin_end_overlap", False) or is_latent_loop)
+            and getattr(continuation, "pin_end_overlap", False)
             and request.output == "Video"
             and not bridge_bg_will_run
         )

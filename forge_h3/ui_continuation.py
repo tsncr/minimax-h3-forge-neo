@@ -173,7 +173,7 @@ class ContinuationFields(LatentEditorFields):
                 )
                 self.cont_pin_end_overlap = gr.Checkbox(
                     value=False,
-                    label="Pin end overlap in-place (Backward / Bridge)",
+                    label="Pin end overlap in-place (Backward / Bridge / Loop)",
                     info="Off by default. Pins the End latent's overlap tokens directly in-place instead of using soft end-cond rows to reduce end-seam snaps. Auto-defers to Spot-Repair Studio's Bridge BG lock.",
                     elem_id=f"{self.tab}_h3_cont_pin_end_overlap",
                 )
