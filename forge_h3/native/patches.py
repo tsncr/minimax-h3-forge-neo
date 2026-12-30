@@ -96,8 +96,8 @@ def begin_sampling() -> None:
     says how far each step is (progress.py). Re-entrant for nested refine / repair passes (H3)."""
     global _sampling_depth
     _sampling_depth += 1
+    progress.reset_live_preview_step()
     if _sampling_depth == 1:
-        progress.reset_live_preview_step()
         progress.start()
 
 

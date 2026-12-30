@@ -167,18 +167,25 @@ class Phase1BoundaryFixesTests(unittest.TestCase):
                 self.assertFalse(torch.is_inference_mode_enabled())
 
     def test_h3_sampling_depth_is_reentrant_and_reset_clears(self):
+        import types
+
         from test_lifecycle_perf import _import_patches
 
+        from forge_h3.native import progress as real_progress
+
+        real_reset = real_progress.reset_live_preview_step
         with _import_patches() as patches:
             patches.reset_sampling(evict_lora=False)
             with (
                 patch.object(patches.progress, "start") as start_mock,
                 patch.object(patches.progress, "stop") as stop_mock,
+                patch.object(patches.progress, "reset_live_preview_step") as reset_preview_mock,
             ):
                 patches.begin_sampling()
                 patches.begin_sampling()
                 self.assertEqual(patches._sampling_depth, 2)
                 self.assertEqual(start_mock.call_count, 1)
+                self.assertEqual(reset_preview_mock.call_count, 2)
                 patches.end_sampling(evict_lora=False)
                 self.assertEqual(patches._sampling_depth, 1)
                 self.assertEqual(stop_mock.call_count, 0)
@@ -190,6 +197,28 @@ class Phase1BoundaryFixesTests(unittest.TestCase):
                 patches.begin_sampling()
                 patches.reset_sampling(evict_lora=False)
                 self.assertEqual(patches._sampling_depth, 0)
+
+            # Simulate a leaked _sampling_depth from an aborted run: reset_sampling before the next run restores
+            # both progress.start() and progress.reset_live_preview_step() so Step 1 previews immediately.
+            patches._sampling_depth = 1
+            fake_state = types.SimpleNamespace(current_image_sampling_step=0)
+
+            with (
+                patch.object(patches.progress, "start") as start_mock,
+                patch.object(
+                    patches.progress,
+                    "reset_live_preview_step",
+                    side_effect=lambda: real_reset(fake_state),
+                ) as reset_preview_mock,
+            ):
+                patches.reset_sampling(evict_lora=False)
+                self.assertEqual(patches._sampling_depth, 0)
+                patches.begin_sampling()
+                self.assertEqual(patches._sampling_depth, 1)
+                self.assertEqual(start_mock.call_count, 1)
+                self.assertEqual(reset_preview_mock.call_count, 1)
+                self.assertEqual(fake_state.current_image_sampling_step, -1)
+                patches.reset_sampling(evict_lora=False)
 
     def test_m1_gguf_vision_hook_casts_input_without_mutating_weight_dtype(self):
         from forge_h3.native import gguf_vision

@@ -453,6 +453,14 @@ def _before_process(p, output, include_audio, audio_shift, ref_audios=(), ref_vi
     info = select_h3(p)
     if info is None:
         return
+    try:
+        from .native import patches
+
+        reset_fn = getattr(patches, "reset_sampling", None)
+        if callable(reset_fn):
+            reset_fn(evict_lora=False)
+    except ImportError:
+        pass
     ensure_run_state(p).checkpoint = info.filename
     _drop_refiner(p)
     from modules import processing, shared
