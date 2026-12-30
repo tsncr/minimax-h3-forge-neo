@@ -201,6 +201,52 @@ class ExtendCheckpointAndBlendingTests(unittest.TestCase):
         # Equal-power crossfade preserves energy around the midpoint (~0.707 for identical coherent DC).
         self.assertGreater(float(out_a[0, n_samples - 10]), 0.4)
 
+        # _audio_blend_counts caps crossfade duration to 35 ms (1120 samples at 32 kHz).
+        ov_s, blend_s = extend._audio_blend_counts(22, 6)
+        self.assertEqual(ov_s, ov_samples)
+        self.assertEqual(blend_s, round(0.035 * 32000))
+        self.assertEqual(extend._audio_blend_counts(22, 0), (ov_samples, 0))
+
+        # append_window / prepend_window keep exact lengths and only blend the final <= 35 ms.
+        marker_prev = np.zeros((2, n_samples), dtype=np.float32)
+        marker_next = np.ones((2, n_samples), dtype=np.float32)
+        dummy_v = np.zeros((124, 8, 8, 3), dtype=np.uint8)
+        _, win_app_a = extend.append_window(dummy_v, marker_prev, dummy_v, marker_next, overlap_frames=22, crossfade_frames=6)
+        self.assertEqual(win_app_a.shape, (2, 2 * n_samples - ov_samples))
+        self.assertEqual(float(win_app_a[0, n_samples - blend_s - 1]), 0.0)
+        self.assertGreater(float(win_app_a[0, n_samples - blend_s]), 0.0)
+
+        _, win_pre_a = extend.prepend_window(dummy_v, marker_next, dummy_v, marker_prev, overlap_frames=22, crossfade_frames=6)
+        self.assertEqual(win_pre_a.shape, (2, 2 * n_samples - ov_samples))
+        ov_start = n_samples - ov_samples
+        self.assertEqual(float(win_pre_a[0, ov_start - 1]), 0.0)
+        self.assertGreater(float(win_pre_a[0, ov_start + blend_s - 1]), 0.0)
+        self.assertEqual(float(win_pre_a[0, ov_start + blend_s]), 1.0)
+
+    def test_slice_tail_audio_alignment_across_frame_residues(self):
+        # Verify N % 3 residues align to round((N - overlap) / 24 * 40), reducing max error to <= 8.33 ms.
+        cases = [
+            (56, 17, 22, 93, 57, 36),
+            (124, 37, 22, 207, 170, 37),
+            (141, 42, 22, 235, 198, 37),
+            (158, 47, 22, 263, 227, 36),
+            (73, 22, 5, 122, 113, 9),
+        ]
+        for frames, lat_t, ov, tot_at, expected_start, expected_len in cases:
+            with self.subTest(frames=frames, overlap=ov):
+                video = torch.zeros(1, 24, lat_t, 4, 4)
+                audio = torch.arange(tot_at, dtype=torch.float32).view(1, 1, 1, tot_at).expand(1, 32, 2, tot_at).contiguous()
+                tail = extend.slice_tail(video, audio, ov)
+                self.assertEqual(int(tail["audio_latent"].shape[-1]), expected_len)
+                self.assertEqual(int(tail["audio_latent"][0, 0, 0, 0]), expected_start)
+
+        # Fallback to trailing overlap_audio_t when audio length does not match expected frame-grid length.
+        video_56 = torch.zeros(1, 24, 17, 4, 4)
+        nonstandard_audio = torch.arange(100, dtype=torch.float32).view(1, 1, 1, 100).expand(1, 32, 2, 100).contiguous()
+        tail_fb = extend.slice_tail(video_56, nonstandard_audio, 22)
+        self.assertEqual(int(tail_fb["audio_latent"].shape[-1]), extend.overlap_audio_t(22))
+        self.assertTrue(torch.equal(tail_fb["audio_latent"], nonstandard_audio[:, :, :, -extend.overlap_audio_t(22):]))
+
     def test_validate_request_rules(self):
         req_fl2va = GenerationRequest(width=128, height=128, frames=124, mode="fl2va")
         req_ref = GenerationRequest(width=128, height=128, frames=124, mode="ref2va", references=1)

@@ -7,6 +7,9 @@ FPS = 24
 # the infotext entry of the panel's Better sound box when it ran (native/better_sound.py)
 BETTER_SOUND_INFOTEXT = "H3 Better sound"
 SAMPLE_RATE = 32000
+# Cap audio seam crossfades to 35 ms (equal-power) so two independently decoded copies of an overlap
+# never comb-filter/flange across a full 250 ms visual crossfade.
+MAX_AUDIO_CROSSFADE_SECONDS = 0.035
 MIN_FRAMES = 5
 MAX_FRAMES = 362
 FRAME_STEP = 17

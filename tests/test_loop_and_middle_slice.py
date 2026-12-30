@@ -1111,6 +1111,9 @@ class LoopFixesRegressionTests(unittest.TestCase):
             self.assertIn(f"concat=n=2:v=1:a=0,fps={FPS}", fg)
             self.assertIn("apad=whole_dur=", fg)
             self.assertIn("atrim=0:", fg)
+            self.assertIn("c1=qsin:c2=qsin", fg)
+            self.assertIn("curve=qsin", fg)
+            self.assertIn("acrossfade=d=0.035000:c1=qsin:c2=qsin", fg)
             self.assertNotIn("-shortest", seen_cmds[0])
             self.assertNotIn("settb=AVTB", fg)
             self.assertIn(f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo", fg)
@@ -1652,6 +1655,114 @@ class LoopCheckpointGuardTests(unittest.TestCase):
                 ),
                 is_img2img=False, soundtrack=None,
             )
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe required")
+    def test_stitch_videos_trims_aac_padding_and_preserves_tone_across_chained_seams(self):
+        import json
+        import subprocess
+
+        def _probe_durations(path: Path) -> tuple[int, float, float]:
+            raw = subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error", "-print_format", "json",
+                    "-show_streams", str(path),
+                ],
+                text=True,
+            )
+            streams = json.loads(raw)["streams"]
+            v = next(s for s in streams if s["codec_type"] == "video")
+            a = next(s for s in streams if s["codec_type"] == "audio")
+            return int(v["nb_frames"]), float(v["duration"]), float(a["duration"])
+
+        def _decode_pcm(path: Path) -> np.ndarray:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg", "-v", "error", "-i", str(path),
+                    "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(SAMPLE_RATE), "-",
+                ]
+            )
+            return np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
+
+        def _sine_segment(start_frame: int, n_frames: int) -> np.ndarray:
+            start_s = round(start_frame / float(FPS) * SAMPLE_RATE)
+            n_s = round(n_frames / float(FPS) * SAMPLE_RATE)
+            t = (np.arange(start_s, start_s + n_s, dtype=np.float64)) / float(SAMPLE_RATE)
+            wave = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+            return np.stack([wave, wave], axis=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seg_len, b = 56, 6
+            frames = np.full((seg_len, 64, 64, 3), 120, dtype=np.uint8)
+            seg1 = root / "seg1.mp4"
+            seg2 = root / "seg2.mp4"
+            seg3 = root / "seg3.mp4"
+            s01 = root / "s01.mp4"
+            s012 = root / "s012.mp4"
+            s012_three = root / "s012_three.mp4"
+
+            media.export_video(frames, _sine_segment(0, seg_len), seg1, fps=FPS)
+            media.export_video(frames, _sine_segment(seg_len - b, seg_len), seg2, fps=FPS)
+            media.export_video(frames, _sine_segment(2 * (seg_len - b), seg_len), seg3, fps=FPS)
+
+            seen_cmds = []
+            orig_run = media._run_stitch_command
+
+            def _spy_run(cmd, encoded, *, cancelled):
+                seen_cmds.append(list(cmd))
+                return orig_run(cmd, encoded, cancelled=cancelled)
+
+            with patch.object(media, "_run_stitch_command", side_effect=_spy_run):
+                media.stitch_videos(seg1, seg2, s01, crossfade_frames=b, first_frames=seg_len, fps=FPS)
+                media.stitch_videos(s01, seg3, s012, crossfade_frames=b, first_frames=2 * seg_len - b, fps=FPS)
+                media.stitch_three_videos(
+                    seg1, seg2, seg3, s012_three,
+                    crossfade_first=b, crossfade_second=b,
+                    first_frames=seg_len, middle_frames=seg_len, fps=FPS,
+                )
+
+            self.assertEqual(len(seen_cmds), 3)
+            fg1 = seen_cmds[0][seen_cmds[0].index("-filter_complex") + 1]
+            fg2 = seen_cmds[1][seen_cmds[1].index("-filter_complex") + 1]
+            fg3 = seen_cmds[2][seen_cmds[2].index("-filter_complex") + 1]
+            for fg in (fg1, fg2):
+                self.assertIn("atrim=start=0:end=", fg)
+                self.assertIn("atrim=start=0.107500", fg)
+                self.assertIn("acrossfade=d=0.035000:c1=qsin:c2=qsin", fg)
+            self.assertIn("atrim=start=0:end=", fg3)
+            self.assertIn("atrim=start=0.107500:end=", fg3)
+            self.assertIn("atrim=start=0.107500,asetpts=PTS-STARTPTS[a2]", fg3)
+            self.assertEqual(fg3.count("acrossfade=d=0.035000:c1=qsin:c2=qsin"), 2)
+
+            nb1, vd1, ad1 = _probe_durations(s01)
+            nb2, vd2, ad2 = _probe_durations(s012)
+            nb3, vd3, ad3 = _probe_durations(s012_three)
+            self.assertEqual(nb1, 2 * seg_len - b)
+            self.assertEqual(nb2, 3 * seg_len - 2 * b)
+            self.assertEqual(nb3, 3 * seg_len - 2 * b)
+            self.assertLess(abs(ad1 - vd1), 0.05)
+            self.assertLess(abs(ad2 - vd2), 0.05)
+            self.assertLess(abs(ad3 - vd3), 0.05)
+
+            # Check RMS envelope across the full 250 ms visual overlap (including midpoint 35 ms audio crossfade).
+            for out_path in (s012, s012_three):
+                pcm = _decode_pcm(out_path)[:, 0]
+                win = int(0.01 * SAMPLE_RATE)  # 10 ms window
+                steady_rms = float(np.sqrt(np.mean(pcm[SAMPLE_RATE // 2 : SAMPLE_RATE] ** 2)))
+                for seam_frame in (seg_len, 2 * seg_len - b):
+                    center = round(seam_frame / float(FPS) * SAMPLE_RATE)
+                    start = max(0, center - int(0.28 * SAMPLE_RATE))
+                    end = min(len(pcm), center + int(0.06 * SAMPLE_RATE))
+                    region = pcm[start:end]
+                    rms_vals = [
+                        float(np.sqrt(np.mean(region[i : i + win] ** 2)))
+                        for i in range(0, len(region) - win + 1, win // 2)
+                    ]
+                    self.assertGreaterEqual(
+                        min(rms_vals),
+                        0.75 * steady_rms,
+                        f"{out_path.name} seam at frame {seam_frame} dipped: min={min(rms_vals):.4f} steady={steady_rms:.4f}",
+                    )
 
 
 if __name__ == "__main__":

@@ -19,7 +19,13 @@ from pathlib import Path
 import numpy as np
 from PIL.PngImagePlugin import PngInfo
 
-from .contracts import FPS, SAMPLE_RATE, GenerationCancelled, H3Error
+from .contracts import (
+    FPS,
+    MAX_AUDIO_CROSSFADE_SECONDS,
+    SAMPLE_RATE,
+    GenerationCancelled,
+    H3Error,
+)
 
 # front left/right plus the center (a mono file's only channel), renormalized so nothing clips
 MIX_TO_STEREO = "pan=stereo|FL<FL+FC|FR<FR+FC"
@@ -740,6 +746,11 @@ def _exact_or_probed_seconds(expected_frames: int | None, probed_seconds: float)
     return probed_seconds
 
 
+def _audio_seam_fade(video_fade_seconds: float) -> float:
+    """Cap audio crossfade duration to MAX_AUDIO_CROSSFADE_SECONDS to avoid comb-filtering on tonal seams."""
+    return min(max(0.0, float(video_fade_seconds)), MAX_AUDIO_CROSSFADE_SECONDS)
+
+
 def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0, first_frames: int | None = None,
                   ffmpeg: str = "", infotext: str = "", cancelled=lambda: False, fps: int = FPS):
     """Concatenate two same-size H3 MP4 segments, optionally crossfading across their boundary."""
@@ -767,6 +778,7 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
         raise H3Error("Cannot stitch a video with audio to a silent video segment.")
     max_w = max(first_info.width, second_info.width)
     max_h = max(first_info.height, second_info.height)
+    anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
     with _scratch_folder(target.parent, ".h3-stitch-") as scratch:
         encoded = scratch / "stitched.mp4"
         if use_xfade:
@@ -778,7 +790,15 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                 f"[v0][v1]xfade=transition=fade:duration={fade:.6f}:offset={offset:.6f}[v]"
             )
             if both_audio:
-                filter_graph = f"{v_graph};[0:a][1:a]acrossfade=d={fade:.6f}:c1=tri:c2=tri[a]"
+                a_fade = _audio_seam_fade(fade)
+                lead = max(0.0, (fade - a_fade) * 0.5)
+                end0 = first_dur - lead
+                a0 = f"[0:a]{anorm},apad=whole_dur={end0:.6f},atrim=start=0:end={end0:.6f},asetpts=PTS-STARTPTS[a0]"
+                if lead > 0:
+                    a1 = f"[1:a]{anorm},atrim=start={lead:.6f},asetpts=PTS-STARTPTS[a1]"
+                else:
+                    a1 = f"[1:a]{anorm},asetpts=PTS-STARTPTS[a1]"
+                filter_graph = f"{v_graph};{a0};{a1};[a0][a1]acrossfade=d={a_fade:.6f}:c1=qsin:c2=qsin[a]"
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 filter_graph = v_graph
@@ -789,11 +809,20 @@ def stitch_videos(first_path, second_path, output, *, crossfade_frames: int = 0,
                        "-metadata", "comment=" + infotext, str(encoded)]
         elif out_fps != FPS:
             encoder_args = _video_encoder_args(executable, width=max_w, height=max_h)
+            v_prefix = (
+                f"[0:v]setpts=PTS-STARTPTS,fps={out_fps}[v0];"
+                f"[1:v]setpts=PTS-STARTPTS,fps={out_fps}[v1];"
+            )
             if both_audio:
-                filter_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]"
+                if abs(first_dur - first_info.seconds) <= 0.15:
+                    a0 = f"[0:a]{anorm},apad=whole_dur={first_dur:.6f},atrim=start=0:end={first_dur:.6f},asetpts=PTS-STARTPTS[a0]"
+                else:
+                    a0 = f"[0:a]{anorm},asetpts=PTS-STARTPTS[a0]"
+                a1 = f"[1:a]{anorm},asetpts=PTS-STARTPTS[a1]"
+                filter_graph = f"{v_prefix}{a0};{a1};[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
             else:
-                filter_graph = f"[0:v]fps={out_fps}[v0];[1:v]fps={out_fps}[v1];[v0][v1]concat=n=2:v=1:a=0[v]"
+                filter_graph = f"{v_prefix}[v0][v1]concat=n=2:v=1:a=0[v]"
                 maps = ["-map", "[v]", "-an"]
             command = [executable, "-hide_banner", "-loglevel", "error", "-y",
                        "-i", str(first), "-i", str(second), "-filter_complex", filter_graph, *maps,
@@ -902,14 +931,37 @@ def stitch_three_videos(
                 parts.append("[v01][v2]concat=n=2:v=1:a=0[v]")
 
             if all_audio:
+                anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+                a_fade1 = _audio_seam_fade(fade1) if use_xfade1 else 0.0
+                lead1 = max(0.0, (fade1 - a_fade1) * 0.5) if use_xfade1 else 0.0
+                a_fade2 = _audio_seam_fade(fade2) if use_xfade2 else 0.0
+                lead2 = max(0.0, (fade2 - a_fade2) * 0.5) if use_xfade2 else 0.0
+                end0 = d0 - lead1
+                end1 = d1 - lead2
+                if use_xfade1 or abs(d0 - first_info.seconds) <= 0.15:
+                    parts.append(
+                        f"[0:a]{anorm},apad=whole_dur={end0:.6f},atrim=start=0:end={end0:.6f},asetpts=PTS-STARTPTS[a0]"
+                    )
+                else:
+                    parts.append(f"[0:a]{anorm},asetpts=PTS-STARTPTS[a0]")
+                if use_xfade1 or use_xfade2 or abs(d1 - middle_info.seconds) <= 0.15:
+                    parts.append(
+                        f"[1:a]{anorm},apad=whole_dur={end1:.6f},atrim=start={lead1:.6f}:end={end1:.6f},asetpts=PTS-STARTPTS[a1]"
+                    )
+                else:
+                    parts.append(f"[1:a]{anorm},asetpts=PTS-STARTPTS[a1]")
+                if lead2 > 0:
+                    parts.append(f"[2:a]{anorm},atrim=start={lead2:.6f},asetpts=PTS-STARTPTS[a2]")
+                else:
+                    parts.append(f"[2:a]{anorm},asetpts=PTS-STARTPTS[a2]")
                 if use_xfade1:
-                    parts.append(f"[0:a][1:a]acrossfade=d={fade1:.6f}:c1=tri:c2=tri[a01]")
+                    parts.append(f"[a0][a1]acrossfade=d={a_fade1:.6f}:c1=qsin:c2=qsin[a01]")
                 else:
-                    parts.append("[0:a][1:a]concat=n=2:v=0:a=1[a01]")
+                    parts.append("[a0][a1]concat=n=2:v=0:a=1[a01]")
                 if use_xfade2:
-                    parts.append(f"[a01][2:a]acrossfade=d={fade2:.6f}:c1=tri:c2=tri[a]")
+                    parts.append(f"[a01][a2]acrossfade=d={a_fade2:.6f}:c1=qsin:c2=qsin[a]")
                 else:
-                    parts.append("[a01][2:a]concat=n=2:v=0:a=1[a]")
+                    parts.append("[a01][a2]concat=n=2:v=0:a=1[a]")
                 maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 maps = ["-map", "[v]", "-an"]
@@ -1011,14 +1063,17 @@ def stitch_loop_videos(
     )
     if both_audio:
         anorm = f"aformat=sample_fmts=fltp:sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+        a_fade = _audio_seam_fade(fade)
+        lead = max(0.0, (fade - a_fade) * 0.5)
+        s_cut = s_dur - lead
         a_graph = (
-            f"[0:a]{anorm},atrim=start=0:end={fade:.6f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade:.6f}[a_head_f];"
-            f"[1:a]{anorm},atrim=start={fade:.6f}:end={s_dur:.6f},asetpts=PTS-STARTPTS[a_rest];"
-            f"[2:a]{anorm},atrim=start=0:end={b_main_end:.6f},asetpts=PTS-STARTPTS[ab_main];"
-            f"[3:a]{anorm},atrim=start={b_main_end:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={fade:.6f}[ab_tail_f];"
+            f"[0:a]{anorm},apad=whole_dur={a_fade:.6f},atrim=start=0:end={a_fade:.6f},asetpts=PTS-STARTPTS,afade=t=in:st=0:d={a_fade:.6f}:curve=qsin[a_head_f];"
+            f"[1:a]{anorm},apad=whole_dur={s_cut:.6f},atrim=start={a_fade:.6f}:end={s_cut:.6f},asetpts=PTS-STARTPTS[a_rest];"
+            f"[2:a]{anorm},apad=whole_dur={b_main_end:.6f},atrim=start={lead:.6f}:end={b_main_end:.6f},asetpts=PTS-STARTPTS[ab_main];"
+            f"[3:a]{anorm},apad=whole_dur={b_main_end + a_fade:.6f},atrim=start={b_main_end:.6f}:end={b_main_end + a_fade:.6f},asetpts=PTS-STARTPTS,afade=t=out:st=0:d={a_fade:.6f}:curve=qsin[ab_tail_f];"
             f"[a_head_f][ab_tail_f]amix=inputs=2:duration=first:normalize=0[a_loop_head];"
             f"[a_loop_head][a_rest]concat=n=2:v=0:a=1[a_wrap];"
-            f"[a_wrap][ab_main]acrossfade=d={fade:.6f}:c1=tri:c2=tri,apad=whole_dur={total_dur:.6f},atrim=0:{total_dur:.6f}[a]"
+            f"[a_wrap][ab_main]acrossfade=d={a_fade:.6f}:c1=qsin:c2=qsin,apad=whole_dur={total_dur:.6f},atrim=0:{total_dur:.6f}[a]"
         )
         filter_graph = f"{v_graph};{a_graph}"
         maps = ["-map", "[v]", "-map", "[a]", "-c:a", "aac", "-b:a", "192k"]

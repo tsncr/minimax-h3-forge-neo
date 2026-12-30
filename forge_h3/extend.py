@@ -24,7 +24,7 @@ from pathlib import Path, PureWindowsPath
 import numpy as np
 import torch
 
-from .contracts import FPS, SAMPLE_RATE, H3Error, integer
+from .contracts import FPS, MAX_AUDIO_CROSSFADE_SECONDS, SAMPLE_RATE, H3Error, integer
 from .native.layout import FRAME_PER_TOKEN, FRAME_RESCALE
 
 # Matches forge_h3/native/streams.py and forge_h3/native/video_vae.py without importing backend/comfy_kitchen.
@@ -203,9 +203,9 @@ def _ensure_finite(tensor: torch.Tensor, label: str) -> None:
         raise H3Error(f"{label} contains NaN or Inf values.")
 
 
-# Linear crossfade widths for latent seam stitching (audio: 8 steps = 0.2 s at 40 Hz).
+# Linear crossfade widths for latent seam stitching (audio: 2 steps = 50 ms at 40 Hz).
 VIDEO_LATENT_BLEND_FRAMES = 2
-AUDIO_LATENT_BLEND_STEPS = 8
+AUDIO_LATENT_BLEND_STEPS = 2
 # Phase-aligned TAEH3 boundary warm-up slice lengths (5*1+2 and 5*3+2).
 TAEH3_FIRST_SLICE_LATENTS = 7
 TAEH3_LAST_SLICE_LATENTS = 17
@@ -256,7 +256,16 @@ def _slice_overlap(video_latent: torch.Tensor, audio_latent: torch.Tensor | None
                 f"Source audio latent has {audio_latent.shape[-1]} steps, fewer than the {at} steps needed "
                 f"for a {overlap_frames}-frame overlap."
             )
-        a_slice = audio_latent[:, :, :, -at:] if from_end else audio_latent[:, :, :, :at]
+        if from_end:
+            source_frames = pixel_frames(video_latent.shape[2])
+            expected_tot_at = round(source_frames / FPS * AUDIO_LATENTS_PER_SECOND)
+            if audio_latent.shape[-1] == expected_tot_at:
+                start_at = round((source_frames - overlap_frames) / FPS * AUDIO_LATENTS_PER_SECOND)
+                a_slice = audio_latent[:, :, :, start_at:]
+            else:
+                a_slice = audio_latent[:, :, :, -at:]
+        else:
+            a_slice = audio_latent[:, :, :, :at]
         result["audio_latent"] = a_slice.detach().cpu().float().contiguous()
     return result
 
@@ -1024,7 +1033,9 @@ def _mix_audio_seam(prev_region: np.ndarray, next_region: np.ndarray) -> np.ndar
 
 def _audio_blend_counts(overlap_frames: int, crossfade_frames: int) -> tuple[int, int]:
     overlap_samples = overlap_audio_samples(overlap_frames)
-    blend_samples = round(max(0, min(crossfade_frames, overlap_frames)) / FPS * SAMPLE_RATE)
+    raw_blend = round(max(0, min(crossfade_frames, overlap_frames)) / FPS * SAMPLE_RATE)
+    max_blend = round(MAX_AUDIO_CROSSFADE_SECONDS * SAMPLE_RATE)
+    blend_samples = min(raw_blend, max_blend) if raw_blend > 0 else 0
     return overlap_samples, blend_samples
 
 

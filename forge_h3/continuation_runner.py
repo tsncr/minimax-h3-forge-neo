@@ -1344,7 +1344,8 @@ def export_and_stitch_continuation(output, frames, audio, continuation, prev_vid
                         out=export_frames[:b_v],
                     )
                 if audio is not None:
-                    b_samples = min(blend_samples, overlap_samples, audio.shape[1] - overlap_samples)
+                    max_audio_blend = round(extend.MAX_AUDIO_CROSSFADE_SECONDS * SAMPLE_RATE)
+                    b_samples = min(blend_samples, max_audio_blend, overlap_samples, audio.shape[1] - overlap_samples)
                     if b_samples > 0:
                         export_audio = np.array(audio[:, :-overlap_samples], dtype=np.float32, copy=True)
                         tail_a_start = audio.shape[1] - overlap_samples
