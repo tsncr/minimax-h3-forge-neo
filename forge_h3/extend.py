@@ -540,6 +540,16 @@ class ContinuationState:
     direction: str = DIRECTION_FORWARD
 
 
+def is_loop_checkpoint(source_or_summary) -> bool:
+    """Return True if a checkpoint was saved by a Loop run (explicit direction or legacy -loop.mp4 link)."""
+    if source_or_summary is None:
+        return False
+    if str(getattr(source_or_summary, "direction", "") or "") == DIRECTION_LOOP:
+        return True
+    prev = str(getattr(source_or_summary, "previous_video", "") or "").strip().lower()
+    return prev.endswith("-loop.mp4")
+
+
 _GRADIO_HASH_RE = re.compile(r"[0-9a-f]{8,64}")
 
 
@@ -837,6 +847,7 @@ def save_full_clip_checkpoint(
     previous_video: str = "",
     window_index: int = 0,
     total_frames: int = 0,
+    direction: str = DIRECTION_FORWARD,
 ) -> str:
     """Save a combined multi-window .h3full checkpoint with validated full pixel frame count."""
     clip_frames = pixel_frames(int(video_latent.shape[2]))
@@ -853,6 +864,7 @@ def save_full_clip_checkpoint(
         total_frames=total_frames or clip_frames,
         is_full=True,
         window_specs=window_specs,
+        direction=direction,
     )
 
 
@@ -1548,6 +1560,18 @@ def _collect_anchor_warnings(
     elif (has_latent or settings.windows > 1) and f_int <= settings.overlap_frames:
         warnings.append(
             f"Frames ({f_int}) must be greater than overlap ({settings.overlap_frames})."
+        )
+
+    if start_sum is not None and is_loop_checkpoint(start_sum):
+        warnings.append(
+            "Start latent was saved by a Loop run: its trailing overlap wraps back to frame 0 and was trimmed "
+            "out of -loop.mp4, so continuing forward from it will cut at the seam. Load a non-loop checkpoint, "
+            "or Trim before the loop wrap first."
+        )
+    if end_sum is not None and is_loop_checkpoint(end_sum) and not end_sum.is_full:
+        warnings.append(
+            "End latent is a single-window Loop .h3cont whose start is mid-clip, not frame 0 of -loop.mp4; "
+            "load a non-loop checkpoint or a full .h3full instead."
         )
 
     if settings.windows > 1 and has_soundtrack:
@@ -2574,6 +2598,7 @@ def _save_sliced_checkpoint(
     relative_paths: bool | None = None,
     log_label: str = "Trim latent",
     clip_name: str | None = None,
+    direction: str | None = None,
 ) -> tuple[str, str]:
     out_dir, stem = _apply_clip_name_to_dir_and_stem(out_dir, stem, clip_name, allowed_roots=allowed_roots)
     out_ckpt, out_mp4 = _unique_tagged_paths(out_dir, stem, tag, suffix)
@@ -2605,10 +2630,23 @@ def _save_sliced_checkpoint(
         total_frames=(mp4_total_frames if trimmed_mp4 else frames),
         is_full=state.is_full,
         window_specs=window_specs,
-        direction=state.direction,
+        direction=(state.direction if direction is None else direction),
     )
     _record_recent_saved(saved_path, is_full=state.is_full)
     return saved_path, trimmed_mp4
+
+
+def _loop_mp4_frame_limit(state: ContinuationState, prev_video: Path | None, ffmpeg: str = "") -> int | None:
+    """Return companion -loop.mp4 frame count for a Loop .h3full checkpoint, or None if unavailable."""
+    if not (is_loop_checkpoint(state) and state.is_full and prev_video is not None and prev_video.is_file()):
+        return None
+    try:
+        from . import media
+
+        info = media.probe_video(prev_video, ffmpeg=ffmpeg)
+        return max(1, round(info.seconds * FPS)) if info.seconds > 0 else None
+    except Exception:
+        return None
 
 
 def _slice_head_tensors(state: ContinuationState, keep_frames: int) -> tuple[torch.Tensor, torch.Tensor | None, list[dict]]:
@@ -2674,6 +2712,22 @@ def trim_checkpoint(
         choices = ", ".join(str(v) for v in valid) if valid else "none (already minimum length)"
         raise H3Error(f"Cannot trim {state.frames}f latent to {keep}f. Valid H3 grid targets: {choices}.")
 
+    save_direction: str | None = None
+    eff_prev_video = prev_video
+    if is_loop_checkpoint(state):
+        if state.is_full:
+            mp4_limit = _loop_mp4_frame_limit(state, prev_video, ffmpeg=ffmpeg)
+            if mp4_limit is not None and keep > mp4_limit:
+                raise H3Error(
+                    f"Cannot keep {keep}f from Loop checkpoint {state.path.name}: its companion -loop.mp4 is only "
+                    f"{mp4_limit}f (the trailing wrap-around frames were trimmed). Choose a cut <= {mp4_limit}f."
+                )
+            save_direction = DIRECTION_FORWARD
+        else:
+            eff_prev_video = None
+            if keep <= state.frames - DEFAULT_OVERLAP_FRAMES:
+                save_direction = DIRECTION_FORWARD
+
     trimmed_video, trimmed_audio, trimmed_specs = _slice_head_tensors(state, keep)
     prefix = _video_prefix_frames(state)
     mp4_keep_frames = max(keep, prefix + keep) if prefix else keep
@@ -2689,7 +2743,7 @@ def trim_checkpoint(
         audio_latent=trimmed_audio,
         frames=keep,
         window_specs=trimmed_specs,
-        prev_video=prev_video,
+        prev_video=eff_prev_video,
         out_dir=out_dir,
         stem=stem,
         tag=f"trim{keep}f",
@@ -2699,6 +2753,7 @@ def trim_checkpoint(
         allowed_roots=allowed_roots,
         relative_paths=relative_paths,
         log_label="Trim latent",
+        direction=save_direction,
     )
 
 
@@ -2793,6 +2848,23 @@ def excise_checkpoint_middle(
     if c_end <= c_start:
         raise H3Error(f"Resume frame ({c_end}f) must be greater than cut start ({c_start}f).")
 
+    left_direction: str | None = None
+    eff_prev_video = prev_video
+    if is_loop_checkpoint(state):
+        if state.is_full:
+            mp4_limit = _loop_mp4_frame_limit(state, prev_video, ffmpeg=ffmpeg)
+            if mp4_limit is not None and c_start > mp4_limit:
+                raise H3Error(
+                    f"Cannot cut left side at {c_start}f from Loop checkpoint {state.path.name}: its companion "
+                    f"-loop.mp4 is only {mp4_limit}f (the trailing wrap-around frames were trimmed). "
+                    f"Choose a cut <= {mp4_limit}f."
+                )
+            left_direction = DIRECTION_FORWARD
+        else:
+            eff_prev_video = None
+            if c_start <= state.frames - DEFAULT_OVERLAP_FRAMES:
+                left_direction = DIRECTION_FORWARD
+
     prefix = _video_prefix_frames(state)
     left_v, left_a, left_specs = _slice_head_tensors(state, c_start)
     left_mp4_keep = max(c_start, prefix + c_start) if prefix else c_start
@@ -2808,7 +2880,7 @@ def excise_checkpoint_middle(
         audio_latent=left_a,
         frames=c_start,
         window_specs=left_specs,
-        prev_video=prev_video,
+        prev_video=eff_prev_video,
         out_dir=out_dir,
         stem=stem,
         tag=f"left{c_start}f",
@@ -2818,6 +2890,7 @@ def excise_checkpoint_middle(
         allowed_roots=allowed_roots,
         relative_paths=relative_paths,
         log_label="Excise latent (left)",
+        direction=left_direction,
     )
 
     right_frames, right_v, right_a, right_specs = _slice_tail_tensors(state, c_end)
@@ -2834,7 +2907,7 @@ def excise_checkpoint_middle(
         audio_latent=right_a,
         frames=right_frames,
         window_specs=right_specs,
-        prev_video=prev_video,
+        prev_video=eff_prev_video,
         out_dir=out_dir,
         stem=stem,
         tag=f"right{right_frames}f",
@@ -2916,6 +2989,23 @@ def extract_checkpoint_middle(
     if start == 0 and end == state.frames:
         raise H3Error(f"Slice [0, {state.frames}) matches the full latent; choose a narrower range.")
 
+    save_direction: str | None = None
+    eff_prev_video = prev_video
+    if is_loop_checkpoint(state):
+        if state.is_full:
+            mp4_limit = _loop_mp4_frame_limit(state, prev_video, ffmpeg=ffmpeg)
+            if mp4_limit is not None and end > mp4_limit:
+                raise H3Error(
+                    f"Cannot slice through frame {end}f from Loop checkpoint {state.path.name}: its companion "
+                    f"-loop.mp4 is only {mp4_limit}f (the trailing wrap-around frames were trimmed). "
+                    f"Choose an end <= {mp4_limit}f."
+                )
+            save_direction = DIRECTION_FORWARD
+        else:
+            eff_prev_video = None
+            if end <= state.frames - DEFAULT_OVERLAP_FRAMES:
+                save_direction = DIRECTION_FORWARD
+
     length, mid_v, mid_a, mid_specs = _slice_middle_tensors(state, start, end)
     prefix = _video_prefix_frames(state)
     mp4_start = prefix + start
@@ -2932,7 +3022,7 @@ def extract_checkpoint_middle(
         audio_latent=mid_a,
         frames=length,
         window_specs=mid_specs,
-        prev_video=prev_video,
+        prev_video=eff_prev_video,
         out_dir=out_dir,
         stem=stem,
         tag=f"slice{start}_{end}f",
@@ -2942,6 +3032,7 @@ def extract_checkpoint_middle(
         allowed_roots=allowed_roots,
         relative_paths=relative_paths,
         log_label="Extract middle slice",
+        direction=save_direction,
     )
 
 

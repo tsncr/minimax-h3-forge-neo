@@ -1271,5 +1271,244 @@ class LoopFixesRegressionTests(unittest.TestCase):
             self.assertEqual(len(exports_c), 2)
 
 
+class LoopCheckpointGuardTests(unittest.TestCase):
+    def _make_latents(self, lat_t=27, h=4, w=4):
+        v = torch.zeros((1, 24, lat_t, h, w), dtype=torch.float32)
+        frames = extend.pixel_frames(lat_t)
+        a_t = round(frames / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+        a = torch.zeros((1, 32, 2, a_t), dtype=torch.float32)
+        return v, a, frames
+
+    def test_save_full_direction_and_is_loop_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v, a, _frames = self._make_latents(17)
+            specs = [extend.window_spec_entry(0, 17, prompt="p", seed=1)]
+            full_loop = root / "a.h3full.safetensors"
+            extend.save_full_clip_checkpoint(
+                full_loop, v, a, width=64, height=64, seed=1,
+                window_specs=specs, direction=extend.DIRECTION_LOOP,
+            )
+            loaded = extend.load_checkpoint(full_loop)
+            self.assertEqual(loaded.direction, extend.DIRECTION_LOOP)
+            self.assertTrue(extend.is_loop_checkpoint(loaded))
+            self.assertTrue(extend.is_loop_checkpoint(extend.inspect_checkpoint(full_loop)))
+
+            # Legacy .h3full saved before direction="loop" was persisted, detected by -loop.mp4 link
+            legacy_full = root / "legacy.h3full.safetensors"
+            extend.save_full_clip_checkpoint(
+                legacy_full, v, a, width=64, height=64, seed=1,
+                window_specs=specs, previous_video="clip-loop.mp4",
+                direction=extend.DIRECTION_FORWARD,
+            )
+            legacy_sum = extend.inspect_checkpoint(legacy_full)
+            self.assertTrue(extend.is_loop_checkpoint(legacy_sum))
+
+            normal = root / "normal.h3full.safetensors"
+            extend.save_full_clip_checkpoint(
+                normal, v, a, width=64, height=64, seed=1,
+                window_specs=specs, previous_video="clip.mp4",
+            )
+            self.assertFalse(extend.is_loop_checkpoint(extend.inspect_checkpoint(normal)))
+            self.assertFalse(extend.is_loop_checkpoint(None))
+
+    def test_collect_anchor_warnings_for_loop_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v, a, _ = self._make_latents(27)
+            loop_cont = root / "l.h3cont.safetensors"
+            loop_full = root / "l.h3full.safetensors"
+            extend.save_single_window_checkpoint(
+                loop_cont, v, a, width=64, height=64, prompt="p", seed=1,
+                previous_video="l-loop.mp4", direction=extend.DIRECTION_LOOP,
+            )
+            extend.save_full_clip_checkpoint(
+                loop_full, v, a, width=64, height=64, seed=1,
+                window_specs=[extend.window_spec_entry(0, 27, prompt="p", seed=1)],
+                previous_video="l-loop.mp4", direction=extend.DIRECTION_LOOP,
+            )
+            s_cont = extend.inspect_checkpoint(loop_cont)
+            s_full = extend.inspect_checkpoint(loop_full)
+            cfg = extend.ContinuationSettings(overlap_frames=22)
+
+            def _warns(s_mode, e_mode, s_sum, e_sum, direction):
+                return extend._collect_anchor_warnings(
+                    s_mode=s_mode, e_mode=e_mode,
+                    s_path=(str(s_sum.path) if s_sum else ""),
+                    e_path=(str(e_sum.path) if e_sum else ""),
+                    start_sum=s_sum, end_sum=e_sum, direction=direction, settings=cfg,
+                    f_int=90, w_int=64, h_int=64, include_audio=True, mode="fl2va",
+                    is_img2img=False, has_guide=False, has_soundtrack=False,
+                )
+
+            w_start_cont = _warns(extend.ANCHOR_LATENT, extend.ANCHOR_NONE, s_cont, None, extend.DIRECTION_FORWARD)
+            self.assertTrue(any("saved by a Loop run" in w for w in w_start_cont))
+
+            w_start_full = _warns(extend.ANCHOR_LATENT, extend.ANCHOR_NONE, s_full, None, extend.DIRECTION_FORWARD)
+            self.assertTrue(any("saved by a Loop run" in w for w in w_start_full))
+
+            w_end_cont = _warns(extend.ANCHOR_NONE, extend.ANCHOR_LATENT, None, s_cont, extend.DIRECTION_BACKWARD)
+            self.assertTrue(any("single-window Loop .h3cont" in w for w in w_end_cont))
+
+            w_end_full = _warns(extend.ANCHOR_NONE, extend.ANCHOR_LATENT, None, s_full, extend.DIRECTION_BACKWARD)
+            self.assertFalse(any("Loop" in w for w in w_end_full))
+
+    def test_prepare_continuation_rejects_loop_anchors_appropriately(self):
+        from forge_h3.contracts import GenerationRequest, H3Error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v, a, _ = self._make_latents(27)
+            loop_cont = root / "l.h3cont.safetensors"
+            legacy_full = root / "legacy.h3full.safetensors"
+            normal = root / "ok.h3cont.safetensors"
+            extend.save_single_window_checkpoint(
+                loop_cont, v, a, width=64, height=64, prompt="p", seed=1,
+                previous_video="l-loop.mp4", direction=extend.DIRECTION_LOOP,
+            )
+            extend.save_full_clip_checkpoint(
+                legacy_full, v, a, width=64, height=64, seed=1,
+                window_specs=[extend.window_spec_entry(0, 27, prompt="p", seed=1)],
+                previous_video="l-loop.mp4", direction=extend.DIRECTION_FORWARD,
+            )
+            extend.save_single_window_checkpoint(
+                normal, v, a, width=64, height=64, prompt="p", seed=1,
+                previous_video="ok.mp4", direction=extend.DIRECTION_FORWARD,
+            )
+            req = GenerationRequest(width=64, height=64, frames=56, output="Video", include_audio=True)
+
+            # Forward from Loop .h3cont -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot continue forward from Loop checkpoint"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(continue_from=str(loop_cont), overlap_frames=22),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Forward from legacy -loop.mp4 .h3full -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot continue forward from Loop checkpoint"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(continue_from=str(legacy_full), overlap_frames=22),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Bridge Start from Loop .h3cont -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot continue forward from Loop checkpoint"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(
+                        direction=extend.DIRECTION_BRIDGE,
+                        continue_from=str(loop_cont), continue_to=str(normal), overlap_frames=22,
+                    ),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Loop Start from Loop .h3cont -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot continue forward from Loop checkpoint"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(
+                        direction=extend.DIRECTION_LOOP, continue_from=str(loop_cont), overlap_frames=22,
+                    ),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Backward End from Loop .h3cont -> rejected
+            with self.assertRaisesRegex(H3Error, "Cannot anchor Backward/Bridge End to Loop .h3cont"):
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(
+                        direction=extend.DIRECTION_BACKWARD, continue_from=str(loop_cont), overlap_frames=22,
+                    ),
+                    is_img2img=False, soundtrack=None,
+                )
+            # Backward End from Loop .h3full -> allowed
+            continuation_runner.prepare_continuation_request(
+                types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                req, extend.ContinuationSettings(
+                    direction=extend.DIRECTION_BACKWARD, continue_from=str(legacy_full), overlap_frames=22,
+                ),
+                is_img2img=False, soundtrack=None,
+            )
+
+    def test_trim_and_extract_middle_salvage_loop_full_checkpoint(self):
+        from forge_h3.contracts import GenerationRequest, H3Error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # lat_t=27 -> 90 frames; fake companion -loop.mp4 probed as 68 frames (22f wrap trimmed).
+            v, a, _ = self._make_latents(27)
+            loop_mp4 = root / "clip-loop.mp4"
+            loop_mp4.write_bytes(b"mp4")
+            loop_full = root / "clip.h3full.safetensors"
+            extend.save_full_clip_checkpoint(
+                loop_full, v, a, width=64, height=64, seed=1,
+                window_specs=[extend.window_spec_entry(0, 27, prompt="p", seed=1)],
+                previous_video=loop_mp4.name, direction=extend.DIRECTION_LOOP,
+            )
+            fake_info = media.VideoInfo(width=64, height=64, seconds=68 / FPS, has_audio=True)
+
+            with (
+                patch.object(media, "probe_video", return_value=fake_info),
+                patch.object(media, "trim_video", side_effect=lambda _s, d, *_a, **_kw: Path(d).write_bytes(b"t")),
+                patch.object(
+                    media, "trim_video_range", side_effect=lambda _s, d, *_a, **_kw: Path(d).write_bytes(b"t")
+                ),
+            ):
+                # 73f > 68f companion -loop.mp4 -> rejected for both trim and extract_middle
+                with self.assertRaisesRegex(H3Error, "only 68f"):
+                    extend.trim_checkpoint(loop_full, 73, allowed_roots=[root.resolve()])
+                with self.assertRaisesRegex(H3Error, "only 68f"):
+                    extend.extract_checkpoint_middle(loop_full, 17, 73, allowed_roots=[root.resolve()])
+
+                # 56f <= 68f -> allowed and resets direction to forward so Latent -> None loads cleanly
+                trimmed_ckpt, _trimmed_mp4 = extend.trim_checkpoint(loop_full, 56, allowed_roots=[root.resolve()])
+                self.assertEqual(extend.inspect_checkpoint(trimmed_ckpt).direction, extend.DIRECTION_FORWARD)
+                self.assertFalse(extend.is_loop_checkpoint(extend.inspect_checkpoint(trimmed_ckpt)))
+
+                req = GenerationRequest(width=64, height=64, frames=39, output="Video", include_audio=True)
+                continuation_runner.prepare_continuation_request(
+                    types.SimpleNamespace(prompt="p", all_prompts=["p"]),
+                    req, extend.ContinuationSettings(continue_from=trimmed_ckpt, overlap_frames=22),
+                    is_img2img=False, soundtrack=None,
+                )
+
+                # Middle slice [17, 56) (length 39f, end 56 <= 68) -> resets direction to forward
+                mid_ckpt, _mid_mp4 = extend.extract_checkpoint_middle(
+                    loop_full, 17, 56, allowed_roots=[root.resolve()]
+                )
+                self.assertEqual(extend.inspect_checkpoint(mid_ckpt).direction, extend.DIRECTION_FORWARD)
+
+    def test_finalize_continuation_checkpoints_persists_loop_direction_on_full(self):
+        from forge_h3 import video_export
+        from forge_h3.contracts import GenerationRequest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v, a, frames = self._make_latents(17)
+            cont_ckpt = root / "out.h3cont.safetensors"
+            full_ckpt = root / "out.h3full.safetensors"
+            final_mp4 = root / "out-loop.mp4"
+            final_mp4.write_bytes(b"mp4")
+            p = types.SimpleNamespace(prompt="loop prompt")
+            processed = types.SimpleNamespace(comments="")
+            req = GenerationRequest(width=64, height=64, frames=frames, output="Video", include_audio=True)
+            gen = types.SimpleNamespace(seed=7)
+            cont = extend.ContinuationSettings(
+                direction=extend.DIRECTION_LOOP, save_latent=True, save_full_latent=True, stitch_previous=True,
+            )
+            saved_cont, saved_full = video_export._finalize_continuation_checkpoints(
+                p=p, processed=processed, request=req, generation=gen,
+                continuation=cont, cont_source=None, end_source=None,
+                checkpoint_path=cont_ckpt, full_checkpoint_path=full_ckpt,
+                final_video_path=str(final_mp4), total_frames=frames,
+                saved_window_index=2, stitched_prev=str(root / "src.mp4"), stitched_end="",
+                completed_windows=2, last_seed=7,
+                last_video_latent=v, last_audio_latent=a,
+                full_video_latent=v, full_audio_latent=a,
+                full_window_specs=[extend.window_spec_entry(0, 17, prompt="loop prompt", seed=7)],
+                relative_paths=True, video_roots=[root.resolve()],
+            )
+            self.assertEqual(extend.inspect_checkpoint(saved_cont).direction, extend.DIRECTION_LOOP)
+            self.assertEqual(extend.inspect_checkpoint(saved_full).direction, extend.DIRECTION_LOOP)
+
+
 if __name__ == "__main__":
     unittest.main()

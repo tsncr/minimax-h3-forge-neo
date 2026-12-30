@@ -35,6 +35,7 @@ class ContinuationRunState:
     deferred_last: Any = None
     full_result: Any = None
     end_overlap_pinned: bool = False
+    source_trimmed_tail_frames: int = 0
 
 
 @dataclass

@@ -177,6 +177,15 @@ def _finalize_continuation_checkpoints(
         allowed_roots=video_roots,
         relative=relative_paths,
     )
+    direction = (
+        extend.DIRECTION_LOOP
+        if (continuation is not None and continuation.is_loop)
+        else (
+            extend.DIRECTION_BACKWARD
+            if (continuation is not None and continuation.is_backward and cont_source is not None)
+            else extend.DIRECTION_FORWARD
+        )
+    )
     saved_latent = ""
     if stitched_end and end_source is not None:
         saved_latent = extend.save_checkpoint(
@@ -198,15 +207,6 @@ def _finalize_continuation_checkpoints(
             )
         else:
             last_prompt = p.prompt
-        direction = (
-            extend.DIRECTION_LOOP
-            if continuation.is_loop
-            else (
-                extend.DIRECTION_BACKWARD
-                if (continuation.is_backward and cont_source is not None)
-                else extend.DIRECTION_FORWARD
-            )
-        )
         saved_latent = extend.save_single_window_checkpoint(
             checkpoint_path, last_video_latent, last_audio_latent,
             width=request.width, height=request.height,
@@ -283,6 +283,7 @@ def _finalize_continuation_checkpoints(
                         seed=last_seed, window_specs=combined_specs,
                         previous_video=full_prev_video,
                         window_index=saved_window_index, total_frames=total_frames,
+                        direction=direction,
                     )
                     processed.comments += f"H3 full latent saved to {saved_full_latent}\n"
 
@@ -554,16 +555,36 @@ def _write_video(p, processed, request, generation):
         except Exception:
             pass
     if continuation is not None and cont_source is not None:
-        output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
-            _export_and_stitch_continuation(
-                target, frames, audio, continuation, prev_video_path,
-                prev_total_frames, mp4_infotext, export_cancelled, processed,
-                end_video_path=end_video_path, end_total_frames=end_total_frames,
-                bridge_completed=(bridge_completed or loop_completed),
-                fps=export_fps,
-                source_frames=int(cont_source.frames),
+        trimmed_tail = int(getattr(state.continuation, "source_trimmed_tail_frames", 0) or 0)
+        if trimmed_tail > 0 and prev_video_path and prev_total_frames > 0 and continuation.stitch_previous:
+            trimmed_prev_tmp = continuation_runner._temp_sibling(target, "prevtrim")
+            try:
+                media.trim_video(prev_video_path, trimmed_prev_tmp, prev_total_frames, ffmpeg=ffmpeg)
+                output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
+                    _export_and_stitch_continuation(
+                        target, frames, audio, continuation, str(trimmed_prev_tmp),
+                        prev_total_frames, mp4_infotext, export_cancelled, processed,
+                        end_video_path=end_video_path, end_total_frames=end_total_frames,
+                        bridge_completed=(bridge_completed or loop_completed),
+                        fps=export_fps,
+                        source_frames=int(cont_source.frames),
+                    )
+                )
+                if stitched_prev == str(trimmed_prev_tmp):
+                    stitched_prev = prev_video_path
+            finally:
+                video_save.unlink_quiet(trimmed_prev_tmp)
+        else:
+            output, final_video_path, export_frames, export_audio, total_frames, stitched_prev = (
+                _export_and_stitch_continuation(
+                    target, frames, audio, continuation, prev_video_path,
+                    prev_total_frames, mp4_infotext, export_cancelled, processed,
+                    end_video_path=end_video_path, end_total_frames=end_total_frames,
+                    bridge_completed=(bridge_completed or loop_completed),
+                    fps=export_fps,
+                    source_frames=int(cont_source.frames),
+                )
             )
-        )
     elif streamed_video:
         export_frames = frames
         export_audio = audio

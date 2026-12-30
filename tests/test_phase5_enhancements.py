@@ -173,7 +173,8 @@ class FrozenTailTests(unittest.TestCase):
         self.assertEqual(cut, 39)  # snapped to 12 latents = 39 pixel frames
 
         aud = torch.arange(80, dtype=torch.float32).view(1, 1, 1, 80).expand(1, 32, 2, 80).clone()
-        trimmed_v, trimmed_a = continuation_runner._maybe_trim_frozen_source(lat, aud, 22, "test")
+        trimmed_v, trimmed_a, drop_f = continuation_runner._maybe_trim_frozen_source(lat, aud, 22, "test")
+        self.assertEqual(drop_f, 17)
         self.assertEqual(int(trimmed_v.shape[2]), 12)
         self.assertLess(int(trimmed_a.shape[-1]), 80)
 
@@ -422,6 +423,132 @@ class PanelABICompatTests(unittest.TestCase):
         self.assertFalse(cfg.auto_trim_frozen_tail)
         self.assertFalse(cfg.match_luma)
         self.assertFalse(cfg.pin_end_overlap)
+
+
+@unittest.skipIf(torch is None, "torch is required")
+class AutoTrimSyncTests(unittest.TestCase):
+    def test_prepare_continuation_updates_source_state_and_trimmed_tail_frames(self):
+        import tempfile
+        import types
+        from pathlib import Path
+
+        from forge_h3.contracts import GenerationRequest
+        from forge_h3.run_state import ensure_run_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "src.h3cont.safetensors"
+            # T_lat=17 -> 56 frames (5*3 + 2). Moving 0..11, frozen 12..16 -> trims 56 -> 39 (drop 17).
+            lat = torch.zeros((1, 24, 17, 4, 4), dtype=torch.float32)
+            for t in range(12):
+                lat[:, :, t] = float(t) * 0.5
+            lat[:, :, 12:] = lat[:, :, 11:12]
+            aud = torch.zeros((1, 32, 2, 93), dtype=torch.float32)
+            extend.save_single_window_checkpoint(
+                ckpt, lat, aud, width=64, height=64, prompt="p", seed=1, total_frames=90
+            )
+            p = types.SimpleNamespace(prompt="next", all_prompts=["next"])
+            req = GenerationRequest(width=64, height=64, frames=39, output="Video", include_audio=True)
+            cont = extend.ContinuationSettings(
+                continue_from=str(ckpt), overlap_frames=22, auto_trim_frozen_tail=True
+            )
+            continuation_runner.prepare_continuation_request(
+                p, req, cont, is_img2img=False, soundtrack=None
+            )
+            st = ensure_run_state(p).continuation
+            self.assertEqual(st.source_trimmed_tail_frames, 17)
+            self.assertEqual(st.source.frames, 39)
+            self.assertEqual(st.source.total_frames, 73)
+            self.assertEqual(int(st.source.video_latent.shape[2]), 12)
+
+    def test_write_video_trims_prev_mp4_when_source_tail_was_auto_trimmed(self):
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from forge_h3 import media, video_export
+        from forge_h3.contracts import GenerationRequest
+        from forge_h3.run_state import ensure_run_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prev_mp4 = root / "prev.mp4"
+            prev_mp4.write_bytes(b"mp4")
+            target = root / "out.mp4"
+            ckpt = root / "src.h3cont.safetensors"
+            lat = torch.zeros((1, 24, 12, 4, 4), dtype=torch.float32)
+            aud = torch.zeros((1, 32, 2, 65), dtype=torch.float32)
+            extend.save_single_window_checkpoint(
+                ckpt, lat, aud, width=64, height=64, prompt="p", seed=1,
+                previous_video=str(prev_mp4), total_frames=73,
+            )
+            loaded = extend.load_checkpoint(ckpt)
+            p = types.SimpleNamespace(prompt="next", all_prompts=["next"])
+            st = ensure_run_state(p)
+            cont = extend.ContinuationSettings(
+                continue_from=str(ckpt), overlap_frames=22, stitch_previous=True,
+                save_latent=False, auto_trim_frozen_tail=True,
+            )
+            st.continuation.settings = cont
+            st.continuation.source = loaded
+            st.continuation.source_trimmed_tail_frames = 17
+            req = GenerationRequest(width=64, height=64, frames=39, output="Video", include_audio=True)
+            gen = types.SimpleNamespace(
+                frames=None, waveform=None, seed=1, video_latent=None, audio_latent=None
+            )
+            processed = types.SimpleNamespace(
+                infotexts=["info"], info="info", comments="", video_path="", h3_video_path="", h3_saved_files=[]
+            )
+            fake_opts = types.SimpleNamespace(
+                h3_ffmpeg_path="ffmpeg", h3_embed_metadata=False, h3_relative_paths=False,
+                outdir_videos=str(root), outdir_samples="",
+            )
+            trimmed_calls = []
+            export_calls = []
+            sidecar_calls = []
+
+            def _fake_trim(src, dst, keep_frames, **_kw):
+                trimmed_calls.append((Path(src), Path(dst), keep_frames))
+                Path(dst).write_bytes(b"trimmed")
+                return Path(dst)
+
+            def _fake_export_and_stitch(_target, _f, _a, _c, prev_p, prev_tf, *_args, **_kw):
+                export_calls.append((prev_p, prev_tf, Path(prev_p).exists()))
+                Path(_target).write_bytes(b"out")
+                return str(_target), str(_target), np.zeros((17, 64, 64, 3), dtype=np.uint8), None, 90, prev_p
+
+            def _fake_sidecar(_out, **kw):
+                sidecar_calls.append(kw.get("stitched_prev"))
+                sp = root / "out.json"
+                sp.write_text("{}", encoding="utf-8")
+                return sp
+
+            fake_shared = forge_stubs.module(
+                "modules.shared",
+                opts=fake_opts,
+                state=types.SimpleNamespace(interrupted=False, skipped=False),
+            )
+            fake_modules = forge_stubs.module("modules", shared=fake_shared)
+
+            with (
+                patch.dict(sys.modules, {"modules": fake_modules, "modules.shared": fake_shared}),
+                patch.object(video_export, "video_target", return_value=target),
+                patch.object(video_export, "allowed_video_roots", return_value=[root.resolve()]),
+                patch.object(media, "trim_video", side_effect=_fake_trim),
+                patch.object(video_export, "_export_and_stitch_continuation", side_effect=_fake_export_and_stitch),
+                patch.object(video_export, "_write_video_sidecar", side_effect=_fake_sidecar),
+                patch.object(video_export, "_finalize_continuation_checkpoints", return_value=("", "")),
+            ):
+                video_export._write_video(p, processed, req, gen)
+
+            self.assertEqual(len(trimmed_calls), 1)
+            src_arg, tmp_dst, keep_arg = trimmed_calls[0]
+            self.assertEqual(src_arg, prev_mp4.resolve())
+            self.assertEqual(keep_arg, 73)
+            self.assertFalse(tmp_dst.exists(), "temp trimmed previous MP4 should be cleaned up")
+            self.assertEqual(export_calls, [(str(tmp_dst), 73, True)])
+            self.assertEqual(sidecar_calls, [str(prev_mp4.resolve())])
 
 
 if __name__ == "__main__":

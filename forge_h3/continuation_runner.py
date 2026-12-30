@@ -1,6 +1,7 @@
 """Runtime orchestration for MiniMax H3 clean-latent continuation, bridge mode, and FFmpeg stitching."""
 
 import copy
+import dataclasses
 import secrets
 from pathlib import Path
 
@@ -24,17 +25,34 @@ def _check_checkpoint_size(source, request, prefix: str, *, verb: str = "continu
         )
 
 
+def _check_loop_checkpoint_anchor(source, *, role: str) -> None:
+    """Reject Loop-saved checkpoints whose latent boundaries do not match -loop.mp4."""
+    if not extend.is_loop_checkpoint(source):
+        return
+    if role == "start":
+        raise H3Error(
+            f"Cannot continue forward from Loop checkpoint {source.path.name}: its trailing overlap wraps back "
+            "to frame 0 and was trimmed out of -loop.mp4, which causes a hard cut at the seam. Load a non-loop "
+            "checkpoint instead, or Trim before the loop wrap first."
+        )
+    if role == "end" and not source.is_full:
+        raise H3Error(
+            f"Cannot anchor Backward/Bridge End to Loop .h3cont checkpoint {source.path.name}: its first frame "
+            "is mid-clip rather than frame 0 of -loop.mp4. Load a non-loop checkpoint or a full .h3full instead."
+        )
+
+
 def _maybe_trim_frozen_source(video_latent, audio_latent, overlap_frames: int, label: str):
     keep_f = extend.detect_frozen_tail_latent(
         video_latent,
         min_keep_lat=max(4, extend.overlap_latent_t(overlap_frames)),
     )
     if keep_f is None:
-        return video_latent, audio_latent
+        return video_latent, audio_latent, 0
     keep_lat = extend.latent_frames(keep_f)
     ov_lat = extend.overlap_latent_t(overlap_frames)
     if not (ov_lat <= keep_lat < int(video_latent.shape[2])):
-        return video_latent, audio_latent
+        return video_latent, audio_latent, 0
     orig_f = extend.pixel_frames(int(video_latent.shape[2]))
     trimmed_v = video_latent[:, :, :keep_lat].contiguous()
     trimmed_a = audio_latent
@@ -48,7 +66,23 @@ def _maybe_trim_frozen_source(video_latent, audio_latent, overlap_frames: int, l
         )
         trimmed_a = audio_latent[..., :keep_at].contiguous()
     print(f"[MiniMax H3] Auto-trim frozen tail ({label}): {orig_f}f -> {keep_f}f")
-    return trimmed_v, trimmed_a
+    return trimmed_v, trimmed_a, orig_f - keep_f
+
+
+def _trim_source_state_tail(source, trimmed_v, trimmed_a, drop_frames: int):
+    if drop_frames <= 0:
+        return source
+    new_lat_t = int(trimmed_v.shape[2])
+    new_frames = extend.pixel_frames(new_lat_t)
+    new_total = max(new_frames, int(source.total_frames or source.frames) - int(drop_frames))
+    return dataclasses.replace(
+        source,
+        video_latent=trimmed_v,
+        audio_latent=trimmed_a,
+        frames=new_frames,
+        total_frames=new_total,
+        window_specs=tuple(extend._trim_window_specs(source.window_specs, new_lat_t)),
+    )
 
 
 def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, soundtrack,
@@ -107,11 +141,14 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                 for entry in p.all_prompts
             ]
     state.continuation.settings = continuation
+    state.continuation.source_trimmed_tail_frames = 0
     if continuation.is_bridge:
         start_source = extend.load_checkpoint(continuation.continue_from)
         end_source = extend.load_checkpoint(continuation.continue_to)
         _check_checkpoint_size(start_source, request, "Start continuation latent", verb="bridge")
         _check_checkpoint_size(end_source, request, "End continuation latent", verb="bridge")
+        _check_loop_checkpoint_anchor(start_source, role="start")
+        _check_loop_checkpoint_anchor(end_source, role="end")
         if continuation.stitch_previous:
             start_audio = start_source.audio_latent is not None
             end_audio = end_source.audio_latent is not None
@@ -128,7 +165,10 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                 )
         sv, sa = start_source.video_latent, start_source.audio_latent
         if continuation.auto_trim_frozen_tail:
-            sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "start source")
+            sv, sa, drop_f = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "start source")
+            if drop_f > 0:
+                start_source = _trim_source_state_tail(start_source, sv, sa, drop_f)
+                state.continuation.source_trimmed_tail_frames = drop_f
         start_tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
         end_head = extend.slice_head(
             end_source.video_latent, end_source.audio_latent, continuation.overlap_frames, end_frames
@@ -144,6 +184,7 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
     elif continuation.is_loop and continuation.continue_from:
         source = extend.load_checkpoint(continuation.continue_from)
         _check_checkpoint_size(source, request, "Loop source latent", verb="loop")
+        _check_loop_checkpoint_anchor(source, role="start")
         if continuation.stitch_previous and source.frames > continuation.overlap_frames:
             src_audio = source.audio_latent is not None
             if src_audio != bool(request.include_audio):
@@ -154,7 +195,10 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
                 )
         sv, sa = source.video_latent, source.audio_latent
         if continuation.auto_trim_frozen_tail and source.frames > continuation.overlap_frames:
-            sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "loop source")
+            sv, sa, drop_f = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "loop source")
+            if drop_f > 0:
+                source = _trim_source_state_tail(source, sv, sa, drop_f)
+                state.continuation.source_trimmed_tail_frames = drop_f
         start_tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
         end_head = extend.slice_head(sv, sa, continuation.overlap_frames, end_frames)
         state.continuation.source = source
@@ -168,16 +212,21 @@ def prepare_continuation_request(p, request, continuation, *, is_img2img: bool, 
     elif continuation.continue_from:
         source = extend.load_checkpoint(continuation.continue_from)
         _check_checkpoint_size(source, request, "Continuation latent")
-        state.continuation.source = source
         if continuation.is_backward:
+            _check_loop_checkpoint_anchor(source, role="end")
             state.continuation.tail = extend.slice_head(
                 source.video_latent, source.audio_latent, continuation.overlap_frames, request.frames
             )
         else:
+            _check_loop_checkpoint_anchor(source, role="start")
             sv, sa = source.video_latent, source.audio_latent
             if continuation.auto_trim_frozen_tail:
-                sv, sa = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "source")
+                sv, sa, drop_f = _maybe_trim_frozen_source(sv, sa, continuation.overlap_frames, "source")
+                if drop_f > 0:
+                    source = _trim_source_state_tail(source, sv, sa, drop_f)
+                    state.continuation.source_trimmed_tail_frames = drop_f
             state.continuation.tail = extend.slice_tail(sv, sa, continuation.overlap_frames)
+        state.continuation.source = source
     return continuation
 
 
@@ -585,6 +634,7 @@ def run_continuation_windows(
         and cont_source is None
         and not continuation.is_backward
         and not continuation.is_bridge
+        and not continuation.auto_trim_frozen_tail
         and not (_st.media.upscale if (_st := get_run_state(p)) is not None else None)
         and _is_valid_uint8_frames(first_frames)
     )
@@ -672,8 +722,35 @@ def run_continuation_windows(
                 engine.last_frame = None
             else:
                 src_v, src_a = last_video_latent, last_audio_latent
-                if continuation.auto_trim_frozen_tail and src_v is not None:
-                    src_v, src_a = _maybe_trim_frozen_source(src_v, src_a, continuation.overlap_frames, f"window {idx}")
+                if continuation.auto_trim_frozen_tail and src_v is not None and stream_blender is None:
+                    src_v, src_a, drop_f = _maybe_trim_frozen_source(
+                        src_v, src_a, continuation.overlap_frames, f"window {idx}"
+                    )
+                    if drop_f > 0:
+                        drop_lat = int(last_video_latent.shape[2]) - int(src_v.shape[2])
+                        drop_v = drop_f * fps_mult
+                        if acc_frames is not None and len(acc_frames) > drop_v:
+                            acc_frames = acc_frames[:-drop_v]
+                            acc_frame_count = len(acc_frames)
+                        if match_luma_enabled and acc_frames is not None and len(acc_frames) > 0:
+                            prev_tail_frames = acc_frames[-12:].copy()
+                        if acc_audio is not None:
+                            drop_samples = round(drop_f / FPS * SAMPLE_RATE)
+                            if acc_audio.shape[1] > drop_samples:
+                                acc_audio = acc_audio[:, :-drop_samples]
+                        if (
+                            full_video_latent is not None
+                            and drop_lat > 0
+                            and int(full_video_latent.shape[2]) > drop_lat
+                        ):
+                            full_video_latent = full_video_latent[:, :, :-drop_lat].contiguous()
+                            if full_audio_latent is not None:
+                                drop_at = round(drop_f / FPS * extend.AUDIO_LATENTS_PER_SECOND)
+                                if full_audio_latent.shape[-1] > drop_at:
+                                    full_audio_latent = full_audio_latent[..., :-drop_at].contiguous()
+                            window_specs = extend._trim_window_specs(
+                                window_specs, int(full_video_latent.shape[2])
+                            )
                 tail_guide = extend.slice_tail(src_v, src_a, continuation.overlap_frames)
                 guide_latents = (
                     [tail_guide, deferred_end_head]
@@ -894,7 +971,11 @@ def run_continuation_windows(
                 acc_audio = _append_window_audio(
                     acc_audio, win_audio, continuation.overlap_frames, continuation.crossfade_frames
                 )
-            elif not is_backward and (non_stream_blender is not None or _is_valid_uint8_frames(acc_frames)):
+            elif (
+                not is_backward
+                and not continuation.auto_trim_frozen_tail
+                and (non_stream_blender is not None or _is_valid_uint8_frames(acc_frames))
+            ):
                 if non_stream_blender is None:
                     non_stream_blender = _ForwardFrameBlender(
                         lambda chunk: non_stream_chunks.append(chunk.copy()),
@@ -977,6 +1058,7 @@ def run_continuation_windows(
                         width=request.width, height=request.height, seed=win_seed,
                         window_specs=window_specs, previous_video=stream_full_prev_video,
                         window_index=base_window_index + completed, total_frames=last_running_total,
+                        direction=continuation.direction,
                     )
                     last_full_saved_completed = completed
                     last_full_saved_prev_video = stream_full_prev_video
@@ -1014,6 +1096,7 @@ def run_continuation_windows(
                     width=request.width, height=request.height, seed=base_seed + completed - 1,
                     window_specs=window_specs, previous_video=desired_full_prev_video,
                     window_index=base_window_index + completed, total_frames=last_running_total,
+                    direction=continuation.direction,
                 )
                 last_full_saved_completed = completed
                 last_full_saved_prev_video = desired_full_prev_video
@@ -1033,6 +1116,7 @@ def run_continuation_windows(
                     width=request.width, height=request.height, seed=base_seed + completed - 1,
                     window_specs=window_specs, previous_video=prev_video_path,
                     window_index=base_window_index + completed, total_frames=last_running_total,
+                    direction=continuation.direction,
                 )
             except Exception:
                 pass
